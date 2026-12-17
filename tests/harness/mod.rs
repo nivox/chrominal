@@ -88,10 +88,10 @@ impl PtySession {
         let child = cmd.spawn().expect("spawn chrominal in PTY");
         unsafe { libc::close(slave_fd) };
 
-        let master_read_fd = unsafe { libc::dup(master_fd) };
+        let master_read_fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 3) };
         let mut master_read = unsafe { File::from_raw_fd(master_read_fd) };
         let master_write = unsafe { File::from_raw_fd(master_fd) };
-        let reply_write_fd = unsafe { libc::dup(master_fd) };
+        let reply_write_fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 3) };
         let mut reply_write = unsafe { File::from_raw_fd(reply_write_fd) };
 
         let term = Arc::new((
@@ -213,14 +213,21 @@ pub fn processes_matching(needle: &str) -> Vec<(u32, String)> {
 
 fn open_pty(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> (RawFd, RawFd) {
     unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
         assert!(master >= 0, "posix_openpt failed");
         assert_eq!(libc::grantpt(master), 0, "grantpt failed");
         assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
-        let name_ptr = libc::ptsname(master);
-        assert!(!name_ptr.is_null(), "ptsname failed");
-        let name = CStr::from_ptr(name_ptr);
-        let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        let mut name_buf = [0 as libc::c_char; 128];
+        assert_eq!(
+            libc::ptsname_r(master, name_buf.as_mut_ptr(), name_buf.len()),
+            0,
+            "ptsname_r failed"
+        );
+        let name = CStr::from_ptr(name_buf.as_ptr());
+        let slave = libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
         assert!(slave >= 0, "open slave pty failed");
 
         let ws = libc::winsize {
