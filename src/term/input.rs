@@ -416,7 +416,13 @@ fn parse_sgr_mouse(s: &str, release: bool) -> Option<MouseEvent> {
         ctrl: cb & 16 != 0,
         super_key: false,
     };
+    if cb & 128 != 0 {
+        return None;
+    }
     let kind = if cb & 64 != 0 {
+        if cb & 2 != 0 {
+            return None;
+        }
         if cb & 1 == 0 {
             MouseKind::WheelUp
         } else {
@@ -511,5 +517,32 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_right_click_and_ignores_extra_buttons_and_hwheel() {
+        let mut p = InputParser::new();
+        let evs = p.feed(b"\x1b[<2;10;20M\x1b[<2;10;20m");
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(
+            evs[0],
+            TermEvent::Mouse(MouseEvent {
+                kind: MouseKind::Down(2),
+                x: 10,
+                y: 20,
+                ..
+            })
+        ));
+        assert!(matches!(
+            evs[1],
+            TermEvent::Mouse(MouseEvent {
+                kind: MouseKind::Up(2),
+                x: 10,
+                y: 20,
+                ..
+            })
+        ));
+
+        assert!(p.feed(b"\x1b[<128;10;20M\x1b[<66;10;20M").is_empty());
     }
 }

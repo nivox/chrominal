@@ -18,7 +18,7 @@ This file records non-trivial judgement calls made during implementation that we
 
 10. **PTY Writer Coalescing (`src/term/tty.rs`):** `WriterThread::submit` appends pending frames while the queued buffer is under 512 KB (only dropping/overwriting when truly backed up) so incremental `ratatui` UI diffs are never silently lost while a large page frame is flushing.
 11. **Reserved Kitty Image IDs:** Page layers allocate IDs starting at `10`, Telescope picker thumbnails use `900_000+`, and the Visual cursor sprite uses `950_000`; `Layers::reset` / `emit_whole` delete only their own tracked image IDs rather than `a=d,d=A` so page repaints never disturb `z = -1` overlays.
-12. **Zoom Levels (`src/app.rs`):** Discrete zoom levels `[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]` divide CSS viewport dimensions by `scale * (zoom_pct / 100.0)` and force whole-frame rendering whenever `zoom_pct != 100`.
+12. **Zoom Levels (`src/app.rs`):** Discrete zoom levels `[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]` divide CSS viewport dimensions by `scale * (zoom_pct / 100.0)` and set `deviceScaleFactor` to the same effective scale so Chrome renders crisp 1:1 native pixels through `Layers` without terminal upscaling.
 
 ## Performance & Qlty Refinements
 

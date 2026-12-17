@@ -48,6 +48,26 @@ const BOOTSTRAP_HOOKS_JS: &str = r#"
   document.addEventListener('cut', () => {
     try { sendCopy(String(window.getSelection() || '')); } catch (_) {}
   }, true);
+  document.addEventListener('contextmenu', (e) => {
+    if (e.defaultPrevented) return;
+    setTimeout(() => {
+      if (e.defaultPrevented) return;
+      try {
+        const el = e.target && e.target.nodeType === 1 ? e.target : null;
+        const link = el && el.closest ? el.closest('a[href]') : null;
+        const img = el && el.tagName === 'IMG' && el.src ? String(el.src) : '';
+        const sel = String(window.getSelection() || '').trim();
+        window.__chrominal_contextmenu(JSON.stringify({
+          x: Math.round(e.clientX),
+          y: Math.round(e.clientY),
+          href: link ? String(link.href || '') : '',
+          src: img,
+          selection: sel,
+          editable: isEditable(el),
+        }));
+      } catch (_) {}
+    }, 0);
+  }, false);
   if (navigator.clipboard && navigator.clipboard.writeText) {
     const orig = navigator.clipboard.writeText.bind(navigator.clipboard);
     navigator.clipboard.writeText = (text) => {
@@ -340,6 +360,11 @@ impl ChromeProcess {
         self.send(
             "Runtime.addBinding",
             json!({ "name": "__chrominal_notice" }),
+            Some(session_id),
+        )?;
+        self.send(
+            "Runtime.addBinding",
+            json!({ "name": "__chrominal_contextmenu" }),
             Some(session_id),
         )?;
         self.send(

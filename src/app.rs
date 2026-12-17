@@ -29,11 +29,55 @@ use crate::term::size::TermSize;
 use crate::term::tty::{self, RawTty, WriterThread};
 use crate::ui::backend::AnsiBackend;
 use crate::ui::bars::{self, BottomBarInfo, TopBarInfo};
+use crate::ui::context_menu::{ContextMenuAction, ContextMenuState};
 use crate::ui::dialog::{self, DialogState};
 use crate::ui::picker::{PickerItem, PickerState};
 use crate::ui::prompt::{PromptKind, PromptState};
 
 const ZOOM_LEVELS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+const DOUBLE_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK_MAX_DIST_CSS: i32 = 5;
+
+#[derive(Default)]
+struct ClickTracker {
+    last_button: Option<u8>,
+    last_pos: (i32, i32),
+    last_down_at: Option<Instant>,
+    count: u8,
+}
+
+impl ClickTracker {
+    fn on_down(&mut self, button: u8, x: i32, y: i32, now: Instant) -> u8 {
+        let within_time = self
+            .last_down_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= DOUBLE_CLICK_MAX_INTERVAL);
+        let within_dist = (x - self.last_pos.0).abs() <= DOUBLE_CLICK_MAX_DIST_CSS
+            && (y - self.last_pos.1).abs() <= DOUBLE_CLICK_MAX_DIST_CSS;
+        if self.last_button == Some(button) && within_time && within_dist {
+            self.count = if self.count >= 3 { 1 } else { self.count + 1 };
+        } else {
+            self.count = 1;
+        }
+        self.last_button = Some(button);
+        self.last_pos = (x, y);
+        self.last_down_at = Some(now);
+        self.count
+    }
+
+    fn on_up(&self, button: u8) -> u8 {
+        if self.last_button == Some(button) {
+            self.count.max(1)
+        } else {
+            1
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_button = None;
+        self.last_down_at = None;
+        self.count = 0;
+    }
+}
 
 pub fn step_zoom(current: u16, delta: i32) -> u16 {
     let idx = ZOOM_LEVELS.iter().position(|&z| z >= current).unwrap_or(5);
@@ -41,8 +85,12 @@ pub fn step_zoom(current: u16, delta: i32) -> u16 {
     ZOOM_LEVELS[next]
 }
 
+pub fn effective_scale(scale: f64, zoom_pct: u16) -> f64 {
+    scale * (zoom_pct as f64 / 100.0)
+}
+
 pub fn zoomed_css_dims(width_px: u16, vp_height_px: u32, scale: f64, zoom_pct: u16) -> (u32, u32) {
-    let factor = scale * (zoom_pct as f64 / 100.0);
+    let factor = effective_scale(scale, zoom_pct);
     let w = ((width_px as f64) / factor).round().max(1.0) as u32;
     let h = ((vp_height_px as f64) / factor).round().max(1.0) as u32;
     (w, h)
@@ -390,6 +438,7 @@ struct AppState {
     ready_frame: Option<DecodedFrame>,
     last_scroll_y: Option<i32>,
     pending_scroll: (i32, i32),
+    click_tracker: ClickTracker,
     screencast: ScreencastController,
     last_cdp_frame_at: Instant,
     pending_load_check: Option<Instant>,
@@ -424,6 +473,7 @@ impl AppState {
             ready_frame: None,
             last_scroll_y: None,
             pending_scroll: (0, 0),
+            click_tracker: ClickTracker::default(),
             screencast: ScreencastController::new(format, quality),
             last_cdp_frame_at: Instant::now(),
             pending_load_check: None,
@@ -586,7 +636,17 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         handle_paste(&mut state, &mut chrome, &text);
                     }
                     TermEvent::Mouse(m) => {
-                        if matches!(state.overlay, Overlay::None)
+                        if matches!(state.overlay, Overlay::ContextMenu(_)) {
+                            last_activity = Instant::now();
+                            handle_context_menu_mouse(
+                                &mut state,
+                                &m,
+                                &mut chrome,
+                                term_size,
+                                caps.pixel_mouse,
+                                &mut extra_out,
+                            );
+                        } else if matches!(state.overlay, Overlay::None)
                             && !matches!(state.mode, Mode::Visual | Mode::Hints)
                         {
                             match m.kind {
@@ -611,6 +671,20 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                 _ => {
                                     last_activity = Instant::now();
                                     if let Some(sid) = state.tabs.active_session_id() {
+                                        if let Some(mv) = last_mouse_move.take() {
+                                            dispatch_mouse(
+                                                &mut chrome,
+                                                sid,
+                                                &mv,
+                                                term_size,
+                                                state.row_offset(),
+                                                state.viewport_rows(term_size.rows),
+                                                caps.pixel_mouse,
+                                                args.scale,
+                                                state.zoom_pct,
+                                                &mut state.click_tracker,
+                                            );
+                                        }
                                         dispatch_mouse(
                                             &mut chrome,
                                             sid,
@@ -621,6 +695,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                             caps.pixel_mouse,
                                             args.scale,
                                             state.zoom_pct,
+                                            &mut state.click_tracker,
                                         );
                                     }
                                 }
@@ -714,6 +789,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         caps.pixel_mouse,
                         args.scale,
                         state.zoom_pct,
+                        &mut state.click_tracker,
                     );
                 }
             }
@@ -808,7 +884,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             state.ui_dirty = true;
         }
 
-        let effective_force_whole = force_whole || state.zoom_pct != 100;
+        let effective_force_whole = force_whole;
         if let Some((gen, sid, data_b64, scroll_y)) = newest_frame.take() {
             if gen == state.frame_gen && Some(sid.as_str()) == state.tabs.active_session_id() {
                 decoder.submit(DecodeRequest {
@@ -831,9 +907,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 if df.gen == state.frame_gen
                     && Some(df.session_id.as_str()) == state.tabs.active_session_id()
                 {
+                    let eff_scale = effective_scale(args.scale, state.zoom_pct);
                     let scroll_dy_hint = match (state.last_scroll_y, df.scroll_y) {
                         (Some(prev), Some(curr)) if curr != prev => {
-                            Some(((curr - prev) as f64 * args.scale).round() as i32)
+                            Some(((curr - prev) as f64 * eff_scale).round() as i32)
                         }
                         _ => None,
                     };
@@ -996,12 +1073,13 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         writer.submit(out);
                     }
                     if let Some(sid) = state.tabs.active_session_id() {
-                        let _ = resize_viewport(
+                        let _ = resize_viewport_zoomed(
                             &mut chrome,
                             sid,
                             term_size,
                             state.viewport_rows(term_size.rows),
                             args.scale,
+                            state.zoom_pct,
                             state.screencast.active,
                             state.screencast.quality,
                             &mut window_tracker,
@@ -1092,12 +1170,13 @@ fn handle_cdp_message(
                     .unwrap_or(false);
                 if is_active {
                     let vp_rows = state.viewport_rows(term_size.rows);
-                    resize_viewport(
+                    resize_viewport_zoomed(
                         chrome,
                         sid,
                         term_size,
                         vp_rows,
                         scale,
+                        state.zoom_pct,
                         state.screencast.active,
                         state.screencast.quality,
                         wt,
@@ -1136,7 +1215,7 @@ fn handle_cdp_message(
                             row_offset: state.row_offset(),
                             cols: term_size.cols,
                             rows: term_size.rows,
-                            scale: scale * (state.zoom_pct as f64 / 100.0),
+                            scale: effective_scale(scale, state.zoom_pct),
                         };
                         if let Some(sess) = HintSession::from_json(val_str, new_tab, yank, grid) {
                             state.hints = Some(sess);
@@ -1159,7 +1238,7 @@ fn handle_cdp_message(
                                     cw,
                                     ch,
                                     state.row_offset(),
-                                    scale,
+                                    effective_scale(scale, state.zoom_pct),
                                     extra_out,
                                 );
                                 state.ui_dirty = true;
@@ -1406,6 +1485,8 @@ fn handle_cdp_message(
                 state.set_notice("Copied");
             } else if name == "__chrominal_notice" && !payload.is_empty() {
                 state.set_notice(payload);
+            } else if name == "__chrominal_contextmenu" && !payload.is_empty() {
+                open_context_menu(state, payload, term_size, scale);
             } else if name == "__chrominal_focus" && state.mode != Mode::Browser {
                 let editable = payload == "1";
                 if editable && state.mode == Mode::Normal {
@@ -1473,13 +1554,18 @@ fn reset_viewport_graphics(
     state.frame_gen = state.frame_gen.wrapping_add(1);
     state.ready_frame = None;
     state.last_scroll_y = None;
+    state.click_tracker.reset();
     layers.reset(out);
     state.cursor.invalidate();
     if state.mode == Mode::Visual {
         let (cw, ch) = term_size.cell_px();
-        state
-            .cursor
-            .encode_show(cw, ch, state.row_offset(), scale, out);
+        state.cursor.encode_show(
+            cw,
+            ch,
+            state.row_offset(),
+            effective_scale(scale, state.zoom_pct),
+            out,
+        );
     }
     if let Overlay::Picker(ref mut p) = state.overlay {
         p.invalidate_previews();
@@ -1506,12 +1592,13 @@ fn activate_current_tab_screencast(
         if let Some(sid) = tab.session_id.as_deref() {
             let _ = state.screencast.on_reset();
             let vp_rows = state.viewport_rows(term_size.rows);
-            let _ = resize_viewport(
+            let _ = resize_viewport_zoomed(
                 chrome,
                 sid,
                 term_size,
                 vp_rows,
                 scale,
+                state.zoom_pct,
                 state.screencast.active,
                 state.screencast.quality,
                 wt,
@@ -1624,6 +1711,10 @@ fn handle_key(
         }
         Overlay::Dialog(_) => {
             handle_dialog_key(state, key, chrome);
+            return;
+        }
+        Overlay::ContextMenu(_) => {
+            handle_context_menu_key(state, key, chrome, extra_out);
             return;
         }
         Overlay::Help => {
@@ -1739,11 +1830,12 @@ fn handle_visual_key(
 ) {
     state.ui_dirty = true;
     let (cw, ch) = term_size.cell_px();
-    let max_x = ((term_size.width_px as f64) / scale).round() as i32;
-    let max_y =
-        (((state.viewport_rows(term_size.rows) as u32 * ch as u32) as f64) / scale).round() as i32;
-    let step_x = ((cw as f64) / scale).round().max(4.0) as i32;
-    let step_y = ((ch as f64) / scale).round().max(4.0) as i32;
+    let eff_scale = effective_scale(scale, state.zoom_pct);
+    let max_x = ((term_size.width_px as f64) / eff_scale).round() as i32;
+    let max_y = (((state.viewport_rows(term_size.rows) as u32 * ch as u32) as f64) / eff_scale)
+        .round() as i32;
+    let step_x = ((cw as f64) / eff_scale).round().max(4.0) as i32;
+    let step_y = ((ch as f64) / eff_scale).round().max(4.0) as i32;
     let sid = state.tabs.active_session_id().map(str::to_string);
 
     let mut moved = false;
@@ -1884,7 +1976,7 @@ fn handle_visual_key(
     if moved {
         state
             .cursor
-            .encode_place(cw, ch, state.row_offset(), scale, extra_out);
+            .encode_place(cw, ch, state.row_offset(), eff_scale, extra_out);
         if state.cursor.should_send_hover() {
             if let Some(ref s) = sid {
                 let buttons = if state.cursor.dragging { 1 } else { 0 };
@@ -1904,14 +1996,33 @@ fn handle_visual_key(
 }
 
 fn click_at(chrome: &mut ChromeProcess, sid: &str, x: i32, y: i32, button: &str) {
+    let buttons: u8 = match button {
+        "right" => 2,
+        "middle" => 4,
+        _ => 1,
+    };
     let _ = chrome.send(
         "Input.dispatchMouseEvent",
-        json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1 }),
+        json!({
+            "type": "mousePressed",
+            "x": x,
+            "y": y,
+            "button": button,
+            "buttons": buttons,
+            "clickCount": 1,
+        }),
         Some(sid),
     );
     let _ = chrome.send(
         "Input.dispatchMouseEvent",
-        json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1 }),
+        json!({
+            "type": "mouseReleased",
+            "x": x,
+            "y": y,
+            "button": button,
+            "buttons": 0,
+            "clickCount": 1,
+        }),
         Some(sid),
     );
 }
@@ -2110,12 +2221,13 @@ fn submit_prompt(
                     state.show_top_bar = !state.show_top_bar;
                     reset_viewport_graphics(state, layers, term_size, scale, extra_out);
                     if let Some(ref s) = sid {
-                        let _ = resize_viewport(
+                        let _ = resize_viewport_zoomed(
                             chrome,
                             s,
                             term_size,
                             state.viewport_rows(term_size.rows),
                             scale,
+                            state.zoom_pct,
                             state.screencast.active,
                             state.screencast.quality,
                             wt,
@@ -2153,7 +2265,7 @@ fn dispatch_action(
             state.pending_scroll.1 = state.pending_scroll.1.saturating_add(dy);
         }
         Action::ScrollHalfPage { down } => {
-            let factor = scale * (state.zoom_pct as f64 / 100.0);
+            let factor = effective_scale(scale, state.zoom_pct);
             let half = ((term_size.height_px as f64 / factor) / 2.0)
                 .round()
                 .max(100.0) as i32;
@@ -2302,9 +2414,13 @@ fn dispatch_action(
         Action::EnterVisual => {
             state.mode = Mode::Visual;
             let (cw, ch) = term_size.cell_px();
-            state
-                .cursor
-                .encode_show(cw, ch, state.row_offset(), scale, extra_out);
+            state.cursor.encode_show(
+                cw,
+                ch,
+                state.row_offset(),
+                effective_scale(scale, state.zoom_pct),
+                extra_out,
+            );
             state.ui_dirty = true;
         }
         Action::ZoomIn => {
@@ -2401,7 +2517,7 @@ pub fn mouse_to_css(
     if px_y < top_px || px_y >= bot_px {
         return None;
     }
-    let factor = scale * (zoom_pct as f64 / 100.0);
+    let factor = effective_scale(scale, zoom_pct);
     let css_x = (px_x / factor).round().max(0.0) as i32;
     let css_y = ((px_y - top_px) / factor).round().max(0.0) as i32;
     Some((css_x, css_y))
@@ -2418,6 +2534,7 @@ fn dispatch_mouse(
     pixel_mouse: bool,
     scale: f64,
     zoom_pct: u16,
+    click_tracker: &mut ClickTracker,
 ) {
     let Some((x, y)) = mouse_to_css(
         m.x,
@@ -2432,8 +2549,13 @@ fn dispatch_mouse(
         return;
     };
     let (kind, button, buttons, click_count) = match m.kind {
-        MouseKind::Down(b) => ("mousePressed", mouse_button(b), mouse_button_mask(b), 1),
-        MouseKind::Up(b) => ("mouseReleased", mouse_button(b), 0, 1),
+        MouseKind::Down(b) => (
+            "mousePressed",
+            mouse_button(b),
+            mouse_button_mask(b),
+            click_tracker.on_down(b, x, y, Instant::now()),
+        ),
+        MouseKind::Up(b) => ("mouseReleased", mouse_button(b), 0, click_tracker.on_up(b)),
         MouseKind::Move(btns) => ("mouseMoved", "none", btns, 0),
         _ => return,
     };
@@ -2533,6 +2655,8 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
             picker.render(frame, area);
         } else if let Overlay::Dialog(ref dlg) = state.overlay {
             dialog::render_dialog(frame, area, dlg);
+        } else if let Overlay::ContextMenu(ref menu) = state.overlay {
+            menu.render(frame, area);
         } else if matches!(state.overlay, Overlay::Help) {
             dialog::render_help(frame, area);
         }
@@ -2725,22 +2849,6 @@ fn start_screencast(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resize_viewport(
-    chrome: &mut ChromeProcess,
-    sid: &str,
-    term_size: TermSize,
-    vp_rows: u16,
-    scale: f64,
-    fmt: ActiveFormat,
-    quality: u8,
-    wt: &mut WindowTracker,
-) -> Result<(), String> {
-    resize_viewport_zoomed(
-        chrome, sid, term_size, vp_rows, scale, 100, fmt, quality, wt,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn resize_viewport_zoomed(
     chrome: &mut ChromeProcess,
     sid: &str,
@@ -2754,6 +2862,7 @@ fn resize_viewport_zoomed(
 ) -> Result<(), String> {
     let (_, cell_h) = term_size.cell_px();
     let vp_height_px = (vp_rows as u32) * (cell_h as u32);
+    let eff_scale = effective_scale(scale, zoom_pct);
     let (css_w, css_h) = zoomed_css_dims(term_size.width_px, vp_height_px, scale, zoom_pct);
     let _ = wt.desired_window_bounds((css_w, css_h));
     chrome.send(
@@ -2761,13 +2870,164 @@ fn resize_viewport_zoomed(
         json!({
             "width": css_w,
             "height": css_h,
-            "deviceScaleFactor": scale,
+            "deviceScaleFactor": eff_scale,
             "mobile": false,
         }),
         Some(sid),
     )?;
     start_screencast(chrome, sid, term_size, vp_rows, fmt, quality)?;
     Ok(())
+}
+
+fn open_context_menu(state: &mut AppState, payload: &str, term_size: TermSize, scale: f64) {
+    let v: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+    let css_x = v.get("x").and_then(|n| n.as_f64()).unwrap_or(0.0);
+    let css_y = v.get("y").and_then(|n| n.as_f64()).unwrap_or(0.0);
+    let (cw, ch) = term_size.cell_px();
+    let eff = effective_scale(scale, state.zoom_pct);
+    let col = ((css_x * eff).round().max(0.0) as u32 / cw.max(1) as u32) as u16;
+    let row =
+        state.row_offset() + ((css_y * eff).round().max(0.0) as u32 / ch.max(1) as u32) as u16;
+    let menu = ContextMenuState::from_payload(payload, col, row, state.active_url());
+    state.click_tracker.reset();
+    state.overlay = Overlay::ContextMenu(menu);
+    state.ui_dirty = true;
+}
+
+fn mouse_to_cell(x: u16, y: u16, term_size: TermSize, pixel_mouse: bool) -> (u16, u16) {
+    if pixel_mouse {
+        let (cw, ch) = term_size.cell_px();
+        (
+            x.saturating_sub(1) / cw.max(1),
+            y.saturating_sub(1) / ch.max(1),
+        )
+    } else {
+        (x.saturating_sub(1), y.saturating_sub(1))
+    }
+}
+
+fn handle_context_menu_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeProcess,
+    extra_out: &mut Vec<u8>,
+) {
+    state.ui_dirty = true;
+    match (&key.code, key.mods.ctrl) {
+        (KeyCode::Esc, _) | (KeyCode::Char('q'), false) => state.overlay = Overlay::None,
+        (KeyCode::Down, _) | (KeyCode::Char('j'), false) | (KeyCode::Char('n'), true) => {
+            if let Overlay::ContextMenu(ref mut menu) = state.overlay {
+                menu.move_down();
+            }
+        }
+        (KeyCode::Up, _) | (KeyCode::Char('k'), false) | (KeyCode::Char('p'), true) => {
+            if let Overlay::ContextMenu(ref mut menu) = state.overlay {
+                menu.move_up();
+            }
+        }
+        (KeyCode::Enter, _) | (KeyCode::Char(' '), false) => {
+            let action = match &state.overlay {
+                Overlay::ContextMenu(menu) => menu.selected_action(),
+                _ => None,
+            };
+            state.overlay = Overlay::None;
+            if let Some(act) = action {
+                execute_context_menu_action(state, act, chrome, extra_out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_context_menu_mouse(
+    state: &mut AppState,
+    m: &MouseEvent,
+    chrome: &mut ChromeProcess,
+    term_size: TermSize,
+    pixel_mouse: bool,
+    extra_out: &mut Vec<u8>,
+) {
+    let area = Rect::new(0, 0, term_size.cols, term_size.rows);
+    let (col, row) = mouse_to_cell(m.x, m.y, term_size, pixel_mouse);
+    match m.kind {
+        MouseKind::Move(_) => {
+            if let Overlay::ContextMenu(ref mut menu) = state.overlay {
+                if let Some(idx) = menu.hit_test(area, col, row) {
+                    if menu.selected != idx {
+                        menu.selected = idx;
+                        state.ui_dirty = true;
+                    }
+                }
+            }
+        }
+        MouseKind::Down(0) => {
+            let action = match &state.overlay {
+                Overlay::ContextMenu(menu) => menu
+                    .hit_test(area, col, row)
+                    .and_then(|idx| menu.items.get(idx))
+                    .map(|item| item.action.clone()),
+                _ => None,
+            };
+            state.overlay = Overlay::None;
+            state.ui_dirty = true;
+            if let Some(act) = action {
+                execute_context_menu_action(state, act, chrome, extra_out);
+            }
+        }
+        MouseKind::Down(_) => {
+            state.overlay = Overlay::None;
+            state.ui_dirty = true;
+        }
+        _ => {}
+    }
+}
+
+fn execute_context_menu_action(
+    state: &mut AppState,
+    action: ContextMenuAction,
+    chrome: &mut ChromeProcess,
+    extra_out: &mut Vec<u8>,
+) {
+    let sid = state.tabs.active_session_id().map(str::to_string);
+    match action {
+        ContextMenuAction::OpenLinkNewTab(url) => {
+            navigate_url(chrome, sid.as_deref(), &url, true);
+        }
+        ContextMenuAction::CopyText { notice, text } => {
+            emit_osc52(extra_out, &text);
+            state.last_yank = Some(text);
+            state.set_notice(notice);
+        }
+        ContextMenuAction::Back => {
+            send_stuck_probe(state, chrome);
+            if let Some(ref s) = sid {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "history.back()" }),
+                    Some(s),
+                );
+            }
+        }
+        ContextMenuAction::Forward => {
+            send_stuck_probe(state, chrome);
+            if let Some(ref s) = sid {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "history.forward()" }),
+                    Some(s),
+                );
+            }
+        }
+        ContextMenuAction::Reload => {
+            send_stuck_probe(state, chrome);
+            if let Some(ref s) = sid {
+                let _ = chrome.send("Page.reload", json!({ "ignoreCache": false }), Some(s));
+                if let Some(t) = state.tabs.active_mut() {
+                    t.loading = true;
+                }
+            }
+        }
+    }
 }
 
 fn handle_dialog_key(state: &mut AppState, key: &KeyEvent, chrome: &mut ChromeProcess) {
@@ -2851,6 +3111,7 @@ fn apply_zoom(
         return;
     }
     state.zoom_pct = new_zoom;
+    let _ = state.screencast.on_reset();
     reset_viewport_graphics(state, layers, term_size, scale, extra_out);
     if let Some(sid) = state.tabs.active_session_id() {
         let _ = resize_viewport_zoomed(
@@ -2974,5 +3235,60 @@ mod tests {
         assert_eq!(jpeg_capture_dims(930, 1050), (930, 1050));
         assert_eq!(jpeg_capture_dims(1280, 720), (1280, 720));
         assert_eq!(jpeg_capture_dims(3140, 1748), (1280, 712));
+    }
+
+    #[test]
+    fn click_tracker_counts_double_and_triple_clicks() {
+        let mut ct = ClickTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(ct.on_down(0, 100, 200, t0), 1);
+        assert_eq!(ct.on_up(0), 1);
+
+        // Rapid second click within 5px -> double click.
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(ct.on_down(0, 102, 198, t1), 2);
+        assert_eq!(ct.on_up(0), 2);
+
+        // Rapid third click -> triple click.
+        let t2 = t1 + Duration::from_millis(200);
+        assert_eq!(ct.on_down(0, 101, 200, t2), 3);
+        assert_eq!(ct.on_up(0), 3);
+
+        // Fourth click cycles back to 1.
+        let t3 = t2 + Duration::from_millis(200);
+        assert_eq!(ct.on_down(0, 101, 200, t3), 1);
+
+        // Slow click (>500ms) resets to 1.
+        let t4 = t3 + Duration::from_millis(600);
+        assert_eq!(ct.on_down(0, 101, 200, t4), 1);
+
+        // Moved >5px resets to 1.
+        let t5 = t4 + Duration::from_millis(100);
+        assert_eq!(ct.on_down(0, 120, 200, t5), 1);
+
+        // Different button resets to 1.
+        let t6 = t5 + Duration::from_millis(100);
+        assert_eq!(ct.on_down(2, 120, 200, t6), 1);
+        assert_eq!(ct.on_up(2), 1);
+    }
+
+    #[test]
+    fn effective_scale_and_zoomed_mouse_mapping() {
+        assert!((effective_scale(1.0, 150) - 1.5).abs() < 1e-9);
+        assert!((effective_scale(2.0, 50) - 1.0).abs() < 1e-9);
+        let ts = TermSize {
+            cols: 100,
+            rows: 30,
+            width_px: 1000,
+            height_px: 600,
+        };
+        assert_eq!(
+            mouse_to_css(151, 111, ts, 1, 28, true, 1.0, 150),
+            Some((100, 60))
+        );
+        assert_eq!(
+            mouse_to_css(101, 71, ts, 1, 28, true, 1.0, 50),
+            Some((200, 100))
+        );
     }
 }

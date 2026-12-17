@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod bars;
+pub mod context_menu;
 pub mod dialog;
 pub mod fuzzy;
 pub mod picker;

@@ -57,6 +57,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
     • Picker  (T)           — Telescope-style fuzzy tab switcher
     • Prompt  (o/O / /? / :) — Inline bottom-bar editor
     • Dialog  (Chrome event) — JS alert / confirm / prompt modal
+    • ContextMenu (r-click)  — Contextual browser menu (mouse/keyboard)
 ```
 
 ### Why `Insert` and `Browser` Are Separate
@@ -116,7 +117,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 ### Insert & Browser Modes
 * **Insert:** All text and editing keys go to Chrome; `Esc` blurs the focused element and returns to `Normal`. Bracketed paste forwards via `Input.insertText`.
 * **Browser:** Entered with `b`; all keys (including `Esc`) go to Chrome; `Shift+Esc` (or `Ctrl-]`) returns to `Normal`.
-* **Mouse:** Pointer movement, clicks, drags, and wheel scrolling are forwarded to Chrome in `Normal`, `Browser`, and `Insert` modes (ignored over overlays and in `Visual`/`Hints`).
+* **Mouse:** Pointer movement, clicks (including double/triple-click tracking), drags, and wheel scrolling are forwarded to Chrome in `Normal`, `Browser`, and `Insert` modes (ignored over modals and in `Visual`/`Hints`). Unhandled right-clicks open a mouse- and keyboard-navigable TUI context menu (links, images, selection, navigation) without interfering with web apps that provide their own `contextmenu` handler.
 
 ### Inline Prompt (`o`, `O`, `/`, `?`, `:`)
 * Standard single-line editing (`Left`/`Right`, `Home`/`End`, `Ctrl-a`/`Ctrl-e`, `Ctrl-w`, `Ctrl-u`, `Backspace`, `Delete`, bracketed paste).

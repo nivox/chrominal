@@ -106,6 +106,7 @@ Installed on every attached tab via `Page.addScriptToEvaluateOnNewDocument` and 
 * **Clipboard bridge:** Hooks `copy`/`cut` events and `navigator.clipboard.writeText`, forwarding text through a binding so `chrominal` emits **OSC 52** to the terminal (works locally and over SSH).
 * **Passkey refusal:** Rejects non-conditional `navigator.credentials.get/create` (`publicKey`) with `NotAllowedError` and notifies the UI, preventing unshowable headless WebAuthn sheets from hanging mouse/key input and allowing sites to offer fallback sign-in.
 * **Editable focus hook:** Reports `focusin`/`focusout` on `<input>`, `<textarea>`, and `contenteditable` elements to drive automatic Insert mode transitions.
+* **Context menu hook:** Listens for `contextmenu` in the bubble phase and defers via `setTimeout(..., 0)` to check `!e.defaultPrevented`; unhandled right-clicks report element context (`x`, `y`, `href`, `src`, `selection`, `editable`) through `__chrominal_contextmenu` to open a TUI context menu without interfering with web apps that implement custom right-click menus.
 * **File choosers & JS dialogs:** Enables `Page.setInterceptFileChooserDialog(true)` (surfaces a status notice in v1) and listens for `Page.javascriptDialogOpening` (presents an inline modal so an open dialog never freezes the page).
 * **Stuck-page probe:** Before navigation commands that can block on an infinite JS loop, sends a lightweight `Runtime.evaluate(0)` probe; if unanswered for 5 s, terminates execution off-thread via `Runtime.terminateExecution`.
 * **UA & client-hint consistency:** Replaces `HeadlessChrome` with `Chrome` in `Emulation.setUserAgentOverride` and supplies matching `userAgentMetadata` client hints for normal site compatibility (no CAPTCHA or anti-bot bypassing).
@@ -122,9 +123,9 @@ Before launching Chrome:
 4. Send a `DECRQM` query (`CSI ? 1016 $ p`) to confirm SGR pixel-mouse support, plus terminal identity (`XTVERSION` / `TERM_PROGRAM`) to detect known quirks (e.g., WezTerm's overlapping-placement bug → force whole-frame mode).
 
 ### Terminal Modes, Sizing & Input
-* Raw `termios`, alternate screen, synchronized updates (`CSI ? 2026 h/l`), focus reporting (`1004`), bracketed paste (`2004`), SGR mouse (`1000;1003;1006`, plus pixel-mouse `1016` when confirmed by `DECRQM`). Mouse movement, clicks, drags (with `buttons`/`modifiers`), and wheel events are mapped to CSS pixels (accounting for top bar offset, `scale`, and `zoom_pct`) and forwarded in Normal, Browser, and Insert modes (ignored over overlays and in Visual/Hints). Keyboard scrolls (`j`/`k`/`h`/`l`/`d`/`u`) coalesce per batch into a single compositor-level `mouseWheel` event.
+* Raw `termios`, alternate screen, synchronized updates (`CSI ? 2026 h/l`), focus reporting (`1004`), bracketed paste (`2004`), SGR mouse (`1000;1003;1006`, plus pixel-mouse `1016` when confirmed by `DECRQM`). Mouse movement, clicks (with multi-click `clickCount` 1–3 tracking for double/triple-click), drags (with `buttons`/`modifiers`), and wheel events are mapped to CSS pixels (accounting for top bar offset, `scale`, and `zoom_pct`) and forwarded in Normal, Browser, and Insert modes (interactive with the context menu overlay when open; ignored over other overlays and in Visual/Hints). Keyboard scrolls (`j`/`k`/`h`/`l`/`d`/`u`) coalesce per batch into a single compositor-level `mouseWheel` event.
 * **Kitty keyboard protocol (level 1, `CSI > 1 u`):** Disambiguates `Esc`, `Shift+Esc`, `Ctrl+I` vs `Tab`, and `Cmd` on macOS. In legacy terminals without Kitty keyboard support, a ~15–25 ms timeout disambiguates a lone `Esc` from an escape sequence prefix.
-* **Size & DPR:** Reads `TIOCGWINSZ` (falling back to `CSI 16 t` for cell pixel dimensions), refreshed via `SIGWINCH` and a 100 ms poll for late pane-layout updates. `--scale` defaults to `2` on macOS and `1` on Linux. Zoom divides the CSS viewport and renders scaled whole frames.
+* **Size & DPR:** Reads `TIOCGWINSZ` (falling back to `CSI 16 t` for cell pixel dimensions), refreshed via `SIGWINCH` and a 100 ms poll for late pane-layout updates. `--scale` defaults to `2` on macOS and `1` on Linux. Zoom divides the CSS viewport and sets `deviceScaleFactor` to `scale * (zoom_pct / 100)` so Chrome renders crisp 1:1 native pixels without terminal upscaling.
 
 ### Z-Index Layering Contract
 ```text
@@ -140,7 +141,7 @@ To keep SSH bandwidth and local latency minimal, each decoded PNG/JPEG is compar
 1. **Dominant-region scroll detection:** When scroll/key input occurred recently, divide the frame into cell-wide columns (sampling 1 in 4). Rows unique within a column vote on vertical shift; if ≥50% of viewport width shares a dominant non-zero shift, shift existing Kitty placements with `a=p` and patch only fixed sidebars/headers and the newly exposed band.
 2. **Re-placement & retention:** Existing Kitty images are re-placed with shifted source rects (`x,y,w,h`) and sub-cell pixel offsets (`X,Y`). Scrolled-off images are retained up to **2 pages** of height for instant scroll-back.
 3. **Cropped delta rects & covered-strip eviction:** Remaining changed regions are cropped to their horizontal bounding box (splitting across exposed-band transitions and >2× width jumps so sidebars don't merge with headers), uploaded as raw RGB rects with ascending `z` (still `< -2³⁰`), and any prior placement fully covered by a new rect is immediately evicted and freed. Downscaled JPEG captures scale cleanly to the viewport via cell-snapped `c`/`r` placements.
-4. **Compaction, reset & memory budget:** Past **96 placements** or **200 MB** of terminal image bytes, compact into a whole frame; flatten stacked patches when idle; emit `a=d,d=A` on `reset()` (tab switch, resize, zoom, `:topbar`) so no ghost placements can survive. Fall back to whole-frame PNG when >50% of the page changed, during zoom, or on WezTerm.
+4. **Compaction, reset & memory budget:** Past **96 placements** or **200 MB** of terminal image bytes, compact into a whole frame; flatten stacked patches when idle; emit `a=d,d=A` on `reset()` (tab switch, resize, zoom, `:topbar`) so no ghost placements can survive. Fall back to whole-frame PNG when >50% of the page changed or on WezTerm.
 
 ### Transfer Paths
 * **Local shared memory (`t=s,f=24`, primary):** Write raw RGB pixels into a `0600` POSIX shared memory object (`/chr-<pid>-<n>`); the terminal opens, reads, and unlinks it. Unread objects are reaped after 64 draws and on exit.
@@ -196,6 +197,7 @@ src/
     ├── mod.rs
     ├── backend.rs     # Custom ratatui Backend -> &mut Vec<u8>
     ├── bars.rs        # Optional 1-row top bar & 1-row bottom status bar
+    ├── context_menu.rs # Contextual right-click menu overlay
     ├── prompt.rs      # Inline line editor (o/O, /?, :)
     ├── picker.rs      # Generic Telescope-style floating 2-pane picker
     └── fuzzy.rs       # Built-in subsequence fuzzy scorer
