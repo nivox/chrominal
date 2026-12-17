@@ -385,7 +385,7 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
         .find(|e| e.get("ev").and_then(|v| v.as_str()) == Some("caps"))
     {
         out.push_str(&format!(
-            "Caps: transfer={} local_fs={} force_whole={} probe_ms={} xtversion={:?}\n",
+            "Caps: transfer={} local_fs={} force_whole={} probe_ms={} xtversion={:?} reply={:?}\n",
             caps.get("transfer").and_then(|v| v.as_str()).unwrap_or("?"),
             caps.get("local_fs")
                 .and_then(|v| v.as_bool())
@@ -395,6 +395,9 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
                 .unwrap_or(false),
             caps.get("probe_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
             caps.get("xtversion").and_then(|v| v.as_str()).unwrap_or(""),
+            caps.get("raw_reply_preview")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
         ));
     }
     if let Some(ts) = events
@@ -453,15 +456,35 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
         .filter_map(|e| e.get("write_ms").and_then(|v| v.as_f64()))
         .collect();
 
+    let mut wait_ms: Vec<f64> = events
+        .iter()
+        .filter(|e| e.get("ev").and_then(|v| v.as_str()) == Some("writer_flush"))
+        .filter_map(|e| e.get("wait_ms").and_then(|v| v.as_f64()))
+        .collect();
+    let dropped_submits = events
+        .iter()
+        .filter(|e| {
+            e.get("ev").and_then(|v| v.as_str()) == Some("writer_submit")
+                && e.get("dropped").and_then(|v| v.as_bool()) == Some(true)
+        })
+        .count();
+    let idle_flattens = events
+        .iter()
+        .filter(|e| e.get("ev").and_then(|v| v.as_str()) == Some("idle_flatten"))
+        .count();
+
     out.push_str(&format!(
-        "Frame renders: {} modes={:?}\n",
+        "Frame renders: {} modes={:?} idle_flattens={} dropped_submits={}\n",
         tot_ms.len(),
-        modes
+        modes,
+        idle_flattens,
+        dropped_submits
     ));
     out.push_str(&format!("  b64_ms:    {}\n", stats_line(&mut b64_ms)));
     out.push_str(&format!("  decode_ms: {}\n", stats_line(&mut dec_ms)));
     out.push_str(&format!("  layers_ms: {}\n", stats_line(&mut lay_ms)));
     out.push_str(&format!("  total_ms:  {}\n", stats_line(&mut tot_ms)));
+    out.push_str(&format!("  wait_ms:   {}\n", stats_line(&mut wait_ms)));
     out.push_str(&format!(
         "  write_ms:  {}\n",
         stats_line(&mut write_ms.clone())
@@ -484,25 +507,31 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
             .find(|x| x.get("ev").and_then(|v| v.as_str()) == Some("cdp_frame"));
         let next_ren = events[idx + 1..]
             .iter()
-            .find(|x| x.get("ev").and_then(|v| v.as_str()) == Some("frame_render"));
-        let next_flu = events[idx + 1..]
-            .iter()
-            .find(|x| x.get("ev").and_then(|v| v.as_str()) == Some("writer_flush"));
+            .enumerate()
+            .find(|(_, x)| x.get("ev").and_then(|v| v.as_str()) == Some("frame_render"));
+        let next_flu = next_ren.and_then(|(off, _)| {
+            events[idx + 1 + off + 1..]
+                .iter()
+                .find(|x| x.get("ev").and_then(|v| v.as_str()) == Some("writer_flush"))
+        });
         let dt = |ev: Option<&Value>| {
             ev.and_then(|x| x.get("t_ms").and_then(|v| v.as_f64()))
                 .map(|t| format!("{:.1}ms", t - t_key))
                 .unwrap_or_else(|| "-".to_string())
         };
         let mode = next_ren
-            .and_then(|x| x.get("mode").and_then(|v| v.as_str()))
+            .and_then(|(_, x)| x.get("mode").and_then(|v| v.as_str()))
             .unwrap_or("-");
         let bytes = next_ren
-            .and_then(|x| x.get("bytes_out").and_then(|v| v.as_u64()))
+            .and_then(|(_, x)| x.get("bytes_out").and_then(|v| v.as_u64()))
             .unwrap_or(0);
+        let wms = next_flu
+            .and_then(|x| x.get("write_ms").and_then(|v| v.as_f64()))
+            .unwrap_or(0.0);
         out.push_str(&format!(
-            "  {code} @ {t_key:.1}ms -> cdp_frame={} render={} flush={} mode={mode} bytes={bytes}\n",
+            "  {code} @ {t_key:.1}ms -> cdp_frame={} render={} flush={} (write={wms:.2}ms) mode={mode} bytes={bytes}\n",
             dt(next_cdp),
-            dt(next_ren),
+            dt(next_ren.map(|(_, x)| x)),
             dt(next_flu),
         ));
     }

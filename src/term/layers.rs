@@ -133,12 +133,14 @@ impl Layers {
         }
 
         let regions = self.find_scroll_regions(view);
-        let mut scrolled = false;
-        if regions.iter().any(|r| r.dy != 0) {
-            scrolled = self.apply_scroll_regions(view, &regions, out);
-        }
+        let exposed = if regions.iter().any(|r| r.dy != 0) {
+            self.apply_scroll_regions(view, &regions, out)
+        } else {
+            None
+        };
 
-        let (changed_px, strips) = find_changed_strips(&self.prev_rgb, view.rgb, view.w, view.h);
+        let (changed_px, strips) =
+            find_changed_strips(&self.prev_rgb, view.rgb, view.w, view.h, exposed);
         let total_px = (view.w as usize) * (view.h as usize);
         let over_half = total_px > 0 && changed_px * 2 > total_px;
         let over_limits = self.placed.len() + strips.len() > MAX_PLACEMENTS
@@ -157,7 +159,11 @@ impl Layers {
         self.prev_rgb.clear();
         self.prev_rgb.extend_from_slice(view.rgb);
         UpdateStats {
-            mode: if scrolled { "scroll_delta" } else { "delta" },
+            mode: if exposed.is_some() {
+                "scroll_delta"
+            } else {
+                "delta"
+            },
             strips: strips.len(),
             placed_count: self.placed.len(),
         }
@@ -210,7 +216,7 @@ impl Layers {
         view: &FrameView<'_>,
         regions: &[ScrollRegion],
         out: &mut Vec<u8>,
-    ) -> bool {
+    ) -> Option<(u32, u32)> {
         // Fast path: uniform vertical scroll across the whole viewport.
         let single_dy = if regions.len() == 1 && regions[0].dy != 0 {
             Some(regions[0].dy)
@@ -218,12 +224,10 @@ impl Layers {
             None
         };
 
-        let Some(dy) = single_dy else {
-            return false;
-        };
+        let dy = single_dy?;
         let overlap_h = (view.h as i32 - dy.abs()).max(0) as u32;
         if overlap_h < view.h / 4 {
-            return false;
+            return None;
         }
 
         let cw = view.cell_w.max(1) as u32;
@@ -236,6 +240,13 @@ impl Layers {
             let vis_top = p.y.max(0);
             let vis_bot = (p.y + p.h as i32).min(view.h as i32);
             if vis_bot <= vis_top {
+                out.extend_from_slice(
+                    format!(
+                        "\x1b_Ga=d,d=i,i={},p={},q=2;\x1b\\",
+                        p.image_id, p.placement_id
+                    )
+                    .as_bytes(),
+                );
                 continue;
             }
             let clip_top = (vis_top - p.y) as u32;
@@ -281,7 +292,11 @@ impl Layers {
             img.y_offset += dy;
         }
         self.evict_out_of_retention(retention, out);
-        true
+        if dy > 0 {
+            Some((view.h - shift_rows as u32, view.h))
+        } else {
+            Some((0, shift_rows as u32))
+        }
     }
 
     fn emit_delta_strips(
@@ -612,7 +627,13 @@ fn hash_row_slice(rgb: &[u8], w: u32, y: u32, x0: u32, cw: u32) -> u64 {
     h
 }
 
-fn find_changed_strips(prev: &[u8], curr: &[u8], w: u32, h: u32) -> (usize, Vec<(u32, u32)>) {
+fn find_changed_strips(
+    prev: &[u8],
+    curr: &[u8],
+    w: u32,
+    h: u32,
+    exposed: Option<(u32, u32)>,
+) -> (usize, Vec<(u32, u32)>) {
     let row_bytes = (w * 3) as usize;
     let mut changed_px = 0usize;
     let mut strips = Vec::new();
@@ -620,7 +641,8 @@ fn find_changed_strips(prev: &[u8], curr: &[u8], w: u32, h: u32) -> (usize, Vec<
 
     for y in 0..h {
         let off = (y as usize) * row_bytes;
-        if prev[off..off + row_bytes] != curr[off..off + row_bytes] {
+        let in_exposed = exposed.is_some_and(|(e0, e1)| y >= e0 && y < e1);
+        if in_exposed || prev[off..off + row_bytes] != curr[off..off + row_bytes] {
             changed_px += w as usize;
             if in_strip.is_none() {
                 in_strip = Some(y);
@@ -813,5 +835,67 @@ mod tests {
             );
         }
         assert!(layers.placed.len() <= MAX_PLACEMENTS);
+    }
+
+    #[test]
+    fn scroll_marks_exposed_uniform_rows_dirty() {
+        let w = 128;
+        let h = 128;
+        let mut f1 = vec![0xf6u8; (w * h * 3) as usize];
+        // Put a distinct bar at y=40..44 in f1, shifted to y=8..12 in f2 (dy=32).
+        for y in 40..44 {
+            for x in 0..w {
+                let idx = ((y * w + x) * 3) as usize;
+                f1[idx] = 20;
+                f1[idx + 1] = 80;
+                f1[idx + 2] = 200;
+            }
+        }
+        let mut f2 = vec![0xf6u8; (w * h * 3) as usize];
+        for y in 8..12 {
+            for x in 0..w {
+                let idx = ((y * w + x) * 3) as usize;
+                f2[idx] = 20;
+                f2[idx + 1] = 80;
+                f2[idx + 2] = 200;
+            }
+        }
+        let mut layers = Layers::new();
+        let mut temp = None;
+        let mut out = Vec::new();
+        layers.update(
+            &FrameView {
+                rgb: &f1,
+                png_bytes: None,
+                w,
+                h,
+                cell_w: 8,
+                cell_h: 16,
+                row_offset: 1,
+                force_whole: false,
+                scroll_dy_hint: None,
+            },
+            &mut temp,
+            &mut out,
+        );
+        out.clear();
+        let stats = layers.update(
+            &FrameView {
+                rgb: &f2,
+                png_bytes: None,
+                w,
+                h,
+                cell_w: 8,
+                cell_h: 16,
+                row_offset: 1,
+                force_whole: false,
+                scroll_dy_hint: Some(32),
+            },
+            &mut temp,
+            &mut out,
+        );
+        assert_eq!(stats.mode, "scroll_delta");
+        assert_eq!(stats.strips, 1);
+        assert!(String::from_utf8_lossy(&out).contains("v=32,"));
     }
 }
