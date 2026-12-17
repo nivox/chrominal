@@ -9,6 +9,7 @@ pub struct CliArgs {
     pub scale: f64,
     pub no_top_bar: bool,
     pub whole_frame: bool,
+    pub trace: Option<String>,
     pub url: String,
     pub show_help: bool,
     pub show_version: bool,
@@ -30,6 +31,7 @@ pub fn usage() -> &'static str {
        --scale <f64>     Fixed device pixel ratio for Chrome screencast (env: CHROMINAL_SCALE)\n\
        --no-top-bar      Start with the 1-row top bar hidden\n\
        --whole-frame     Force whole-frame PNG rendering (env: CHROMINAL_TRANSFER=png)\n\
+       --trace <path>    Write JSONL observability trace (env: CHROMINAL_TRACE)\n\
        -h, --help        Print this help message\n\
        -V, --version     Print version\n"
 }
@@ -52,6 +54,7 @@ where
     let mut whole_frame = env_lookup("CHROMINAL_TRANSFER")
         .map(|v| v.eq_ignore_ascii_case("png"))
         .unwrap_or(false);
+    let mut trace = env_lookup("CHROMINAL_TRACE").filter(|s| !s.is_empty());
     let mut url: Option<String> = None;
     let mut show_help = false;
     let mut show_version = false;
@@ -90,11 +93,21 @@ where
                     .ok_or_else(|| "--scale requires a value".to_string())?;
                 scale = parse_scale(val)?;
             }
+            "--trace" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "--trace requires a value".to_string())?;
+                trace = Some(val.clone());
+            }
             _ if arg.starts_with("--chrome=") => {
                 chrome = Some(arg["--chrome=".len()..].to_string());
             }
             _ if arg.starts_with("--scale=") => {
                 scale = parse_scale(&arg["--scale=".len()..])?;
+            }
+            _ if arg.starts_with("--trace=") => {
+                trace = Some(arg["--trace=".len()..].to_string());
             }
             _ if arg.starts_with('-') => {
                 return Err(format!("unknown option: {arg}"));
@@ -114,6 +127,7 @@ where
         scale,
         no_top_bar,
         whole_frame,
+        trace,
         url: url.unwrap_or_else(|| DEFAULT_URL.to_string()),
         show_help,
         show_version,

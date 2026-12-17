@@ -44,6 +44,13 @@ pub struct FrameView<'a> {
     pub scroll_dy_hint: Option<i32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateStats {
+    pub mode: &'static str,
+    pub strips: usize,
+    pub placed_count: usize,
+}
+
 pub struct Layers {
     pub width: u32,
     pub height: u32,
@@ -101,7 +108,7 @@ impl Layers {
         view: &FrameView<'_>,
         temp_dir: &mut Option<TempFrameDir>,
         out: &mut Vec<u8>,
-    ) {
+    ) -> UpdateStats {
         self.last_update = Instant::now();
 
         let size_changed = self.placed.is_empty()
@@ -109,17 +116,26 @@ impl Layers {
             || self.height != view.h
             || self.prev_rgb.len() != view.rgb.len();
         if view.force_whole || size_changed {
-            self.emit_whole(view, temp_dir, out);
-            return;
+            let mode = self.emit_whole(view, temp_dir, out);
+            return UpdateStats {
+                mode,
+                strips: 0,
+                placed_count: self.placed.len(),
+            };
         }
 
         if self.prev_rgb == view.rgb {
-            return;
+            return UpdateStats {
+                mode: "noop",
+                strips: 0,
+                placed_count: self.placed.len(),
+            };
         }
 
         let regions = self.find_scroll_regions(view);
+        let mut scrolled = false;
         if regions.iter().any(|r| r.dy != 0) {
-            self.apply_scroll_regions(view, &regions, out);
+            scrolled = self.apply_scroll_regions(view, &regions, out);
         }
 
         let (changed_px, strips) = find_changed_strips(&self.prev_rgb, view.rgb, view.w, view.h);
@@ -129,13 +145,22 @@ impl Layers {
             || self.total_bytes >= MAX_TERMINAL_BYTES
             || self.next_z + (strips.len() as i32) >= MAX_Z;
         if over_half || over_limits {
-            self.emit_whole(view, temp_dir, out);
-            return;
+            let mode = self.emit_whole(view, temp_dir, out);
+            return UpdateStats {
+                mode,
+                strips: 0,
+                placed_count: self.placed.len(),
+            };
         }
 
         self.emit_delta_strips(view, &strips, temp_dir, out);
         self.prev_rgb.clear();
         self.prev_rgb.extend_from_slice(view.rgb);
+        UpdateStats {
+            mode: if scrolled { "scroll_delta" } else { "delta" },
+            strips: strips.len(),
+            placed_count: self.placed.len(),
+        }
     }
 
     pub fn maybe_idle_flatten(
@@ -185,7 +210,7 @@ impl Layers {
         view: &FrameView<'_>,
         regions: &[ScrollRegion],
         out: &mut Vec<u8>,
-    ) {
+    ) -> bool {
         // Fast path: uniform vertical scroll across the whole viewport.
         let single_dy = if regions.len() == 1 && regions[0].dy != 0 {
             Some(regions[0].dy)
@@ -194,11 +219,11 @@ impl Layers {
         };
 
         let Some(dy) = single_dy else {
-            return;
+            return false;
         };
         let overlap_h = (view.h as i32 - dy.abs()).max(0) as u32;
         if overlap_h < view.h / 4 {
-            return;
+            return false;
         }
 
         let cw = view.cell_w.max(1) as u32;
@@ -256,6 +281,7 @@ impl Layers {
             img.y_offset += dy;
         }
         self.evict_out_of_retention(retention, out);
+        true
     }
 
     fn emit_delta_strips(
@@ -316,7 +342,7 @@ impl Layers {
         view: &FrameView<'_>,
         temp_dir: &mut Option<TempFrameDir>,
         out: &mut Vec<u8>,
-    ) {
+    ) -> &'static str {
         for img in self.live_images.drain(..) {
             graphics::encode_delete_image(out, img.id);
         }
@@ -346,15 +372,18 @@ impl Layers {
 
         // On SSH (no local temp_dir), pass through Chrome's already-compressed PNG
         // instead of re-compressing 6-10 MB of raw RGB with miniz_oxide.
-        if temp_dir.is_none() {
+        let mode = if temp_dir.is_none() {
             if let Some(png) = view.png_bytes {
                 graphics::encode_png_upload_and_place(out, png, spec, place);
+                "whole_png"
             } else {
                 graphics::encode_rgb_upload_and_place(out, view.rgb, spec, place, temp_dir);
+                "whole_rgb"
             }
         } else {
             graphics::encode_rgb_upload_and_place(out, view.rgb, spec, place, temp_dir);
-        }
+            "whole_rgb"
+        };
 
         self.record_image(id, view.rgb.len(), 0);
         self.placed.push(PlacedRect {
@@ -372,6 +401,7 @@ impl Layers {
         self.prev_rgb.clear();
         self.prev_rgb.extend_from_slice(view.rgb);
         self.has_deltas = false;
+        mode
     }
 
     fn alloc_image_id(&mut self) -> u32 {

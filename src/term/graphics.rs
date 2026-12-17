@@ -143,6 +143,7 @@ fn cleanup_stale_temp_dirs() {
 }
 
 pub fn probe_terminal_caps() -> Result<(TerminalCaps, Option<TempFrameDir>), String> {
+    let probe_start = Instant::now();
     let mut temp_dir = TempFrameDir::create().ok();
     let temp_probe_path = temp_dir
         .as_mut()
@@ -219,6 +220,34 @@ pub fn probe_terminal_caps() -> Result<(TerminalCaps, Option<TempFrameDir>), Str
     let xtversion = parse_xtversion(&text).unwrap_or_default();
     let term_program = env::var("TERM_PROGRAM").unwrap_or_default();
     let force_whole_frame = is_wezterm(&xtversion, &term_program);
+
+    if crate::trace::is_enabled() {
+        let preview: String = text
+            .chars()
+            .take(120)
+            .map(|c| {
+                if c == '\x1b' {
+                    '^'
+                } else if c.is_control() {
+                    '.'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        crate::trace::log(
+            "caps",
+            serde_json::json!({
+                "probe_ms": (probe_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                "transfer": format!("{transfer:?}"),
+                "local_fs": local_fs,
+                "force_whole": force_whole_frame,
+                "xtversion": xtversion,
+                "term_program": term_program,
+                "raw_reply_preview": preview,
+            }),
+        );
+    }
 
     Ok((
         TerminalCaps {

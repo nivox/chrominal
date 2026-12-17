@@ -7,6 +7,7 @@ mod input;
 mod profile;
 mod tabs;
 mod term;
+mod trace;
 mod ui;
 
 fn main() {
@@ -24,6 +25,17 @@ fn main() {
     if args.show_version {
         println!("chrominal {}", cli::VERSION);
         return;
+    }
+    trace::init(args.trace.as_deref());
+    if trace::is_enabled() {
+        trace::log(
+            "startup",
+            serde_json::json!({
+                "scale": args.scale,
+                "whole_frame": args.whole_frame,
+                "url": args.url,
+            }),
+        );
     }
     if let Err(e) = app::run(args) {
         eprintln!("chrominal: {e}");

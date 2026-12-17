@@ -79,6 +79,27 @@ fn page_for(path: &str) -> String {
 <a href="/">Back Home</a>
 </body></html>"#
             .to_string(),
+        "/hn" => {
+            let mut rows = String::new();
+            for i in 1..=100 {
+                rows.push_str(&format!(
+                    r#"<tr><td style="color:#828282;text-align:right;padding:3px 6px;">{i}.</td><td style="padding:3px 4px;"><a href="/second" style="color:#000;text-decoration:none;">Show HN: Terminal browser story item #{i} with realistic title length</a> <span style="color:#828282;font-size:11px;">(example{i}.org)</span></td></tr>
+<tr><td></td><td style="color:#828282;font-size:11px;padding:0 4px 8px;">{} points by user{i} 2 hours ago | <a href="/second" style="color:#828282;">{} comments</a></td></tr>"#,
+                    10 + (i * 7) % 300,
+                    (i * 13) % 180
+                ));
+            }
+            format!(
+                r#"<!doctype html>
+<html><head><title>Hacker News Fixture</title></head>
+<body style="margin:0;background:#fff;font-family:Verdana,Geneva,sans-serif;font-size:13px;">
+<div style="width:85%;margin:8px auto;background:#f6f6ef;">
+  <div style="background:#ff6600;padding:4px 8px;font-weight:bold;color:#000;">Hacker News Fixture &nbsp; new | past | comments | ask | show | jobs | submit</div>
+  <table style="border-collapse:collapse;width:100%;">{rows}</table>
+</div>
+</body></html>"#
+            )
+        }
         "/scroll" => {
             let mut blocks = String::new();
             for i in 0..40 {

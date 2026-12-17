@@ -120,7 +120,7 @@ impl Drop for RawTty {
 
 #[derive(Default)]
 struct WriterState {
-    pending: Option<Vec<u8>>,
+    pending: Option<(Vec<u8>, Instant)>,
     busy: bool,
     shutdown: bool,
 }
@@ -135,8 +135,22 @@ impl WriterThread {
         let state = Arc::new((Mutex::new(WriterState::default()), Condvar::new()));
         let bg = Arc::clone(&state);
         let handle = thread::spawn(move || {
-            while let Some(payload) = wait_next_payload(&bg) {
+            while let Some((payload, queued_at)) = wait_next_payload(&bg) {
+                let wait_ms = (queued_at.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                let w_start = Instant::now();
                 write_sync_frame(&payload);
+                if crate::trace::is_enabled() {
+                    let write_ms =
+                        (w_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    crate::trace::log(
+                        "writer_flush",
+                        serde_json::json!({
+                            "bytes": payload.len(),
+                            "wait_ms": wait_ms,
+                            "write_ms": write_ms,
+                        }),
+                    );
+                }
                 if mark_writer_idle(&bg) {
                     if let Some(cb) = &on_idle {
                         cb();
@@ -153,13 +167,32 @@ impl WriterThread {
     pub fn submit(&self, frame: Vec<u8>) {
         let (lock, cvar) = &*self.state;
         if let Ok(mut guard) = lock.lock() {
-            match guard.pending {
-                Some(ref mut prev) if prev.len() < 512 * 1024 => {
+            let bytes = frame.len();
+            let (queued_before, dropped) = match guard.pending {
+                Some((ref mut prev, _)) if prev.len() < 512 * 1024 => {
+                    let qb = prev.len();
                     prev.extend_from_slice(&frame);
+                    (qb, false)
                 }
-                _ => {
-                    guard.pending = Some(frame);
+                Some((ref prev, _)) => {
+                    let qb = prev.len();
+                    guard.pending = Some((frame, Instant::now()));
+                    (qb, true)
                 }
+                None => {
+                    guard.pending = Some((frame, Instant::now()));
+                    (0, false)
+                }
+            };
+            if crate::trace::is_enabled() {
+                crate::trace::log(
+                    "writer_submit",
+                    serde_json::json!({
+                        "bytes": bytes,
+                        "queued_before": queued_before,
+                        "dropped": dropped,
+                    }),
+                );
             }
             cvar.notify_all();
         }
@@ -187,15 +220,15 @@ impl WriterThread {
     }
 }
 
-fn wait_next_payload(bg: &(Mutex<WriterState>, Condvar)) -> Option<Vec<u8>> {
+fn wait_next_payload(bg: &(Mutex<WriterState>, Condvar)) -> Option<(Vec<u8>, Instant)> {
     let (lock, cvar) = bg;
     let mut guard = lock.lock().ok()?;
     while guard.pending.is_none() && !guard.shutdown {
         guard = cvar.wait(guard).ok()?;
     }
-    let buf = guard.pending.take()?;
+    let item = guard.pending.take()?;
     guard.busy = true;
-    Some(buf)
+    Some(item)
 }
 
 fn write_sync_frame(payload: &[u8]) {

@@ -166,6 +166,19 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let (caps, mut temp_dir) = graphics::probe_terminal_caps()?;
     let mut term_size = TermSize::query()?;
     let cached_cell_px = term_size.cell_px();
+    if crate::trace::is_enabled() {
+        crate::trace::log(
+            "term_size",
+            json!({
+                "cols": term_size.cols,
+                "rows": term_size.rows,
+                "width_px": term_size.width_px,
+                "height_px": term_size.height_px,
+                "cell_w": cached_cell_px.0,
+                "cell_h": cached_cell_px.1,
+            }),
+        );
+    }
     raw_tty
         .enter_alt_screen()
         .map_err(|e| format!("failed to enter alt screen: {e}"))?;
@@ -275,6 +288,16 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                             }
                         },
                         TermEvent::Key(key) => {
+                            if crate::trace::is_enabled() {
+                                crate::trace::log(
+                                    "input_key",
+                                    json!({
+                                        "code": format!("{:?}", key.code),
+                                        "ctrl": key.mods.ctrl,
+                                        "shift": key.mods.shift,
+                                    }),
+                                );
+                            }
                             handle_key(
                                 &mut state,
                                 &key,
@@ -404,7 +427,19 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 &mut frame_buf,
             );
         } else {
-            layers.maybe_idle_flatten(row_offset, &mut temp_dir, &mut frame_buf);
+            let idle_start = Instant::now();
+            let before = frame_buf.len();
+            if layers.maybe_idle_flatten(row_offset, &mut temp_dir, &mut frame_buf)
+                && crate::trace::is_enabled()
+            {
+                crate::trace::log(
+                    "idle_flatten",
+                    json!({
+                        "ms": (idle_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                        "bytes_out": frame_buf.len().saturating_sub(before),
+                    }),
+                );
+            }
         }
 
         if let Overlay::Picker(ref mut picker) = state.overlay {
@@ -431,10 +466,22 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 Duration::from_millis(100)
             };
             if !chrome.ack_queue.is_empty() && last_ack.elapsed() >= ack_interval {
+                let mut acked = 0usize;
                 if ack_interval == Duration::ZERO {
-                    while let Ok(true) = chrome.ack_next_screencast(sid) {}
-                } else {
-                    let _ = chrome.ack_next_screencast(sid);
+                    while let Ok(true) = chrome.ack_next_screencast(sid) {
+                        acked += 1;
+                    }
+                } else if let Ok(true) = chrome.ack_next_screencast(sid) {
+                    acked = 1;
+                }
+                if acked > 0 && crate::trace::is_enabled() {
+                    crate::trace::log(
+                        "ack",
+                        json!({
+                            "count": acked,
+                            "interval_ms": ack_interval.as_millis() as u64,
+                        }),
+                    );
                 }
                 last_ack = Instant::now();
             }
@@ -475,6 +522,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
 
     chrome.shutdown();
     writer.shutdown();
+    crate::trace::flush();
     drop(raw_tty);
     Ok(())
 }
@@ -742,6 +790,18 @@ fn handle_cdp_message(
                         .pointer("/params/metadata/scrollOffsetY")
                         .and_then(|v| v.as_f64())
                         .map(|v| v.round() as i32);
+                    if crate::trace::is_enabled() {
+                        crate::trace::log(
+                            "cdp_frame",
+                            json!({
+                                "frame_id": msg.pointer("/params/sessionId").and_then(|v| v.as_i64()),
+                                "b64_len": data_b64.len(),
+                                "scroll_y": sy,
+                                "dev_w": msg.pointer("/params/metadata/deviceWidth").and_then(|v| v.as_f64()),
+                                "dev_h": msg.pointer("/params/metadata/deviceHeight").and_then(|v| v.as_f64()),
+                            }),
+                        );
+                    }
                     *newest_frame = Some((data_b64.to_string(), sy));
                 }
             } else if let Some(sid) = msg_sid {
@@ -769,6 +829,12 @@ fn handle_cdp_message(
             }
         }
         "Page.loadEventFired" | "Page.frameStoppedLoading" => {
+            if crate::trace::is_enabled() {
+                crate::trace::log(
+                    "cdp_load",
+                    json!({ "method": method, "session_id": msg_sid }),
+                );
+            }
             if let Some(sid) = msg_sid {
                 if let Some(idx) = state.tabs.find_by_session(sid) {
                     state.tabs.tabs[idx].loading = false;
@@ -1883,9 +1949,12 @@ fn render_page_frame(
     temp_dir: &mut Option<TempFrameDir>,
     out: &mut Vec<u8>,
 ) {
+    let t0 = Instant::now();
+    let before_out = out.len();
     let Ok(png_bytes) = base64::decode(data_b64) else {
         return;
     };
+    let t_b64 = t0.elapsed();
     if force_whole {
         out.extend_from_slice(&graphics::encode_whole_png_frame(
             &png_bytes,
@@ -1898,13 +1967,33 @@ fn render_page_frame(
                 rows: vp_rows,
             },
         ));
+        if crate::trace::is_enabled() {
+            crate::trace::log(
+                "frame_render",
+                json!({
+                    "b64_len": data_b64.len(),
+                    "png_len": png_bytes.len(),
+                    "b64_ms": ms_f64(t_b64),
+                    "decode_ms": 0.0,
+                    "layers_ms": ms_f64(t0.elapsed() - t_b64),
+                    "total_ms": ms_f64(t0.elapsed()),
+                    "mode": "whole_png",
+                    "strips": 0,
+                    "placed_count": 1,
+                    "bytes_out": out.len().saturating_sub(before_out),
+                }),
+            );
+        }
         return;
     }
+    let t_dec0 = Instant::now();
     if let Ok((w, h, rgb)) = graphics::decode_png_rgb(&png_bytes) {
+        let t_dec = t_dec0.elapsed();
         let (cw, cropped) =
             WindowTracker::crop_rgb_if_clamped(rgb, w, h, term_size.width_px as u32);
         let (cell_w, cell_h) = term_size.cell_px();
-        layers.update(
+        let t_lay0 = Instant::now();
+        let stats = layers.update(
             &FrameView {
                 rgb: &cropped,
                 png_bytes: Some(&png_bytes),
@@ -1919,7 +2008,32 @@ fn render_page_frame(
             temp_dir,
             out,
         );
+        let t_lay = t_lay0.elapsed();
+        if crate::trace::is_enabled() {
+            crate::trace::log(
+                "frame_render",
+                json!({
+                    "b64_len": data_b64.len(),
+                    "png_len": png_bytes.len(),
+                    "b64_ms": ms_f64(t_b64),
+                    "decode_ms": ms_f64(t_dec),
+                    "layers_ms": ms_f64(t_lay),
+                    "total_ms": ms_f64(t0.elapsed()),
+                    "w": cw,
+                    "h": h,
+                    "scroll_dy_hint": scroll_dy_hint,
+                    "mode": stats.mode,
+                    "strips": stats.strips,
+                    "placed_count": stats.placed_count,
+                    "bytes_out": out.len().saturating_sub(before_out),
+                }),
+            );
+        }
     }
+}
+
+fn ms_f64(d: Duration) -> f64 {
+    (d.as_secs_f64() * 1000.0 * 100.0).round() / 100.0
 }
 
 fn resize_viewport(

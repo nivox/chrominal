@@ -1,0 +1,23 @@
+# Reproducible open + scroll scenario
+wait_image 20000
+sleep 500
+dump 01_initial
+mark scroll_j1
+key j
+wait_next_image 10000
+sleep 200
+dump 02_after_j1
+mark scroll_j2
+key j
+wait_next_image 10000
+sleep 200
+dump 03_after_j2
+sleep 1500
+dump 04_after_idle
+mark scroll_k1
+key k
+wait_next_image 10000
+sleep 200
+dump 05_after_k1
+key :q\r
+exit 10000

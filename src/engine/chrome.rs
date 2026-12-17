@@ -205,6 +205,13 @@ impl ChromeProcess {
             Command::new(chrome_bin)
         };
 
+        let stderr_stdio = env::var("CHROMINAL_CHROME_STDERR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|p| File::create(p).ok())
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
+
         cmd.arg("--headless=new")
             .arg("--remote-debugging-pipe")
             .arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -216,7 +223,7 @@ impl ChromeProcess {
             .arg("--disable-features=PasswordManagerOnboarding,AutofillServerCommunication")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_stdio);
 
         unsafe {
             cmd.pre_exec(move || cdp::setup_child_fds(child_read_fd, child_write_fd));
@@ -270,6 +277,12 @@ impl ChromeProcess {
         });
         if let Some(sid) = session_id {
             msg["sessionId"] = Value::String(sid.to_string());
+        }
+        if crate::trace::is_enabled() {
+            crate::trace::log(
+                "cdp_send",
+                json!({ "id": id, "method": method, "session_id": session_id }),
+            );
         }
         cdp::write_frame(&mut self.writer, &msg)?;
         Ok(id)
