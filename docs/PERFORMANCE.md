@@ -57,16 +57,17 @@ Every line in the trace file is a JSON object with a common envelope:
 | Event (`ev`) | Fields | Description |
 | :--- | :--- | :--- |
 | `startup` | `scale`, `whole_frame`, `url` | Logged once after CLI parsing |
-| `caps` | `probe_ms`, `transfer`, `local_fs`, `force_whole`, `xtversion`, `term_program`, `raw_reply_preview` | Terminal capability probe result (`raw_reply_preview` shows the first 120 chars of the terminal reply with `ESC` rendered as `^`) |
+| `caps` | `probe_ms`, `transfer`, `local_fs`, `force_whole`, `pixel_mouse`, `xtversion`, `term_program`, `raw_reply_preview` | Terminal capability probe result (`transfer` is `SharedMem`, `LocalTempFile`, or `InlineZlib`; `raw_reply_preview` shows the first 120 chars of the terminal reply with `ESC` rendered as `^`) |
 | `term_size` | `cols`, `rows`, `width_px`, `height_px`, `cell_w`, `cell_h` | Initial queried terminal dimensions |
 | `cdp_send` | `id`, `method`, `session_id` | Outgoing CDP request written to fd 3 |
+| `screencast_format` | `format`, `max_w`, `max_h`, `quality` | Logged whenever `Page.startScreencast` starts or switches between `png` and `jpeg` |
 | `cdp_frame` | `frame_id`, `b64_len`, `scroll_y`, `dev_w`, `dev_h` | Incoming `Page.screencastFrame` event from Chrome |
 | `cdp_load` | `method`, `session_id` | `Page.loadEventFired` or `Page.frameStoppedLoading` |
 | `input_key` | `code`, `ctrl`, `shift` | Decoded keyboard event received by the main loop |
-| `frame_render` | `b64_len`, `png_len`, `b64_ms`, `decode_ms`, `layers_ms`, `total_ms`, `w`, `h`, `scroll_dy_hint`, `mode`, `strips`, `placed_count`, `bytes_out` | Per-frame decode + compositor timing and output size |
+| `frame_render` | `b64_len`, `png_len`, `format`, `b64_ms`, `decode_ms`, `layers_ms`, `total_ms`, `w`, `h`, `scroll_dy_hint`, `mode`, `strips`, `placed_count`, `bytes_out` | Per-frame decode + compositor timing, active format (`png`/`jpeg`), and output size |
 | `idle_flatten` | `ms`, `bytes_out` | Triggered when `Layers` flattens stacked delta strips after 1 s idle |
 | `ack` | `count`, `interval_ms` | Screencast frame acknowledgements sent to Chrome |
-| `writer_submit` | `bytes`, `queued_before`, `dropped` | Frame bytes queued for the background PTY writer thread (`dropped: true` if pending queue exceeded 512 KB) |
+| `writer_submit` | `bytes`, `queued_before`, `dropped` | Frame bytes queued for the background PTY writer thread (appended without dropping; `dropped: false`) |
 | `writer_flush` | `bytes`, `wait_ms`, `write_ms` | Background PTY writer completed writing a synchronized `CSI ? 2026 h/l` frame to stdout |
 
 ### `frame_render.mode` Values

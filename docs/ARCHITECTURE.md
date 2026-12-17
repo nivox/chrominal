@@ -10,7 +10,7 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
 * **External browser engine only:** Drive the system-installed Chrome or Chromium binary with a dedicated profile. Security patches come from the OS/package manager rather than an embedded Electron/Chromium runtime.
 * **Pixel-accurate terminal rendering:** Render web pages using the Kitty graphics protocol with differential scroll/patch updates so interaction feels responsive both locally and over SSH.
 * **Cross-platform Unix:** Support macOS (Apple Silicon and Intel) and Linux, including headless machines accessed over SSH (no X11/Wayland required).
-* **Lean Rust binary:** Minimal dependency footprint (`libc`, `miniz_oxide`, `png`, `serde_json`, plus `ratatui` core with `default-features = false` and no `crossterm`). No async runtime and no WebSocket library.
+* **Lean Rust binary:** Minimal dependency footprint (`libc`, `miniz_oxide`, `png`, `zune-jpeg`, `serde_json`, plus `ratatui` core with `default-features = false` and no `crossterm`). No async runtime and no WebSocket library.
 * **First-class tabs:** Multi-tab browsing with popup support (`window.opener`) and single-tab UI focus.
 
 ### Non-Goals (v1)
@@ -24,7 +24,7 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
 
 ## 2. Data Flow & Threading Model
 
-`chrominal` uses **four OS threads** and a single-owner event loop (no async runtime):
+`chrominal` uses **five OS threads** and a single-owner event loop (no async runtime):
 
 ```text
                        keys, mouse, replies
@@ -48,7 +48,8 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
   * Multiple pending screencast frames → keep only the newest.
   * Burst of mouse moves → keep only the last.
   * Burst of wheel ticks → sum into one scroll event.
-* **Background writer thread:** Owns stdout writes so a slow terminal or congested SSH link never stalls input dispatch to Chrome. The main thread tracks whether the previous frame has finished writing; if the writer is busy, newer frames overwrite the pending slot and the writer wakes the main thread when ready. On exit, the main thread waits at most **1 second** for the writer so a wedged terminal cannot hang shutdown.
+* **Frame decoder thread:** Single-slot worker (`FrameDecoderThread`, latest-frame-wins) that runs `base64::decode` and PNG/JPEG decoding off the main thread so keyboard and mouse input remain responsive during video or heavy pages. Each request carries a `frame_gen` generation counter so stale frames from a previous tab/resize/zoom are discarded.
+* **Background writer thread:** Owns stdout writes so a slow terminal or congested SSH link never stalls input dispatch to Chrome. `WriterThread::submit` appends pending bytes without dropping (so `a=d` deletes and `ratatui` UI diffs are never lost), while the main thread gates new page-frame rendering on `writer.is_idle()` and wakes on `WriterIdle`. On exit, the main thread waits at most **1 second** for the writer so a wedged terminal cannot hang shutdown.
 
 ---
 
@@ -72,6 +73,7 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
   * `--hide-scrollbars`, `--no-first-run`, `--no-default-browser-check`
   * `--disable-extensions`
   * `--disable-features=PasswordManagerOnboarding,AutofillServerCommunication`
+  * Optional `--autoplay-policy=user-gesture-required` when `--no-autoplay` is passed.
 * **Sandbox stays ON:** Never passes `--no-sandbox`.
 * **Startup watchdog (20 s):** A watchdog thread kills Chrome if it does not answer initial CDP handshakes within 20 seconds (catches macOS Keychain or Linux keyring hangs over SSH) and reports actionable guidance. On headless SSH environments where keychain prompts block startup, `--use-mock-keychain` (macOS) or `--password-store=basic` (Linux) can be used, with the documented tradeoff that cookies are stored unencrypted inside the `0700` profile directory.
 * **Clean shutdown & orphan prevention:** Handles `SIGINT`, `SIGTERM`, and `SIGHUP` (dropped SSH sessions). Sends `Browser.close` so cookies/storage flush to disk, waits up to **2 seconds**, then escalates to `SIGTERM` → `SIGKILL`. On Linux, sets `PR_SET_PDEATHSIG(SIGKILL)` in `pre_exec` so an abrupt crash of `chrominal` does not leave orphaned headless Chrome processes.
@@ -82,12 +84,13 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
 * **Single active screencast:** Only the currently visible tab runs `Page.startScreencast`. Background tabs stop screencasting to save CPU and retain their last decoded frame plus a downscaled thumbnail for instant switching and tab-picker previews.
 
 ### Screencast Capture & Pacing
-* Uses `Page.startScreencast` (`format: "png"`). Chrome renders screencast frames at CSS-pixel resolution unless `--force-device-scale-factor` is set at launch, so DPR is fixed per Chrome process.
-* **FIFO ack queue:** Every `Page.screencastFrame` must be acknowledged with `Page.screencastFrameAck` in order (dropping an ack stalls Chrome permanently).
-* **Adaptive pacing:**
-  * Active (input/command within 500 ms): acknowledge immediately.
-  * Idle: acknowledge at most once every 100 ms.
-  * Terminal unfocused (mode `1004` focus-out): acknowledge at most once every 500 ms.
+* **Adaptive `PNG ↔ JPEG` screencast:** Defaults to `--format auto` (overridable via `--format png|jpeg` and `--quality 1-100`, default `75`). Starts in full-resolution lossless `PNG`, switches to `JPEG` (width capped at `1280` px; 1:1 native on narrower panes) on 2 consecutive heavy frames (`≥ 350 KB` or `≥ 30 ms` decode, with a 2 s streak decay) or bursts (`≥ 4` substantial frames in 500 ms), and upgrades back to full-res `PNG` after 800 ms without substantial visual changes (`changed_px >= 16_000`) or scroll input (with a 3 s cooldown). Format switches flush pending acks and send `Page.stopScreencast` before `Page.startScreencast`.
+* **Stall recovery:** A 1.5 s post-load watchdog restarts the screencast if a page finishes loading without emitting a frame.
+* **Session-tagged FIFO ack queue:** Every `Page.screencastFrame` is acknowledged with `Page.screencastFrameAck` in order (dropping an ack stalls Chrome permanently). Pending acks are flushed before tab switches or screencast restarts.
+* **Adaptive pacing:** Active acks are gated on `writer.is_idle() && !decoder.is_busy()` with a minimum interval:
+  * Active (input/command within 500 ms): at most once every 33 ms (~30 fps).
+  * Idle: at most once every 100 ms.
+  * Terminal unfocused (mode `1004` focus-out): at most once every 500 ms.
 
 ### macOS Headless Window Tracker
 On macOS, `--headless=new` sizes screencast frames to the headless window minus a chrome frame margin (~143 px vertically), stops emitting frames after a window resize until the screencast restarts, and enforces a 500 px minimum window width:
@@ -115,11 +118,11 @@ Installed on every attached tab via `Page.addScriptToEvaluateOnNewDocument` and 
 Before launching Chrome:
 1. Check `TMUX`, `STY`, `ZELLIJ` — warn/exit clearly if the terminal does not answer Kitty graphics (multiplexers are out of scope for v1).
 2. Send a 1-px Kitty graphics query (`a=q`) followed by Primary Device Attributes (`DA1`). Since terminals reply in order, receiving `DA1` without a Kitty reply means Kitty graphics are unsupported.
-3. Send a 1-px temp-file Kitty query (`a=q,t=t`) to detect whether the terminal shares the local filesystem (succeeds locally; fails over SSH).
-4. Query terminal identity (`XTVERSION` / `TERM_PROGRAM`) to detect known quirks (e.g., WezTerm's overlapping-placement bug → force whole-frame mode).
+3. Send a 1-px POSIX shared-memory query (`a=q,t=s`) and a 1-px temp-file query (`a=q,t=t`, preferring `/tmp`) to detect whether the terminal shares local memory/filesystem (succeeds locally; fails over SSH).
+4. Send a `DECRQM` query (`CSI ? 1016 $ p`) to confirm SGR pixel-mouse support, plus terminal identity (`XTVERSION` / `TERM_PROGRAM`) to detect known quirks (e.g., WezTerm's overlapping-placement bug → force whole-frame mode).
 
 ### Terminal Modes, Sizing & Input
-* Raw `termios`, alternate screen, synchronized updates (`CSI ? 2026 h/l`), focus reporting (`1004`), bracketed paste (`2004`), SGR mouse (`1006`) with pixel-mouse (`1016`) confirmation query.
+* Raw `termios`, alternate screen, synchronized updates (`CSI ? 2026 h/l`), focus reporting (`1004`), bracketed paste (`2004`), SGR mouse (`1000;1003;1006`, plus pixel-mouse `1016` when confirmed by `DECRQM`). Mouse movement, clicks, drags (with `buttons`/`modifiers`), and wheel events are mapped to CSS pixels (accounting for top bar offset, `scale`, and `zoom_pct`) and forwarded in Normal, Browser, and Insert modes (ignored over overlays and in Visual/Hints). Keyboard scrolls (`j`/`k`/`h`/`l`/`d`/`u`) coalesce per batch into a single compositor-level `mouseWheel` event.
 * **Kitty keyboard protocol (level 1, `CSI > 1 u`):** Disambiguates `Esc`, `Shift+Esc`, `Ctrl+I` vs `Tab`, and `Cmd` on macOS. In legacy terminals without Kitty keyboard support, a ~15–25 ms timeout disambiguates a lone `Esc` from an escape sequence prefix.
 * **Size & DPR:** Reads `TIOCGWINSZ` (falling back to `CSI 16 t` for cell pixel dimensions), refreshed via `SIGWINCH` and a 100 ms poll for late pane-layout updates. `--scale` defaults to `2` on macOS and `1` on Linux. Zoom divides the CSS viewport and renders scaled whole frames.
 
@@ -133,15 +136,16 @@ Before launching Chrome:
 ```
 
 ### Differential `Layers` Compositor (`layers.rs`)
-To keep SSH bandwidth and local latency minimal, each decoded PNG is compared against the frame currently on screen:
-1. **Column-wise scroll detection:** Divide the frame into cell-wide columns (sampling 1 in 4). Rows unique within a column vote on vertical shift; adjacent columns with the same shift merge into regions (preserving fixed sidebars while scrolling content).
+To keep SSH bandwidth and local latency minimal, each decoded PNG/JPEG is compared against the frame currently on screen (exact for PNG; per-channel tolerance `4` for JPEG):
+1. **Dominant-region scroll detection:** When scroll/key input occurred recently, divide the frame into cell-wide columns (sampling 1 in 4). Rows unique within a column vote on vertical shift; if ≥50% of viewport width shares a dominant non-zero shift, shift existing Kitty placements with `a=p` and patch only fixed sidebars/headers and the newly exposed band.
 2. **Re-placement & retention:** Existing Kitty images are re-placed with shifted source rects (`x,y,w,h`) and sub-cell pixel offsets (`X,Y`). Scrolled-off images are retained up to **2 pages** of height for instant scroll-back.
-3. **Delta strips:** Remaining changed regions are sent as raw RGB strips stacked with ascending `z` (still `< -2³⁰`).
-4. **Compaction & memory budget:** Past **96 placements**, compact the tightest band into one strip; enforce a terminal image-byte budget (e.g., **200 MB**) and flatten stacked patches when idle. Fall back to a whole frame when >50% of the page changed, during zoom, or on terminals with overlapping-placement bugs (WezTerm).
+3. **Cropped delta rects & covered-strip eviction:** Remaining changed regions are cropped to their horizontal bounding box (splitting across exposed-band transitions and >2× width jumps so sidebars don't merge with headers), uploaded as raw RGB rects with ascending `z` (still `< -2³⁰`), and any prior placement fully covered by a new rect is immediately evicted and freed. Downscaled JPEG captures scale cleanly to the viewport via cell-snapped `c`/`r` placements.
+4. **Compaction, reset & memory budget:** Past **96 placements** or **200 MB** of terminal image bytes, compact into a whole frame; flatten stacked patches when idle; emit `a=d,d=A` on `reset()` (tab switch, resize, zoom, `:topbar`) so no ghost placements can survive. Fall back to whole-frame PNG when >50% of the page changed, during zoom, or on WezTerm.
 
 ### Transfer Paths
-* **Local (`t=t,f=24`):** Write raw RGB pixels into a `0700` `mkdtemp` directory under `$TMPDIR` (`0600` files); the terminal reads and unlinks each file. Unread files are reaped after 64 draws, and stale directories from crashed processes are cleaned at startup.
-* **Remote / SSH (`t=d,f=24,o=z`):** Compress strips with zlib level 3 (`miniz_oxide`) and transmit inline in 4096-byte base64 chunks. *(Tip: on OpenSSH 10+, setting `ObscureKeystrokeTiming no` for trusted hosts removes the 20 ms small-packet pacing delay.)*
+* **Local shared memory (`t=s,f=24`, primary):** Write raw RGB pixels into a `0600` POSIX shared memory object (`/chr-<pid>-<n>`); the terminal opens, reads, and unlinks it. Unread objects are reaped after 64 draws and on exit.
+* **Local temp file (`t=t,f=24`, fallback):** Write raw RGB pixels into a `0700` `mkdtemp` directory (preferring `/tmp`, then `$TMPDIR`, `0600` files); the terminal reads and unlinks each file. Unread files are reaped after 64 draws, and stale directories from crashed processes are cleaned at startup.
+* **Remote / SSH (`t=d,f=24,o=z`):** Compress rects with zlib level 3 (`miniz_oxide`) and transmit inline in 4096-byte base64 chunks (passing through Chrome's PNG `f=100` for whole PNG frames). *(Tip: on OpenSSH 10+, setting `ObscureKeystrokeTiming no` for trusted hosts removes the 20 ms small-packet pacing delay.)*
 
 ### `ratatui` Integration (`src/ui/backend.rs`)
 * Uses `ratatui` core only (`default-features = false`, **no** `crossterm`) with a small custom `Backend` writing ANSI escapes into `&mut Vec<u8>`.

@@ -44,7 +44,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
                        ┌──────────────────────────┐
            ┌──────────►│          NORMAL          │◄──────────┐
            │           └─┬──────┬──────┬───────┬──┘           │
-           │ Esc         │v     │f/F   │i or   │Shift+Esc     │ Shift+Esc
+           │ Esc         │v     │f/F   │i or   │b             │ Shift+Esc
            │             ▼      ▼      │focus  ▼              │ (or Ctrl-])
       ┌────┴─────┐  ┌────────┐ ┌─────┐ │  ┌─────────┐         │
       │  INSERT  │◄─┤ VISUAL │ │HINTS│ │  │ BROWSER │─────────┘
@@ -54,7 +54,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
                      (Esc→Normal + blur)
 
   Transient overlays from Normal (Esc returns to Normal):
-    • Picker  (b / T)       — Telescope-style fuzzy tab switcher
+    • Picker  (T)           — Telescope-style fuzzy tab switcher
     • Prompt  (o/O / /? / :) — Inline bottom-bar editor
     • Dialog  (Chrome event) — JS alert / confirm / prompt modal
 ```
@@ -81,8 +81,8 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `f` / `F` / `yf` | Hints: click in current tab / open in new tab / yank link URL |
 | `v` | Enter **Visual** (cursor) mode |
 | `i` | Enter **Insert** mode |
-| `Shift+Esc` (`Ctrl-]`) | Enter **Browser** (passthrough) mode |
-| `b` or `T` | Open Telescope-style **Tab Switcher** |
+| `b` | Enter **Browser** (passthrough) mode |
+| `T` | Open Telescope-style **Tab Switcher** |
 | `t` | Open new tab (focuses `o` prompt) |
 | `x` | Close current tab |
 | `gt` / `gT` / `Ctrl-^` | Next tab / previous tab / last-used tab |
@@ -115,7 +115,8 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 ### Insert & Browser Modes
 * **Insert:** All text and editing keys go to Chrome; `Esc` blurs the focused element and returns to `Normal`. Bracketed paste forwards via `Input.insertText`.
-* **Browser:** All keys (including `Esc`) go to Chrome; `Shift+Esc` (or `Ctrl-]`) returns to `Normal`.
+* **Browser:** Entered with `b`; all keys (including `Esc`) go to Chrome; `Shift+Esc` (or `Ctrl-]`) returns to `Normal`.
+* **Mouse:** Pointer movement, clicks, drags, and wheel scrolling are forwarded to Chrome in `Normal`, `Browser`, and `Insert` modes (ignored over overlays and in `Visual`/`Hints`).
 
 ### Inline Prompt (`o`, `O`, `/`, `?`, `:`)
 * Standard single-line editing (`Left`/`Right`, `Home`/`End`, `Ctrl-a`/`Ctrl-e`, `Ctrl-w`, `Ctrl-u`, `Backspace`, `Delete`, bracketed paste).
@@ -125,7 +126,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 ## 5. Visual (Cursor) Mode Details
 
-* **Rendering:** A high-contrast RGBA pointer/crosshair sprite uploaded once (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the cursor costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
+* **Rendering:** A high-contrast RGBA pointer sprite nearest-neighbor scaled by `--scale` at upload time (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the cursor costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
 * **Hover feedback:** Sends throttled `Input.dispatchMouseEvent(mouseMoved)` (e.g., at most every ~50 ms while moving) so CSS `:hover` menus and tooltips respond naturally.
 * **Coordinates:** Bottom bar shows the cursor's CSS pixel coordinates `(x, y)` and whether drag-select (`DRAG`) is active.
 
@@ -134,15 +135,15 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 ## 6. Vimium-Style Link Hints
 
 1. **Discovery:** Pressing `f`, `F`, or `yf` runs a single `Runtime.evaluate` collecting visible, non-occluded clickable elements (`a[href]`, `button`, `input`, `select`, `textarea`, `[role="button"|"link"|"tab"|"menuitem"]`, `[onclick]`, `[tabindex]`, `label`, `summary`), traversing open shadow roots and same-origin iframes. Returns viewport bounding rects, click centers, element kind (editable vs clickable), href (for `yf`), and the current `scrollOffsetX/Y`.
-2. **Prefix-free codes:** Generates labels from the home-row alphabet (`asdfghjkl`) using a prefix-free scheme sized to the target count so no label is a prefix of another.
-3. **Rendering:** Draws colored pills (e.g., bold dark text on yellow background; matched prefix dimmed) as plain terminal text via `ratatui` at the cell nearest each element's top-left, nudging collisions by 1 cell. Filtering on each keystroke happens locally in <1 ms with zero Chrome repaint.
+2. **Prefix-free codes:** Generates labels from the 14-character Vimium alphabet (`sadfjklewcmpgh`) using a prefix-free scheme sized to the target count so no label is a prefix of another.
+3. **Rendering:** Draws colored pills (e.g., bold dark text on yellow background; matched prefix dimmed) as plain terminal text via `ratatui` at the cell nearest each element's top-left, maintaining a 1-cell horizontal gap between adjacent pills and hiding overflowing hints in dense clusters until typing narrows matches. Filtering on each keystroke happens locally in <1 ms with zero Chrome repaint.
 4. **Activation & staleness:** On unique match, clears pills and dispatches real CDP `mousePressed` + `mouseReleased` at the stored CSS-pixel center (middle button for `F`; copies `href` via OSC 52 for `yf`). If the target is editable, transitions to `Insert` mode. If a screencast frame arrives with a different `scrollOffsetX/Y` while hints are open, hints are canceled so stale coordinates are never clicked.
 
 ---
 
 ## 7. First-Class Tabs & Telescope-Style Tab Switcher
 
-Pressing `b` or `T` opens a centered floating overlay (collapsing to a single list pane when terminal width `< 90` columns):
+Pressing `T` opens a centered floating overlay (collapsing to a single list pane when terminal width `< 90` columns):
 
 ```text
 ╭─ Tabs (3/7) ───────────────╮╭─ Preview ──────────────────╮
@@ -183,6 +184,9 @@ chrominal [OPTIONS] [URL]
 | :--- | :--- | :--- | :--- |
 | `--chrome <path>` | `CHROMINAL_CHROME` | Auto-detect | Path or binary name of system Chrome/Chromium |
 | `--scale <f64>` | `CHROMINAL_SCALE` | `2` (macOS) / `1` (Linux) | Fixed device pixel ratio for Chrome screencast |
+| `--format <auto\|png\|jpeg>` | `CHROMINAL_FORMAT` | `auto` | Screencast image format (`auto` switches dynamically between PNG and JPEG) |
+| `--quality <1-100>` | `CHROMINAL_QUALITY` | `75` | JPEG screencast quality |
+| `--no-autoplay` | — | Off | Require user gesture before media autoplay |
 | `--no-top-bar` | — | Off | Start with the 1-row top bar hidden |
 | `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable layers) |
 | `--version` / `--help` | — | — | Print version or usage |
