@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragr
 use ratatui::Frame;
 
 use crate::tabs::CachedThumb;
-use crate::term::graphics::{self, TempFrameDir};
+use crate::term::graphics::{self, LocalTransfer};
 use crate::ui::fuzzy;
 use crate::ui::sanitize;
 
@@ -120,12 +120,12 @@ impl<T: Clone> PickerState<T> {
         self.last_placed_item = None;
     }
 
-    pub fn update_preview(
-        &mut self,
-        area: Rect,
-        temp_dir: &mut Option<TempFrameDir>,
-        out: &mut Vec<u8>,
-    ) {
+    pub fn invalidate_previews(&mut self) {
+        self.uploaded_previews.clear();
+        self.last_placed_item = None;
+    }
+
+    pub fn update_preview(&mut self, area: Rect, local_tx: &mut LocalTransfer, out: &mut Vec<u8>) {
         let Some(preview_box) = preview_inner_rect(area) else {
             return;
         };
@@ -183,9 +183,11 @@ impl<T: Clone> PickerState<T> {
                     src_h: thumb.height,
                     offset_x: 0,
                     offset_y: 0,
+                    dst_cols: None,
+                    dst_rows: None,
                     z: PREVIEW_Z,
                 },
-                temp_dir,
+                local_tx,
             );
             self.uploaded_previews.insert(orig_idx, img_id);
         }

@@ -90,13 +90,16 @@ impl RawTty {
         })
     }
 
-    pub fn enter_alt_screen(&mut self) -> io::Result<()> {
+    pub fn enter_alt_screen(&mut self, pixel_mouse: bool) -> io::Result<()> {
         let mut out = io::stdout().lock();
-        // Alt screen, hide cursor, focus 1004, SGR mouse 1006 + pixel 1016,
-        // bracketed paste 2004, Kitty keyboard protocol level 1.
-        out.write_all(
-            b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000;1006;1016h\x1b[?2004h\x1b[>1u\x1b[2J\x1b[H",
-        )?;
+        // Alt screen, hide cursor, focus 1004, SGR mouse 1000 + motion 1003 + 1006
+        // (+ pixel 1016 when supported), bracketed paste 2004, Kitty keyboard protocol level 1.
+        let seq: &[u8] = if pixel_mouse {
+            b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000;1003;1006;1016h\x1b[?2004h\x1b[>1u\x1b[2J\x1b[H"
+        } else {
+            b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000;1003;1006h\x1b[?2004h\x1b[>1u\x1b[2J\x1b[H"
+        };
+        out.write_all(seq)?;
         out.flush()?;
         self.in_alt_screen = true;
         Ok(())
@@ -108,7 +111,7 @@ impl Drop for RawTty {
         if self.in_alt_screen {
             let mut out = io::stdout().lock();
             let _ = out.write_all(
-                b"\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[<u\x1b[?2004l\x1b[?1000;1006;1016l\x1b[?1004l\x1b[?25h\x1b[?1049l",
+                b"\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[<u\x1b[?2004l\x1b[?1000;1003;1006;1016l\x1b[?1004l\x1b[?25h\x1b[?1049l",
             );
             let _ = out.flush();
         }
@@ -127,13 +130,16 @@ struct WriterState {
 
 pub struct WriterThread {
     state: Arc<(Mutex<WriterState>, Condvar)>,
+    idle: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WriterThread {
     pub fn spawn(on_idle: Option<Box<dyn Fn() + Send + 'static>>) -> Self {
         let state = Arc::new((Mutex::new(WriterState::default()), Condvar::new()));
+        let idle = Arc::new(AtomicBool::new(true));
         let bg = Arc::clone(&state);
+        let bg_idle = Arc::clone(&idle);
         let handle = thread::spawn(move || {
             while let Some((payload, queued_at)) = wait_next_payload(&bg) {
                 let wait_ms = (queued_at.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
@@ -151,7 +157,7 @@ impl WriterThread {
                         }),
                     );
                 }
-                if mark_writer_idle(&bg) {
+                if mark_writer_idle(&bg, &bg_idle) {
                     if let Some(cb) = &on_idle {
                         cb();
                     }
@@ -160,28 +166,29 @@ impl WriterThread {
         });
         Self {
             state,
+            idle,
             handle: Some(handle),
         }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.idle.load(Ordering::Acquire)
     }
 
     pub fn submit(&self, frame: Vec<u8>) {
         let (lock, cvar) = &*self.state;
         if let Ok(mut guard) = lock.lock() {
+            self.idle.store(false, Ordering::Release);
             let bytes = frame.len();
-            let (queued_before, dropped) = match guard.pending {
-                Some((ref mut prev, _)) if prev.len() < 512 * 1024 => {
+            let queued_before = match guard.pending {
+                Some((ref mut prev, _)) => {
                     let qb = prev.len();
                     prev.extend_from_slice(&frame);
-                    (qb, false)
-                }
-                Some((ref prev, _)) => {
-                    let qb = prev.len();
-                    guard.pending = Some((frame, Instant::now()));
-                    (qb, true)
+                    qb
                 }
                 None => {
                     guard.pending = Some((frame, Instant::now()));
-                    (0, false)
+                    0
                 }
             };
             if crate::trace::is_enabled() {
@@ -190,7 +197,7 @@ impl WriterThread {
                     serde_json::json!({
                         "bytes": bytes,
                         "queued_before": queued_before,
-                        "dropped": dropped,
+                        "dropped": false,
                     }),
                 );
             }
@@ -239,12 +246,16 @@ fn write_sync_frame(payload: &[u8]) {
     let _ = out.flush();
 }
 
-fn mark_writer_idle(bg: &(Mutex<WriterState>, Condvar)) -> bool {
+fn mark_writer_idle(bg: &(Mutex<WriterState>, Condvar), idle: &AtomicBool) -> bool {
     let (lock, cvar) = bg;
     let Ok(mut guard) = lock.lock() else {
         return false;
     };
     guard.busy = false;
+    let now_idle = guard.pending.is_none();
+    if now_idle {
+        idle.store(true, Ordering::Release);
+    }
     cvar.notify_all();
-    guard.pending.is_none()
+    now_idle
 }

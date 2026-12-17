@@ -1,6 +1,9 @@
-use std::collections::HashMap;
-use std::sync::mpsc;
-use std::thread;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Condvar, Mutex,
+};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -8,7 +11,7 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 
 use crate::base64;
-use crate::cli::CliArgs;
+use crate::cli::{CliArgs, ScreencastFormat};
 use crate::engine::cdp::{self, FrameDecoder};
 use crate::engine::chrome::{self, ChromeProcess, WindowTracker};
 use crate::hints::{self, HintSession};
@@ -17,8 +20,10 @@ use crate::input::mode::{Mode, Overlay};
 use crate::profile;
 use crate::tabs::TabManager;
 use crate::term::cursor::VisualCursor;
-use crate::term::graphics::{self, CellRect, TempFrameDir};
-use crate::term::input::{InputParser, KeyCode, KeyEvent, MouseEvent, MouseKind, TermEvent};
+use crate::term::graphics::{self, CellRect, LocalTransfer};
+use crate::term::input::{
+    InputParser, KeyCode, KeyEvent, Modifiers, MouseEvent, MouseKind, TermEvent,
+};
 use crate::term::layers::{FrameView, Layers};
 use crate::term::size::TermSize;
 use crate::term::tty::{self, RawTty, WriterThread};
@@ -60,6 +65,296 @@ enum AppEvent {
     Cdp(Value),
     CdpClosed,
     WriterIdle,
+    FrameDecoded(DecodedFrame),
+}
+
+struct DecodeRequest {
+    gen: u64,
+    session_id: String,
+    data_b64: String,
+    scroll_y: Option<i32>,
+    force_whole: bool,
+    max_width_px: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveFormat {
+    Png,
+    Jpeg,
+}
+
+const SUBSTANTIAL_PX: usize = 16_000;
+
+struct ScreencastController {
+    pref: ScreencastFormat,
+    quality: u8,
+    active: ActiveFormat,
+    heavy_streak: u8,
+    recent_frames: VecDeque<Instant>,
+    last_downgrade: Option<Instant>,
+    last_frame_at: Instant,
+    last_active_change_at: Instant,
+}
+
+impl ScreencastController {
+    fn new(pref: ScreencastFormat, quality: u8) -> Self {
+        let active = match pref {
+            ScreencastFormat::Jpeg => ActiveFormat::Jpeg,
+            ScreencastFormat::Auto | ScreencastFormat::Png => ActiveFormat::Png,
+        };
+        let now = Instant::now();
+        Self {
+            pref,
+            quality,
+            active,
+            heavy_streak: 0,
+            recent_frames: VecDeque::new(),
+            last_downgrade: None,
+            last_frame_at: now,
+            last_active_change_at: now,
+        }
+    }
+
+    fn clear_streak(&mut self) {
+        self.heavy_streak = 0;
+        self.recent_frames.clear();
+    }
+
+    fn on_reset(&mut self) -> Option<ActiveFormat> {
+        self.clear_streak();
+        if self.pref == ScreencastFormat::Auto && self.active == ActiveFormat::Jpeg {
+            self.active = ActiveFormat::Png;
+            return Some(ActiveFormat::Png);
+        }
+        None
+    }
+
+    fn on_frame(
+        &mut self,
+        encoded_len: usize,
+        decode_total_ms: f64,
+        is_noop: bool,
+        changed_px: usize,
+        force_whole: bool,
+    ) -> Option<ActiveFormat> {
+        let now = Instant::now();
+        if now.duration_since(self.last_frame_at) > Duration::from_secs(2) {
+            self.heavy_streak = 0;
+        }
+        self.last_frame_at = now;
+        let substantial = !is_noop && changed_px >= SUBSTANTIAL_PX;
+        if substantial {
+            self.last_active_change_at = now;
+        }
+        if self.pref != ScreencastFormat::Auto || force_whole {
+            return None;
+        }
+        if self.active == ActiveFormat::Png && substantial {
+            self.recent_frames.push_back(now);
+            while self
+                .recent_frames
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > Duration::from_millis(500))
+            {
+                self.recent_frames.pop_front();
+            }
+            if encoded_len >= 350_000 || decode_total_ms >= 30.0 {
+                self.heavy_streak = self.heavy_streak.saturating_add(1);
+            } else {
+                self.heavy_streak = 0;
+            }
+            if self.heavy_streak >= 2 || self.recent_frames.len() >= 4 {
+                self.active = ActiveFormat::Jpeg;
+                self.heavy_streak = 0;
+                self.recent_frames.clear();
+                self.last_downgrade = Some(now);
+                return Some(ActiveFormat::Jpeg);
+            }
+        }
+        None
+    }
+
+    fn maybe_idle_upgrade(
+        &mut self,
+        last_scroll_input: Instant,
+        force_whole: bool,
+    ) -> Option<ActiveFormat> {
+        if self.pref != ScreencastFormat::Auto || force_whole || self.active != ActiveFormat::Jpeg {
+            return None;
+        }
+        let now = Instant::now();
+        if self
+            .last_downgrade
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+        {
+            return None;
+        }
+        if now.duration_since(self.last_active_change_at) >= Duration::from_millis(800)
+            && now.duration_since(last_scroll_input) >= Duration::from_millis(800)
+        {
+            self.active = ActiveFormat::Png;
+            self.heavy_streak = 0;
+            self.recent_frames.clear();
+            return Some(ActiveFormat::Png);
+        }
+        None
+    }
+}
+
+enum DecodedPayload {
+    WholePng {
+        png_bytes: Vec<u8>,
+    },
+    Rgb {
+        png_bytes: Option<Vec<u8>>,
+        w: u32,
+        h: u32,
+        rgb: Vec<u8>,
+    },
+}
+
+struct DecodedFrame {
+    gen: u64,
+    session_id: String,
+    scroll_y: Option<i32>,
+    b64_len: usize,
+    encoded_len: usize,
+    b64_ms: f64,
+    decode_ms: f64,
+    is_jpeg: bool,
+    payload: DecodedPayload,
+}
+
+#[derive(Default)]
+struct DecodeSlot {
+    pending: Option<DecodeRequest>,
+    shutdown: bool,
+}
+
+struct FrameDecoderThread {
+    slot: Arc<(Mutex<DecodeSlot>, Condvar)>,
+    in_flight: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FrameDecoderThread {
+    fn spawn(tx: mpsc::Sender<AppEvent>) -> Self {
+        let slot = Arc::new((Mutex::new(DecodeSlot::default()), Condvar::new()));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let bg_slot = Arc::clone(&slot);
+        let bg_flag = Arc::clone(&in_flight);
+        let handle = thread::spawn(move || loop {
+            let req = {
+                let (lock, cvar) = &*bg_slot;
+                let Ok(mut guard) = lock.lock() else {
+                    break;
+                };
+                while guard.pending.is_none() && !guard.shutdown {
+                    guard = match cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+                if guard.shutdown {
+                    break;
+                }
+                guard.pending.take()
+            };
+            let Some(req) = req else {
+                continue;
+            };
+            if let Some(decoded) = decode_request(req) {
+                let _ = tx.send(AppEvent::FrameDecoded(decoded));
+            }
+            let (lock, _) = &*bg_slot;
+            if let Ok(guard) = lock.lock() {
+                if guard.pending.is_none() {
+                    bg_flag.store(false, Ordering::Release);
+                }
+            }
+        });
+        Self {
+            slot,
+            in_flight,
+            handle: Some(handle),
+        }
+    }
+
+    fn submit(&self, req: DecodeRequest) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some(req);
+            self.in_flight.store(true, Ordering::Release);
+            cvar.notify_all();
+        }
+    }
+
+    fn clear_pending(&self) {
+        let (lock, _) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = None;
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    fn shutdown(mut self) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = None;
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn decode_request(req: DecodeRequest) -> Option<DecodedFrame> {
+    let t0 = Instant::now();
+    let raw_bytes = base64::decode(&req.data_b64).ok()?;
+    let b64_ms = ms_f64(t0.elapsed());
+    let b64_len = req.data_b64.len();
+    let encoded_len = raw_bytes.len();
+    let is_jpeg_magic = raw_bytes.starts_with(&[0xFF, 0xD8]);
+    if req.force_whole && !is_jpeg_magic {
+        return Some(DecodedFrame {
+            gen: req.gen,
+            session_id: req.session_id,
+            scroll_y: req.scroll_y,
+            b64_len,
+            encoded_len,
+            b64_ms,
+            decode_ms: 0.0,
+            is_jpeg: false,
+            payload: DecodedPayload::WholePng {
+                png_bytes: raw_bytes,
+            },
+        });
+    }
+    let t_dec0 = Instant::now();
+    let (w, h, rgb, is_jpeg) = graphics::decode_image_rgb(&raw_bytes).ok()?;
+    let decode_ms = ms_f64(t_dec0.elapsed());
+    let (cw, cropped) = WindowTracker::crop_rgb_if_clamped(rgb, w, h, req.max_width_px);
+    Some(DecodedFrame {
+        gen: req.gen,
+        session_id: req.session_id,
+        scroll_y: req.scroll_y,
+        b64_len,
+        encoded_len,
+        b64_ms,
+        decode_ms,
+        is_jpeg,
+        payload: DecodedPayload::Rgb {
+            png_bytes: if is_jpeg { None } else { Some(raw_bytes) },
+            w: cw,
+            h,
+            rgb: cropped,
+        },
+    })
 }
 
 enum EvalKind {
@@ -91,12 +386,19 @@ struct AppState {
     initial_url: String,
     initial_navigated: bool,
     user_agent: Option<String>,
+    frame_gen: u64,
+    ready_frame: Option<DecodedFrame>,
+    last_scroll_y: Option<i32>,
+    pending_scroll: (i32, i32),
+    screencast: ScreencastController,
+    last_cdp_frame_at: Instant,
+    pending_load_check: Option<Instant>,
     ui_dirty: bool,
     quit: bool,
 }
 
 impl AppState {
-    fn new(show_top_bar: bool, initial_url: &str) -> Self {
+    fn new(show_top_bar: bool, initial_url: &str, format: ScreencastFormat, quality: u8) -> Self {
         Self {
             mode: Mode::Normal,
             overlay: Overlay::None,
@@ -118,6 +420,13 @@ impl AppState {
             initial_url: initial_url.to_string(),
             initial_navigated: false,
             user_agent: None,
+            frame_gen: 0,
+            ready_frame: None,
+            last_scroll_y: None,
+            pending_scroll: (0, 0),
+            screencast: ScreencastController::new(format, quality),
+            last_cdp_frame_at: Instant::now(),
+            pending_load_check: None,
             ui_dirty: true,
             quit: false,
         }
@@ -163,7 +472,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let _profile_guard = profile::prepare_profile(&profile_dir)?;
 
     let mut raw_tty = RawTty::enter()?;
-    let (caps, mut temp_dir) = graphics::probe_terminal_caps()?;
+    let (caps, mut local_tx) = graphics::probe_terminal_caps()?;
     let mut term_size = TermSize::query()?;
     let cached_cell_px = term_size.cell_px();
     if crate::trace::is_enabled() {
@@ -180,14 +489,16 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         );
     }
     raw_tty
-        .enter_alt_screen()
+        .enter_alt_screen(caps.pixel_mouse)
         .map_err(|e| format!("failed to enter alt screen: {e}"))?;
 
-    let (mut chrome, cdp_reader) = ChromeProcess::spawn(&chrome_bin, &profile_dir, args.scale)?;
+    let (mut chrome, cdp_reader) =
+        ChromeProcess::spawn(&chrome_bin, &profile_dir, args.scale, args.no_autoplay)?;
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
     spawn_cdp_reader(cdp_reader, tx.clone());
     spawn_input_reader(tx.clone());
+    let decoder = FrameDecoderThread::spawn(tx.clone());
 
     let writer_tx = tx;
     let writer = WriterThread::spawn(Some(Box::new(move || {
@@ -205,7 +516,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let force_whole = args.whole_frame || caps.force_whole_frame;
     let mut layers = Layers::new();
     let mut window_tracker = WindowTracker::new(cfg!(target_os = "macos"));
-    let mut state = AppState::new(!args.no_top_bar, &args.url);
+    let mut state = AppState::new(!args.no_top_bar, &args.url, args.format, args.quality);
 
     let version_id = chrome.send("Browser.getVersion", json!({}), None)?;
     chrome.send(
@@ -216,10 +527,11 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let get_targets_id = chrome.send("Target.getTargets", json!({}), None)?;
 
     let mut last_activity = Instant::now();
+    let mut last_scroll_input = Instant::now() - Duration::from_secs(1);
+    let mut last_mouse_hover = Instant::now() - Duration::from_secs(1);
     let mut last_ack = Instant::now() - Duration::from_secs(1);
     let mut last_resize_poll = Instant::now();
     let mut last_spinner = Instant::now();
-    let mut last_scroll_y: Option<i32> = None;
     let mut focused = true;
 
     loop {
@@ -239,86 +551,123 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        let mut newest_frame: Option<(String, Option<i32>)> = None;
+        let batch_start_gen = state.frame_gen;
+        let mut newest_frame: Option<(u64, String, String, Option<i32>)> = None;
         let mut extra_out = Vec::new();
         let mut last_mouse_move: Option<MouseEvent> = None;
         let mut wheel_delta: i32 = 0;
+        let mut last_wheel_pos: Option<(u16, u16, Modifiers)> = None;
 
         for ev in batch {
             match ev {
-                AppEvent::Term(tev) => {
-                    last_activity = Instant::now();
-                    match tev {
-                        TermEvent::Focus(f) => focused = f,
-                        TermEvent::ClipboardRead(text) => {
-                            if let Some((new_tab, _)) = state.pending_clip_open.take() {
-                                let url = keymap::normalize_url(&text);
-                                navigate_url(
-                                    &mut chrome,
-                                    state.tabs.active_session_id(),
-                                    &url,
-                                    new_tab,
-                                );
-                                if !new_tab {
-                                    if let Some(t) = state.tabs.active_mut() {
-                                        t.url = url;
-                                        t.loading = true;
-                                    }
-                                }
-                                state.ui_dirty = true;
-                            }
-                        }
-                        TermEvent::Paste(text) => {
-                            handle_paste(&mut state, &mut chrome, &text);
-                        }
-                        TermEvent::Mouse(m) => match m.kind {
-                            MouseKind::Move => last_mouse_move = Some(m),
-                            MouseKind::WheelUp => wheel_delta -= 120,
-                            MouseKind::WheelDown => wheel_delta += 120,
-                            _ => {
-                                if let Some(sid) = state.tabs.active_session_id() {
-                                    dispatch_mouse(
-                                        &mut chrome,
-                                        sid,
-                                        &m,
-                                        term_size,
-                                        state.row_offset(),
-                                    );
-                                }
-                            }
-                        },
-                        TermEvent::Key(key) => {
-                            if crate::trace::is_enabled() {
-                                crate::trace::log(
-                                    "input_key",
-                                    json!({
-                                        "code": format!("{:?}", key.code),
-                                        "ctrl": key.mods.ctrl,
-                                        "shift": key.mods.shift,
-                                    }),
-                                );
-                            }
-                            handle_key(
-                                &mut state,
-                                &key,
+                AppEvent::Term(tev) => match tev {
+                    TermEvent::Focus(f) => focused = f,
+                    TermEvent::ClipboardRead(text) => {
+                        last_activity = Instant::now();
+                        if let Some((new_tab, _)) = state.pending_clip_open.take() {
+                            let url = keymap::normalize_url(&text);
+                            navigate_url(
                                 &mut chrome,
-                                term_size,
-                                args.scale,
-                                &mut window_tracker,
-                                &mut layers,
-                                &mut extra_out,
+                                state.tabs.active_session_id(),
+                                &url,
+                                new_tab,
                             );
+                            if !new_tab {
+                                if let Some(t) = state.tabs.active_mut() {
+                                    t.url = url;
+                                    t.loading = true;
+                                }
+                            }
+                            state.ui_dirty = true;
                         }
                     }
-                }
+                    TermEvent::Paste(text) => {
+                        last_activity = Instant::now();
+                        handle_paste(&mut state, &mut chrome, &text);
+                    }
+                    TermEvent::Mouse(m) => {
+                        if matches!(state.overlay, Overlay::None)
+                            && !matches!(state.mode, Mode::Visual | Mode::Hints)
+                        {
+                            match m.kind {
+                                MouseKind::Move(buttons) => {
+                                    if buttons != 0 {
+                                        last_activity = Instant::now();
+                                    }
+                                    last_mouse_move = Some(m);
+                                }
+                                MouseKind::WheelUp => {
+                                    last_activity = Instant::now();
+                                    last_scroll_input = Instant::now();
+                                    wheel_delta -= 120;
+                                    last_wheel_pos = Some((m.x, m.y, m.mods));
+                                }
+                                MouseKind::WheelDown => {
+                                    last_activity = Instant::now();
+                                    last_scroll_input = Instant::now();
+                                    wheel_delta += 120;
+                                    last_wheel_pos = Some((m.x, m.y, m.mods));
+                                }
+                                _ => {
+                                    last_activity = Instant::now();
+                                    if let Some(sid) = state.tabs.active_session_id() {
+                                        dispatch_mouse(
+                                            &mut chrome,
+                                            sid,
+                                            &m,
+                                            term_size,
+                                            state.row_offset(),
+                                            state.viewport_rows(term_size.rows),
+                                            caps.pixel_mouse,
+                                            args.scale,
+                                            state.zoom_pct,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TermEvent::Key(key) => {
+                        last_activity = Instant::now();
+                        last_scroll_input = Instant::now();
+                        if crate::trace::is_enabled() {
+                            crate::trace::log(
+                                "input_key",
+                                json!({
+                                    "code": format!("{:?}", key.code),
+                                    "ctrl": key.mods.ctrl,
+                                    "shift": key.mods.shift,
+                                }),
+                            );
+                        }
+                        handle_key(
+                            &mut state,
+                            &key,
+                            &mut chrome,
+                            term_size,
+                            args.scale,
+                            &mut window_tracker,
+                            &mut layers,
+                            &mut extra_out,
+                        );
+                    }
+                },
                 AppEvent::CdpClosed => {
                     if chrome.watchdog_triggered() {
+                        decoder.shutdown();
                         writer.shutdown();
                         return Err("Chrome startup timed out".to_string());
                     }
                     state.quit = true;
                 }
                 AppEvent::WriterIdle => {}
+                AppEvent::FrameDecoded(df) => {
+                    if df.gen == state.frame_gen
+                        && Some(df.session_id.as_str()) == state.tabs.active_session_id()
+                    {
+                        state.ready_frame = Some(df);
+                    }
+                }
                 AppEvent::Cdp(msg) => {
                     chrome.disarm_watchdog();
                     handle_cdp_message(
@@ -338,26 +687,84 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             }
         }
 
+        if state.frame_gen != batch_start_gen {
+            decoder.clear_pending();
+        }
+
         if state.quit {
             break;
         }
 
         if let Some(sid) = state.tabs.active_session_id() {
+            let row_offset = state.row_offset();
+            let vp_rows = state.viewport_rows(term_size.rows);
             if let Some(m) = last_mouse_move {
-                dispatch_mouse(&mut chrome, sid, &m, term_size, state.row_offset());
+                let is_hover = matches!(m.kind, MouseKind::Move(0));
+                if !is_hover || last_mouse_hover.elapsed() >= Duration::from_millis(33) {
+                    if is_hover {
+                        last_mouse_hover = Instant::now();
+                    }
+                    dispatch_mouse(
+                        &mut chrome,
+                        sid,
+                        &m,
+                        term_size,
+                        row_offset,
+                        vp_rows,
+                        caps.pixel_mouse,
+                        args.scale,
+                        state.zoom_pct,
+                    );
+                }
             }
-            if wheel_delta != 0 {
+            if state.pending_scroll != (0, 0) {
+                let (raw_dx, raw_dy) = std::mem::take(&mut state.pending_scroll);
+                let (_, cell_h) = term_size.cell_px();
+                let vp_height_px = (vp_rows as u32) * (cell_h as u32);
+                let (css_w, css_h) =
+                    zoomed_css_dims(term_size.width_px, vp_height_px, args.scale, state.zoom_pct);
+                let max_dx = (css_w as i32 / 3).max(160);
+                let max_dy = (css_h as i32 / 3).max(160);
+                let dx = raw_dx.clamp(-max_dx, max_dx);
+                let dy = raw_dy.clamp(-max_dy, max_dy);
                 let _ = chrome.send(
                     "Input.dispatchMouseEvent",
                     json!({
                         "type": "mouseWheel",
-                        "x": 100,
-                        "y": 100,
-                        "deltaX": 0,
-                        "deltaY": wheel_delta,
+                        "x": (css_w / 2) as i32,
+                        "y": (css_h / 2) as i32,
+                        "deltaX": dx,
+                        "deltaY": dy,
                     }),
                     Some(sid),
                 );
+            }
+            if wheel_delta != 0 {
+                if let Some((wx, wy, wmods)) = last_wheel_pos {
+                    if let Some((cx, cy)) = mouse_to_css(
+                        wx,
+                        wy,
+                        term_size,
+                        row_offset,
+                        vp_rows,
+                        caps.pixel_mouse,
+                        args.scale,
+                        state.zoom_pct,
+                    ) {
+                        let _ = chrome.send(
+                            "Input.dispatchMouseEvent",
+                            json!({
+                                "type": "mouseWheel",
+                                "x": cx,
+                                "y": cy,
+                                "deltaX": 0,
+                                "deltaY": wheel_delta,
+                                "modifiers": chrome::cdp_modifiers(wmods),
+                            }),
+                            Some(sid),
+                        );
+                    }
+                }
             }
         }
 
@@ -401,50 +808,108 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             state.ui_dirty = true;
         }
 
+        let effective_force_whole = force_whole || state.zoom_pct != 100;
+        if let Some((gen, sid, data_b64, scroll_y)) = newest_frame.take() {
+            if gen == state.frame_gen && Some(sid.as_str()) == state.tabs.active_session_id() {
+                decoder.submit(DecodeRequest {
+                    gen,
+                    session_id: sid,
+                    data_b64,
+                    scroll_y,
+                    force_whole: effective_force_whole,
+                    max_width_px: term_size.width_px as u32,
+                });
+            }
+        }
+
         let mut frame_buf = extra_out;
         let row_offset = state.row_offset();
         let vp_rows = state.viewport_rows(term_size.rows);
 
-        if let Some((data_b64, scroll_y)) = newest_frame {
-            let scroll_dy_hint = match (last_scroll_y, scroll_y) {
-                (Some(prev), Some(curr)) if curr != prev => {
-                    Some(((curr - prev) as f64 * args.scale).round() as i32)
+        if writer.is_idle() {
+            if let Some(df) = state.ready_frame.take() {
+                if df.gen == state.frame_gen
+                    && Some(df.session_id.as_str()) == state.tabs.active_session_id()
+                {
+                    let scroll_dy_hint = match (state.last_scroll_y, df.scroll_y) {
+                        (Some(prev), Some(curr)) if curr != prev => {
+                            Some(((curr - prev) as f64 * args.scale).round() as i32)
+                        }
+                        _ => None,
+                    };
+                    if df.scroll_y.is_some() {
+                        state.last_scroll_y = df.scroll_y;
+                    }
+                    let detect_scroll = scroll_dy_hint.is_some()
+                        || last_scroll_input.elapsed() <= Duration::from_millis(300);
+                    let encoded_len = df.encoded_len;
+                    let decode_total_ms = df.b64_ms + df.decode_ms;
+                    let (mode, changed_px) = render_decoded_frame(
+                        df,
+                        term_size,
+                        row_offset,
+                        vp_rows,
+                        effective_force_whole,
+                        detect_scroll,
+                        scroll_dy_hint,
+                        &mut layers,
+                        &mut local_tx,
+                        &mut frame_buf,
+                    );
+                    if let Some(new_fmt) = state.screencast.on_frame(
+                        encoded_len,
+                        decode_total_ms,
+                        mode == "noop",
+                        changed_px,
+                        effective_force_whole,
+                    ) {
+                        if let Some(sid) = state.tabs.active_session_id() {
+                            let _ = start_screencast(
+                                &mut chrome,
+                                sid,
+                                term_size,
+                                vp_rows,
+                                new_fmt,
+                                state.screencast.quality,
+                            );
+                        }
+                    }
                 }
-                _ => None,
-            };
-            if scroll_y.is_some() {
-                last_scroll_y = scroll_y;
-            }
-            render_page_frame(
-                &data_b64,
-                term_size,
-                row_offset,
-                vp_rows,
-                force_whole || state.zoom_pct != 100,
-                scroll_dy_hint,
-                &mut layers,
-                &mut temp_dir,
-                &mut frame_buf,
-            );
-        } else {
-            let idle_start = Instant::now();
-            let before = frame_buf.len();
-            if layers.maybe_idle_flatten(row_offset, &mut temp_dir, &mut frame_buf)
-                && crate::trace::is_enabled()
-            {
-                crate::trace::log(
-                    "idle_flatten",
-                    json!({
-                        "ms": (idle_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
-                        "bytes_out": frame_buf.len().saturating_sub(before),
-                    }),
-                );
+            } else if !decoder.is_busy() {
+                if let Some(new_fmt) = state
+                    .screencast
+                    .maybe_idle_upgrade(last_scroll_input, effective_force_whole)
+                {
+                    if let Some(sid) = state.tabs.active_session_id() {
+                        let _ = start_screencast(
+                            &mut chrome,
+                            sid,
+                            term_size,
+                            vp_rows,
+                            new_fmt,
+                            state.screencast.quality,
+                        );
+                    }
+                }
+                let idle_start = Instant::now();
+                let before = frame_buf.len();
+                if layers.maybe_idle_flatten(row_offset, &mut local_tx, &mut frame_buf)
+                    && crate::trace::is_enabled()
+                {
+                    crate::trace::log(
+                        "idle_flatten",
+                        json!({
+                            "ms": (idle_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                            "bytes_out": frame_buf.len().saturating_sub(before),
+                        }),
+                    );
+                }
             }
         }
 
         if let Overlay::Picker(ref mut picker) = state.overlay {
             let area = Rect::new(0, 0, term_size.cols, term_size.rows);
-            picker.update_preview(area, &mut temp_dir, &mut frame_buf);
+            picker.update_preview(area, &mut local_tx, &mut frame_buf);
         }
 
         if state.ui_dirty {
@@ -457,31 +922,49 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             writer.submit(frame_buf);
         }
 
+        if let Some(loaded_at) = state.pending_load_check {
+            if focused
+                && loaded_at.elapsed() >= Duration::from_millis(1500)
+                && state.last_cdp_frame_at < loaded_at
+            {
+                state.pending_load_check = None;
+                if let Some(sid) = state.tabs.active_session_id() {
+                    let _ = start_screencast(
+                        &mut chrome,
+                        sid,
+                        term_size,
+                        vp_rows,
+                        state.screencast.active,
+                        state.screencast.quality,
+                    );
+                }
+            }
+        }
+
         if let Some(sid) = state.tabs.active_session_id() {
             let ack_interval = if !focused {
                 Duration::from_millis(500)
             } else if last_activity.elapsed() <= Duration::from_millis(500) {
-                Duration::ZERO
+                Duration::from_millis(33)
             } else {
                 Duration::from_millis(100)
             };
-            if !chrome.ack_queue.is_empty() && last_ack.elapsed() >= ack_interval {
-                let mut acked = 0usize;
-                if ack_interval == Duration::ZERO {
-                    while let Ok(true) = chrome.ack_next_screencast(sid) {
-                        acked += 1;
+            if writer.is_idle()
+                && !decoder.is_busy()
+                && state.ready_frame.is_none()
+                && !chrome.ack_queue.is_empty()
+                && last_ack.elapsed() >= ack_interval
+            {
+                if let Ok(acked) = chrome.ack_all_for_session(sid) {
+                    if acked > 0 && crate::trace::is_enabled() {
+                        crate::trace::log(
+                            "ack",
+                            json!({
+                                "count": acked,
+                                "interval_ms": ack_interval.as_millis() as u64,
+                            }),
+                        );
                     }
-                } else if let Ok(true) = chrome.ack_next_screencast(sid) {
-                    acked = 1;
-                }
-                if acked > 0 && crate::trace::is_enabled() {
-                    crate::trace::log(
-                        "ack",
-                        json!({
-                            "count": acked,
-                            "interval_ms": ack_interval.as_millis() as u64,
-                        }),
-                    );
                 }
                 last_ack = Instant::now();
             }
@@ -500,7 +983,14 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                     );
                     let _ = terminal.autoresize();
                     let mut out = Vec::new();
-                    layers.reset(&mut out);
+                    reset_viewport_graphics(
+                        &mut state,
+                        &mut layers,
+                        term_size,
+                        args.scale,
+                        &mut out,
+                    );
+                    decoder.clear_pending();
                     state.ui_dirty = true;
                     if !out.is_empty() {
                         writer.submit(out);
@@ -512,6 +1002,8 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                             term_size,
                             state.viewport_rows(term_size.rows),
                             args.scale,
+                            state.screencast.active,
+                            state.screencast.quality,
                             &mut window_tracker,
                         );
                     }
@@ -521,6 +1013,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     }
 
     chrome.shutdown();
+    decoder.shutdown();
     writer.shutdown();
     crate::trace::flush();
     drop(raw_tty);
@@ -538,7 +1031,7 @@ fn handle_cdp_message(
     scale: f64,
     wt: &mut WindowTracker,
     layers: &mut Layers,
-    newest_frame: &mut Option<(String, Option<i32>)>,
+    newest_frame: &mut Option<(u64, String, String, Option<i32>)>,
     extra_out: &mut Vec<u8>,
 ) -> Result<(), String> {
     if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
@@ -599,7 +1092,16 @@ fn handle_cdp_message(
                     .unwrap_or(false);
                 if is_active {
                     let vp_rows = state.viewport_rows(term_size.rows);
-                    resize_viewport(chrome, sid, term_size, vp_rows, scale, wt)?;
+                    resize_viewport(
+                        chrome,
+                        sid,
+                        term_size,
+                        vp_rows,
+                        scale,
+                        state.screencast.active,
+                        state.screencast.quality,
+                        wt,
+                    )?;
                     if !state.initial_navigated {
                         state.initial_navigated = true;
                         let url = state.initial_url.clone();
@@ -634,7 +1136,7 @@ fn handle_cdp_message(
                             row_offset: state.row_offset(),
                             cols: term_size.cols,
                             rows: term_size.rows,
-                            scale,
+                            scale: scale * (state.zoom_pct as f64 / 100.0),
                         };
                         if let Some(sess) = HintSession::from_json(val_str, new_tab, yank, grid) {
                             state.hints = Some(sess);
@@ -712,6 +1214,7 @@ fn handle_cdp_message(
                                 let _ =
                                     chrome.send("Page.stopScreencast", json!({}), Some(old_sid));
                             }
+                            chrome.flush_and_clear_acks();
                             state.tabs.add_tab(
                                 tid.to_string(),
                                 url.to_string(),
@@ -719,7 +1222,7 @@ fn handle_cdp_message(
                                 opener,
                                 true,
                             );
-                            layers.reset(extra_out);
+                            reset_viewport_graphics(state, layers, term_size, scale, extra_out);
                             attach_target(state, chrome, tid)?;
                             state.ui_dirty = true;
                         }
@@ -765,8 +1268,13 @@ fn handle_cdp_message(
         }
         "Page.screencastFrame" => {
             if msg_sid == state.tabs.active_session_id() {
+                state.last_cdp_frame_at = Instant::now();
+                state.pending_load_check = None;
+                let active_sid = msg_sid.unwrap_or("");
                 if let Some(frame_id) = msg.pointer("/params/sessionId").and_then(|v| v.as_i64()) {
-                    chrome.ack_queue.push_back(frame_id);
+                    chrome
+                        .ack_queue
+                        .push_back((active_sid.to_string(), frame_id));
                 }
                 if let Some(ref hs) = state.hints {
                     let sx = msg
@@ -802,7 +1310,12 @@ fn handle_cdp_message(
                             }),
                         );
                     }
-                    *newest_frame = Some((data_b64.to_string(), sy));
+                    *newest_frame = Some((
+                        state.frame_gen,
+                        active_sid.to_string(),
+                        data_b64.to_string(),
+                        sy,
+                    ));
                 }
             } else if let Some(sid) = msg_sid {
                 // Always ack stale frames from background tabs so Chrome doesn't stall.
@@ -825,6 +1338,10 @@ fn handle_cdp_message(
                         state.tabs.tabs[idx].url = u.to_string();
                         state.ui_dirty = true;
                     }
+                    if Some(sid) == state.tabs.active_session_id() {
+                        state.last_scroll_y = None;
+                        state.screencast.clear_streak();
+                    }
                 }
             }
         }
@@ -836,6 +1353,9 @@ fn handle_cdp_message(
                 );
             }
             if let Some(sid) = msg_sid {
+                if Some(sid) == state.tabs.active_session_id() {
+                    state.pending_load_check = Some(Instant::now());
+                }
                 if let Some(idx) = state.tabs.find_by_session(sid) {
                     state.tabs.tabs[idx].loading = false;
                     state.ui_dirty = true;
@@ -943,6 +1463,29 @@ fn switch_to_tab(
     activate_current_tab_screencast(state, chrome, term_size, scale, wt, layers, extra_out);
 }
 
+fn reset_viewport_graphics(
+    state: &mut AppState,
+    layers: &mut Layers,
+    term_size: TermSize,
+    scale: f64,
+    out: &mut Vec<u8>,
+) {
+    state.frame_gen = state.frame_gen.wrapping_add(1);
+    state.ready_frame = None;
+    state.last_scroll_y = None;
+    layers.reset(out);
+    state.cursor.invalidate();
+    if state.mode == Mode::Visual {
+        let (cw, ch) = term_size.cell_px();
+        state
+            .cursor
+            .encode_show(cw, ch, state.row_offset(), scale, out);
+    }
+    if let Overlay::Picker(ref mut p) = state.overlay {
+        p.invalidate_previews();
+    }
+}
+
 fn activate_current_tab_screencast(
     state: &mut AppState,
     chrome: &mut ChromeProcess,
@@ -952,8 +1495,8 @@ fn activate_current_tab_screencast(
     layers: &mut Layers,
     extra_out: &mut Vec<u8>,
 ) {
-    layers.reset(extra_out);
-    chrome.ack_queue.clear();
+    reset_viewport_graphics(state, layers, term_size, scale, extra_out);
+    chrome.flush_and_clear_acks();
     if let Some(tab) = state.tabs.active() {
         let _ = chrome.send(
             "Target.activateTarget",
@@ -961,8 +1504,18 @@ fn activate_current_tab_screencast(
             None,
         );
         if let Some(sid) = tab.session_id.as_deref() {
+            let _ = state.screencast.on_reset();
             let vp_rows = state.viewport_rows(term_size.rows);
-            let _ = resize_viewport(chrome, sid, term_size, vp_rows, scale, wt);
+            let _ = resize_viewport(
+                chrome,
+                sid,
+                term_size,
+                vp_rows,
+                scale,
+                state.screencast.active,
+                state.screencast.quality,
+                wt,
+            );
         }
     }
     state.ui_dirty = true;
@@ -1555,7 +2108,7 @@ fn submit_prompt(
                 }
                 "topbar" => {
                     state.show_top_bar = !state.show_top_bar;
-                    layers.reset(extra_out);
+                    reset_viewport_graphics(state, layers, term_size, scale, extra_out);
                     if let Some(ref s) = sid {
                         let _ = resize_viewport(
                             chrome,
@@ -1563,6 +2116,8 @@ fn submit_prompt(
                             term_size,
                             state.viewport_rows(term_size.rows),
                             scale,
+                            state.screencast.active,
+                            state.screencast.quality,
                             wt,
                         );
                     }
@@ -1594,24 +2149,16 @@ fn dispatch_action(
         Action::None | Action::ForwardKeyToChrome(_) => {}
         Action::Quit => state.quit = true,
         Action::Scroll { dx, dy } => {
-            if let Some(ref s) = sid {
-                let _ = chrome.send(
-                    "Runtime.evaluate",
-                    json!({ "expression": format!("window.scrollBy({dx}, {dy})") }),
-                    Some(s),
-                );
-            }
+            state.pending_scroll.0 = state.pending_scroll.0.saturating_add(dx);
+            state.pending_scroll.1 = state.pending_scroll.1.saturating_add(dy);
         }
         Action::ScrollHalfPage { down } => {
-            if let Some(ref s) = sid {
-                let half = (term_size.height_px as i32 / 2).max(100);
-                let dy = if down { half } else { -half };
-                let _ = chrome.send(
-                    "Runtime.evaluate",
-                    json!({ "expression": format!("window.scrollBy(0, {dy})") }),
-                    Some(s),
-                );
-            }
+            let factor = scale * (state.zoom_pct as f64 / 100.0);
+            let half = ((term_size.height_px as f64 / factor) / 2.0)
+                .round()
+                .max(100.0) as i32;
+            let dy = if down { half } else { -half };
+            state.pending_scroll.1 = state.pending_scroll.1.saturating_add(dy);
         }
         Action::ScrollTop => {
             if let Some(ref s) = sid {
@@ -1829,20 +2376,65 @@ fn emit_osc52(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(format!("\x1b]52;c;{b64}\x1b\\").as_bytes());
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn mouse_to_css(
+    x: u16,
+    y: u16,
+    term_size: TermSize,
+    row_offset: u16,
+    vp_rows: u16,
+    pixel_mouse: bool,
+    scale: f64,
+    zoom_pct: u16,
+) -> Option<(i32, i32)> {
+    let (cw, ch) = term_size.cell_px();
+    let (px_x, px_y) = if pixel_mouse {
+        (x.saturating_sub(1) as f64, y.saturating_sub(1) as f64)
+    } else {
+        (
+            (x.saturating_sub(1) as f64 + 0.5) * (cw as f64),
+            (y.saturating_sub(1) as f64 + 0.5) * (ch as f64),
+        )
+    };
+    let top_px = (row_offset as f64) * (ch as f64);
+    let bot_px = ((row_offset + vp_rows) as f64) * (ch as f64);
+    if px_y < top_px || px_y >= bot_px {
+        return None;
+    }
+    let factor = scale * (zoom_pct as f64 / 100.0);
+    let css_x = (px_x / factor).round().max(0.0) as i32;
+    let css_y = ((px_y - top_px) / factor).round().max(0.0) as i32;
+    Some((css_x, css_y))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_mouse(
     chrome: &mut ChromeProcess,
     sid: &str,
     m: &MouseEvent,
     term_size: TermSize,
     row_offset: u16,
+    vp_rows: u16,
+    pixel_mouse: bool,
+    scale: f64,
+    zoom_pct: u16,
 ) {
-    let (cw, ch) = term_size.cell_px();
-    let x = (m.x.saturating_sub(1) as i32) * (cw as i32);
-    let y = (m.y.saturating_sub(1 + row_offset) as i32).max(0) * (ch as i32);
-    let (kind, button, click_count) = match m.kind {
-        MouseKind::Down(b) => ("mousePressed", mouse_button(b), 1),
-        MouseKind::Up(b) => ("mouseReleased", mouse_button(b), 1),
-        MouseKind::Move => ("mouseMoved", "none", 0),
+    let Some((x, y)) = mouse_to_css(
+        m.x,
+        m.y,
+        term_size,
+        row_offset,
+        vp_rows,
+        pixel_mouse,
+        scale,
+        zoom_pct,
+    ) else {
+        return;
+    };
+    let (kind, button, buttons, click_count) = match m.kind {
+        MouseKind::Down(b) => ("mousePressed", mouse_button(b), mouse_button_mask(b), 1),
+        MouseKind::Up(b) => ("mouseReleased", mouse_button(b), 0, 1),
+        MouseKind::Move(btns) => ("mouseMoved", "none", btns, 0),
         _ => return,
     };
     let _ = chrome.send(
@@ -1852,7 +2444,9 @@ fn dispatch_mouse(
             "x": x,
             "y": y,
             "button": button,
+            "buttons": buttons,
             "clickCount": click_count,
+            "modifiers": chrome::cdp_modifiers(m.mods),
         }),
         Some(sid),
     );
@@ -1863,6 +2457,14 @@ fn mouse_button(b: u8) -> &'static str {
         1 => "middle",
         2 => "right",
         _ => "left",
+    }
+}
+
+fn mouse_button_mask(b: u8) -> u8 {
+    match b {
+        1 => 4,
+        2 => 2,
+        _ => 1,
     }
 }
 
@@ -1938,96 +2540,115 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_page_frame(
-    data_b64: &str,
+fn render_decoded_frame(
+    df: DecodedFrame,
     term_size: TermSize,
     row_offset: u16,
     vp_rows: u16,
     force_whole: bool,
+    detect_scroll: bool,
     scroll_dy_hint: Option<i32>,
     layers: &mut Layers,
-    temp_dir: &mut Option<TempFrameDir>,
+    local_tx: &mut LocalTransfer,
     out: &mut Vec<u8>,
-) {
-    let t0 = Instant::now();
+) -> (&'static str, usize) {
+    let t_lay0 = Instant::now();
     let before_out = out.len();
-    let Ok(png_bytes) = base64::decode(data_b64) else {
-        return;
-    };
-    let t_b64 = t0.elapsed();
-    if force_whole {
-        out.extend_from_slice(&graphics::encode_whole_png_frame(
-            &png_bytes,
-            1,
-            1,
-            CellRect {
-                col: 0,
-                row: row_offset,
-                cols: term_size.cols,
-                rows: vp_rows,
-            },
-        ));
-        if crate::trace::is_enabled() {
-            crate::trace::log(
-                "frame_render",
-                json!({
-                    "b64_len": data_b64.len(),
-                    "png_len": png_bytes.len(),
-                    "b64_ms": ms_f64(t_b64),
-                    "decode_ms": 0.0,
-                    "layers_ms": ms_f64(t0.elapsed() - t_b64),
-                    "total_ms": ms_f64(t0.elapsed()),
-                    "mode": "whole_png",
-                    "strips": 0,
-                    "placed_count": 1,
-                    "bytes_out": out.len().saturating_sub(before_out),
-                }),
-            );
+    let fmt_str = if df.is_jpeg { "jpeg" } else { "png" };
+    match df.payload {
+        DecodedPayload::WholePng { png_bytes } => {
+            out.extend_from_slice(&graphics::encode_whole_png_frame(
+                &png_bytes,
+                1,
+                1,
+                CellRect {
+                    col: 0,
+                    row: row_offset,
+                    cols: term_size.cols,
+                    rows: vp_rows,
+                },
+            ));
+            let lay_ms = ms_f64(t_lay0.elapsed());
+            if crate::trace::is_enabled() {
+                crate::trace::log(
+                    "frame_render",
+                    json!({
+                        "b64_len": df.b64_len,
+                        "png_len": df.encoded_len,
+                        "format": fmt_str,
+                        "b64_ms": df.b64_ms,
+                        "decode_ms": df.decode_ms,
+                        "layers_ms": lay_ms,
+                        "total_ms": ((df.b64_ms + df.decode_ms + lay_ms) * 100.0).round() / 100.0,
+                        "mode": "whole_png",
+                        "strips": 0,
+                        "placed_count": 1,
+                        "bytes_out": out.len().saturating_sub(before_out),
+                    }),
+                );
+            }
+            let (_, cell_h) = term_size.cell_px();
+            (
+                "whole_png",
+                (term_size.width_px as usize) * (vp_rows as usize * cell_h as usize),
+            )
         }
-        return;
-    }
-    let t_dec0 = Instant::now();
-    if let Ok((w, h, rgb)) = graphics::decode_png_rgb(&png_bytes) {
-        let t_dec = t_dec0.elapsed();
-        let (cw, cropped) =
-            WindowTracker::crop_rgb_if_clamped(rgb, w, h, term_size.width_px as u32);
-        let (cell_w, cell_h) = term_size.cell_px();
-        let t_lay0 = Instant::now();
-        let stats = layers.update(
-            &FrameView {
-                rgb: &cropped,
-                png_bytes: Some(&png_bytes),
-                w: cw,
-                h,
-                cell_w,
-                cell_h,
-                row_offset,
-                force_whole: false,
-                scroll_dy_hint,
-            },
-            temp_dir,
-            out,
-        );
-        let t_lay = t_lay0.elapsed();
-        if crate::trace::is_enabled() {
-            crate::trace::log(
-                "frame_render",
-                json!({
-                    "b64_len": data_b64.len(),
-                    "png_len": png_bytes.len(),
-                    "b64_ms": ms_f64(t_b64),
-                    "decode_ms": ms_f64(t_dec),
-                    "layers_ms": ms_f64(t_lay),
-                    "total_ms": ms_f64(t0.elapsed()),
-                    "w": cw,
-                    "h": h,
-                    "scroll_dy_hint": scroll_dy_hint,
-                    "mode": stats.mode,
-                    "strips": stats.strips,
-                    "placed_count": stats.placed_count,
-                    "bytes_out": out.len().saturating_sub(before_out),
-                }),
+        DecodedPayload::Rgb {
+            png_bytes,
+            w,
+            h,
+            rgb,
+        } => {
+            let (cell_w, cell_h) = term_size.cell_px();
+            let vp_height_px = (vp_rows as u32) * (cell_h as u32);
+            let target_cells = if w < (term_size.width_px as u32).saturating_sub(cell_w as u32)
+                || h < vp_height_px.saturating_sub(cell_h as u32)
+            {
+                Some((term_size.cols, vp_rows))
+            } else {
+                None
+            };
+            let stats = layers.update(
+                &FrameView {
+                    rgb: &rgb,
+                    png_bytes: png_bytes.as_deref(),
+                    w,
+                    h,
+                    cell_w,
+                    cell_h,
+                    row_offset,
+                    force_whole,
+                    detect_scroll,
+                    diff_tolerance: if df.is_jpeg { 4 } else { 0 },
+                    target_cells,
+                    scroll_dy_hint,
+                },
+                local_tx,
+                out,
             );
+            let lay_ms = ms_f64(t_lay0.elapsed());
+            if crate::trace::is_enabled() {
+                crate::trace::log(
+                    "frame_render",
+                    json!({
+                        "b64_len": df.b64_len,
+                        "png_len": df.encoded_len,
+                        "format": fmt_str,
+                        "b64_ms": df.b64_ms,
+                        "decode_ms": df.decode_ms,
+                        "layers_ms": lay_ms,
+                        "total_ms": ((df.b64_ms + df.decode_ms + lay_ms) * 100.0).round() / 100.0,
+                        "w": w,
+                        "h": h,
+                        "scroll_dy_hint": scroll_dy_hint,
+                        "mode": stats.mode,
+                        "strips": stats.strips,
+                        "placed_count": stats.placed_count,
+                        "bytes_out": out.len().saturating_sub(before_out),
+                    }),
+                );
+            }
+            (stats.mode, stats.changed_px)
         }
     }
 }
@@ -2036,17 +2657,90 @@ fn ms_f64(d: Duration) -> f64 {
     (d.as_secs_f64() * 1000.0 * 100.0).round() / 100.0
 }
 
+fn jpeg_capture_dims(vp_w: u32, vp_h: u32) -> (u32, u32) {
+    const MAX_JPEG_WIDTH: u32 = 1280;
+    if vp_w <= MAX_JPEG_WIDTH {
+        return (vp_w, vp_h);
+    }
+    let h = ((vp_h as u64 * MAX_JPEG_WIDTH as u64) / vp_w.max(1) as u64).max(200) as u32;
+    (MAX_JPEG_WIDTH, h)
+}
+
+fn start_screencast(
+    chrome: &mut ChromeProcess,
+    sid: &str,
+    term_size: TermSize,
+    vp_rows: u16,
+    fmt: ActiveFormat,
+    quality: u8,
+) -> Result<(), String> {
+    let (_, cell_h) = term_size.cell_px();
+    let vp_height_px = (vp_rows as u32) * (cell_h as u32);
+    // Ack any pending frames before stopping so Chromium cleanly restarts the capturer.
+    chrome.flush_and_clear_acks();
+    let _ = chrome.send("Page.stopScreencast", json!({}), Some(sid));
+    let (max_w, max_h, params) = match fmt {
+        ActiveFormat::Png => {
+            let mw = term_size.width_px as u32;
+            let mh = vp_height_px;
+            (
+                mw,
+                mh,
+                json!({
+                    "format": "png",
+                    "maxWidth": mw,
+                    "maxHeight": mh,
+                    "everyNthFrame": 1,
+                }),
+            )
+        }
+        ActiveFormat::Jpeg => {
+            let (mw, mh) = jpeg_capture_dims(term_size.width_px as u32, vp_height_px);
+            (
+                mw,
+                mh,
+                json!({
+                    "format": "jpeg",
+                    "quality": quality,
+                    "maxWidth": mw,
+                    "maxHeight": mh,
+                    "everyNthFrame": 1,
+                }),
+            )
+        }
+    };
+    if crate::trace::is_enabled() {
+        crate::trace::log(
+            "screencast_format",
+            json!({
+                "format": match fmt { ActiveFormat::Png => "png", ActiveFormat::Jpeg => "jpeg" },
+                "max_w": max_w,
+                "max_h": max_h,
+                "quality": quality,
+            }),
+        );
+    }
+    chrome.send("Page.startScreencast", params, Some(sid))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resize_viewport(
     chrome: &mut ChromeProcess,
     sid: &str,
     term_size: TermSize,
     vp_rows: u16,
     scale: f64,
+    fmt: ActiveFormat,
+    quality: u8,
     wt: &mut WindowTracker,
 ) -> Result<(), String> {
-    resize_viewport_zoomed(chrome, sid, term_size, vp_rows, scale, 100, wt)
+    resize_viewport_zoomed(
+        chrome, sid, term_size, vp_rows, scale, 100, fmt, quality, wt,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resize_viewport_zoomed(
     chrome: &mut ChromeProcess,
     sid: &str,
@@ -2054,6 +2748,8 @@ fn resize_viewport_zoomed(
     vp_rows: u16,
     scale: f64,
     zoom_pct: u16,
+    fmt: ActiveFormat,
+    quality: u8,
     wt: &mut WindowTracker,
 ) -> Result<(), String> {
     let (_, cell_h) = term_size.cell_px();
@@ -2070,16 +2766,7 @@ fn resize_viewport_zoomed(
         }),
         Some(sid),
     )?;
-    chrome.send(
-        "Page.startScreencast",
-        json!({
-            "format": "png",
-            "maxWidth": term_size.width_px as u32,
-            "maxHeight": vp_height_px,
-            "everyNthFrame": 1,
-        }),
-        Some(sid),
-    )?;
+    start_screencast(chrome, sid, term_size, vp_rows, fmt, quality)?;
     Ok(())
 }
 
@@ -2164,7 +2851,7 @@ fn apply_zoom(
         return;
     }
     state.zoom_pct = new_zoom;
-    layers.reset(extra_out);
+    reset_viewport_graphics(state, layers, term_size, scale, extra_out);
     if let Some(sid) = state.tabs.active_session_id() {
         let _ = resize_viewport_zoomed(
             chrome,
@@ -2173,6 +2860,8 @@ fn apply_zoom(
             state.viewport_rows(term_size.rows),
             scale,
             new_zoom,
+            state.screencast.active,
+            state.screencast.quality,
             wt,
         );
     }
@@ -2203,5 +2892,87 @@ mod tests {
             session_id: "S1".into(),
         };
         assert!(probe.is_timed_out(now));
+    }
+
+    #[test]
+    fn maps_mouse_coords_for_pixel_and_cell_modes() {
+        let ts = TermSize {
+            cols: 100,
+            rows: 30,
+            width_px: 1000,
+            height_px: 600,
+        };
+        // Pixel mode: cell_h = 20, row_offset = 1 -> top bar is 0..20, bottom bar is 580..600.
+        assert_eq!(mouse_to_css(201, 10, ts, 1, 28, true, 1.0, 100), None);
+        assert_eq!(mouse_to_css(201, 590, ts, 1, 28, true, 1.0, 100), None);
+        assert_eq!(
+            mouse_to_css(201, 121, ts, 1, 28, true, 2.0, 100),
+            Some((100, 50))
+        );
+        // Zoom 150% at scale 2.0 -> factor 3.0.
+        assert_eq!(
+            mouse_to_css(301, 111, ts, 1, 28, true, 2.0, 150),
+            Some((100, 30))
+        );
+        // Cell mode: col 11 -> px_x = 10.5 * 10 = 105; row 3 -> px_y = 2.5 * 20 = 50 -> -20 = 30.
+        assert_eq!(
+            mouse_to_css(11, 3, ts, 1, 28, false, 1.0, 100),
+            Some((105, 30))
+        );
+    }
+
+    #[test]
+    fn screencast_controller_adapts_with_hysteresis() {
+        let mut sc = ScreencastController::new(ScreencastFormat::Auto, 75);
+        assert_eq!(sc.active, ActiveFormat::Png);
+
+        // Tiny deltas in Png mode never trigger burst downgrade.
+        for _ in 0..6 {
+            assert_eq!(sc.on_frame(50_000, 5.0, false, 500, false), None);
+        }
+        assert_eq!(sc.active, ActiveFormat::Png);
+
+        // One heavy frame does not switch yet.
+        assert_eq!(sc.on_frame(400_000, 10.0, false, 100_000, false), None);
+        assert_eq!(sc.active, ActiveFormat::Png);
+
+        // Second consecutive heavy frame switches to Jpeg.
+        assert_eq!(
+            sc.on_frame(400_000, 10.0, false, 100_000, false),
+            Some(ActiveFormat::Jpeg)
+        );
+        assert_eq!(sc.active, ActiveFormat::Jpeg);
+
+        // Idle upgrade blocked during 3s cooldown.
+        let old = Instant::now() - Duration::from_secs(5);
+        sc.last_active_change_at = old;
+        assert_eq!(sc.maybe_idle_upgrade(old, false), None);
+
+        // Tiny CSS-pulse deltas and noops do not block idle upgrade back to Png.
+        sc.last_downgrade = Some(old);
+        assert_eq!(sc.on_frame(60_000, 4.0, false, 500, false), None);
+        assert_eq!(sc.on_frame(60_000, 4.0, true, 0, false), None);
+        assert_eq!(sc.maybe_idle_upgrade(old, false), Some(ActiveFormat::Png));
+        assert_eq!(sc.active, ActiveFormat::Png);
+
+        // Fixed format never switches.
+        let mut fixed = ScreencastController::new(ScreencastFormat::Png, 75);
+        assert_eq!(fixed.on_frame(900_000, 80.0, false, 100_000, false), None);
+        assert_eq!(fixed.on_frame(900_000, 80.0, false, 100_000, false), None);
+        assert_eq!(fixed.active, ActiveFormat::Png);
+
+        // Heavy streak decays if >2s elapsed between frames.
+        let mut decay = ScreencastController::new(ScreencastFormat::Auto, 75);
+        assert_eq!(decay.on_frame(400_000, 10.0, false, 100_000, false), None);
+        decay.last_frame_at = Instant::now() - Duration::from_secs(3);
+        assert_eq!(decay.on_frame(400_000, 10.0, false, 100_000, false), None);
+        assert_eq!(decay.active, ActiveFormat::Png);
+    }
+
+    #[test]
+    fn jpeg_capture_dims_keeps_normal_windows_native_and_caps_4k() {
+        assert_eq!(jpeg_capture_dims(930, 1050), (930, 1050));
+        assert_eq!(jpeg_capture_dims(1280, 720), (1280, 720));
+        assert_eq!(jpeg_capture_dims(3140, 1748), (1280, 712));
     }
 }

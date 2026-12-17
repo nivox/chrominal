@@ -36,7 +36,8 @@ pub struct KeyEvent {
 pub enum MouseKind {
     Down(u8),
     Up(u8),
-    Move,
+    /// Motion event carrying the CDP `buttons` bitmask (1=left, 2=right, 4=middle, 0=none).
+    Move(u8),
     WheelUp,
     WheelDown,
 }
@@ -422,7 +423,13 @@ fn parse_sgr_mouse(s: &str, release: bool) -> Option<MouseEvent> {
             MouseKind::WheelDown
         }
     } else if cb & 32 != 0 {
-        MouseKind::Move
+        let buttons = match cb & 3 {
+            0 => 1,
+            1 => 4,
+            2 => 2,
+            _ => 0,
+        };
+        MouseKind::Move(buttons)
     } else if release {
         MouseKind::Up((cb & 3) as u8)
     } else {
@@ -479,5 +486,30 @@ mod tests {
         ));
         assert_eq!(evs[1], TermEvent::Paste("hello world".to_string()));
         assert_eq!(evs[2], TermEvent::ClipboardRead("hi".to_string()));
+    }
+
+    #[test]
+    fn parses_sgr_mouse_drag_and_hover() {
+        let mut p = InputParser::new();
+        let evs = p.feed(b"\x1b[<32;100;200M\x1b[<35;150;250M");
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(
+            evs[0],
+            TermEvent::Mouse(MouseEvent {
+                kind: MouseKind::Move(1),
+                x: 100,
+                y: 200,
+                ..
+            })
+        ));
+        assert!(matches!(
+            evs[1],
+            TermEvent::Mouse(MouseEvent {
+                kind: MouseKind::Move(0),
+                x: 150,
+                y: 250,
+                ..
+            })
+        ));
     }
 }

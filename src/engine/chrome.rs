@@ -183,7 +183,7 @@ pub struct ChromeProcess {
     next_id: u64,
     watchdog_done: Arc<(Mutex<bool>, Condvar)>,
     watchdog_fired: Arc<AtomicBool>,
-    pub ack_queue: VecDeque<i64>,
+    pub ack_queue: VecDeque<(String, i64)>,
 }
 
 impl ChromeProcess {
@@ -191,6 +191,7 @@ impl ChromeProcess {
         chrome_bin: &Path,
         profile_dir: &Path,
         scale: f64,
+        no_autoplay: bool,
     ) -> Result<(Self, File), String> {
         let pipes =
             CdpPipePair::create().map_err(|e| format!("failed to create CDP pipes: {e}"))?;
@@ -220,8 +221,11 @@ impl ChromeProcess {
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-extensions")
-            .arg("--disable-features=PasswordManagerOnboarding,AutofillServerCommunication")
-            .stdin(Stdio::null())
+            .arg("--disable-features=PasswordManagerOnboarding,AutofillServerCommunication");
+        if no_autoplay {
+            cmd.arg("--autoplay-policy=user-gesture-required");
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr_stdio);
 
@@ -288,16 +292,32 @@ impl ChromeProcess {
         Ok(id)
     }
 
-    pub fn ack_next_screencast(&mut self, session_id: &str) -> Result<bool, String> {
-        if let Some(frame_id) = self.ack_queue.pop_front() {
+    pub fn flush_and_clear_acks(&mut self) {
+        while let Some((sid, frame_id)) = self.ack_queue.pop_front() {
+            let _ = self.send(
+                "Page.screencastFrameAck",
+                json!({ "sessionId": frame_id }),
+                Some(&sid),
+            );
+        }
+    }
+
+    pub fn ack_all_for_session(&mut self, session_id: &str) -> Result<usize, String> {
+        let mut acked = 0usize;
+        while let Some((sid, frame_id)) = self.ack_queue.pop_front() {
+            let target_sid = if sid.is_empty() {
+                session_id.to_string()
+            } else {
+                sid
+            };
             self.send(
                 "Page.screencastFrameAck",
                 json!({ "sessionId": frame_id }),
-                Some(session_id),
+                Some(&target_sid),
             )?;
-            return Ok(true);
+            acked += 1;
         }
-        Ok(false)
+        Ok(acked)
     }
 
     pub fn install_page_hooks(&mut self, session_id: &str) -> Result<(), String> {
@@ -355,19 +375,7 @@ impl ChromeProcess {
         key: &crate::term::input::KeyEvent,
     ) -> Result<(), String> {
         use crate::term::input::KeyCode;
-        let mut mods = 0u32;
-        if key.mods.alt {
-            mods |= 1;
-        }
-        if key.mods.ctrl {
-            mods |= 2;
-        }
-        if key.mods.super_key {
-            mods |= 4;
-        }
-        if key.mods.shift {
-            mods |= 8;
-        }
+        let mods = cdp_modifiers(key.mods);
         let (key_name, code_name, text, vk) = match key.code {
             KeyCode::Char(c) => {
                 let s = c.to_string();
@@ -453,6 +461,23 @@ impl Drop for ChromeProcess {
             self.shutdown();
         }
     }
+}
+
+pub fn cdp_modifiers(m: crate::term::input::Modifiers) -> u32 {
+    let mut mods = 0u32;
+    if m.alt {
+        mods |= 1;
+    }
+    if m.ctrl {
+        mods |= 2;
+    }
+    if m.super_key {
+        mods |= 4;
+    }
+    if m.shift {
+        mods |= 8;
+    }
+    mods
 }
 
 fn spawn_watchdog(pid: libc::pid_t, done: Arc<(Mutex<bool>, Condvar)>, fired: Arc<AtomicBool>) {

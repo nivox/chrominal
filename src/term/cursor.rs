@@ -10,7 +10,7 @@ pub struct VisualCursor {
     pub x: i32,
     pub y: i32,
     pub dragging: bool,
-    uploaded: bool,
+    uploaded_size: Option<u32>,
     last_hover_sent: Instant,
 }
 
@@ -20,9 +20,13 @@ impl VisualCursor {
             x: 100,
             y: 100,
             dragging: false,
-            uploaded: false,
+            uploaded_size: None,
             last_hover_sent: Instant::now() - Duration::from_secs(1),
         }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.uploaded_size = None;
     }
 
     pub fn move_by(&mut self, dx: i32, dy: i32, max_x: i32, max_y: i32) {
@@ -47,16 +51,15 @@ impl VisualCursor {
         scale: f64,
         out: &mut Vec<u8>,
     ) {
-        if !self.uploaded {
-            let rgba = pointer_sprite_rgba();
+        let size = scaled_sprite_size(scale);
+        if self.uploaded_size != Some(size) {
+            let rgba = pointer_sprite_rgba(size);
             let b64 = base64::encode(&rgba);
             out.extend_from_slice(
-                format!(
-                    "\x1b_Ga=t,f=32,t=d,s={SPRITE_SIZE},v={SPRITE_SIZE},i={CURSOR_IMAGE_ID},q=2;{b64}\x1b\\"
-                )
-                .as_bytes(),
+                format!("\x1b_Ga=t,f=32,t=d,s={size},v={size},i={CURSOR_IMAGE_ID},q=2;{b64}\x1b\\")
+                    .as_bytes(),
             );
-            self.uploaded = true;
+            self.uploaded_size = Some(size);
         }
         self.encode_place(cell_w, cell_h, row_offset, scale, out);
     }
@@ -92,32 +95,40 @@ impl VisualCursor {
     }
 }
 
-/// 16x16 high-contrast white arrow with black outline on transparent background.
-fn pointer_sprite_rgba() -> Vec<u8> {
-    const PATTERN: [&str; 16] = [
-        "B...............",
-        "BB..............",
-        "BWB.............",
-        "BWWB............",
-        "BWWWB...........",
-        "BWWWWB..........",
-        "BWWWWWB.........",
-        "BWWWWWWB........",
-        "BWWWWWWWB.......",
-        "BWWWWWWWWB......",
-        "BWWWWBBBBB......",
-        "BWWBWWB.........",
-        "BWB.BWWB........",
-        "BB...BWWB.......",
-        "B.....BWB.......",
-        ".......BB.......",
+fn scaled_sprite_size(scale: f64) -> u32 {
+    ((SPRITE_SIZE as f64) * scale).round().clamp(8.0, 128.0) as u32
+}
+
+/// High-contrast white arrow with black outline on transparent background,
+/// nearest-neighbor scaled from the 16x16 base pattern to `size x size`.
+fn pointer_sprite_rgba(size: u32) -> Vec<u8> {
+    const PATTERN: [&[u8]; 16] = [
+        b"B...............",
+        b"BB..............",
+        b"BWB.............",
+        b"BWWB............",
+        b"BWWWB...........",
+        b"BWWWWB..........",
+        b"BWWWWWB.........",
+        b"BWWWWWWB........",
+        b"BWWWWWWWB.......",
+        b"BWWWWWWWWB......",
+        b"BWWWWBBBBB......",
+        b"BWWBWWB.........",
+        b"BWB.BWWB........",
+        b"BB...BWWB.......",
+        b"B.....BWB.......",
+        b".......BB.......",
     ];
-    let mut out = Vec::with_capacity((SPRITE_SIZE * SPRITE_SIZE * 4) as usize);
-    for row in PATTERN {
-        for ch in row.chars() {
-            match ch {
-                'B' => out.extend_from_slice(&[0, 0, 0, 255]),
-                'W' => out.extend_from_slice(&[255, 255, 255, 255]),
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        let sy = ((y * SPRITE_SIZE) / size).min(SPRITE_SIZE - 1) as usize;
+        let row = PATTERN[sy];
+        for x in 0..size {
+            let sx = ((x * SPRITE_SIZE) / size).min(SPRITE_SIZE - 1) as usize;
+            match row[sx] {
+                b'B' => out.extend_from_slice(&[0, 0, 0, 255]),
+                b'W' => out.extend_from_slice(&[255, 255, 255, 255]),
                 _ => out.extend_from_slice(&[0, 0, 0, 0]),
             }
         }
@@ -148,5 +159,27 @@ mod tests {
         out.clear();
         c.encode_hide(&mut out);
         assert!(String::from_utf8_lossy(&out).contains("a=d,d=i,i=950000"));
+    }
+
+    #[test]
+    fn scales_sprite_and_reuploads_on_scale_change_or_invalidate() {
+        let mut c = VisualCursor::new();
+        let mut out = Vec::new();
+        c.encode_show(8, 16, 1, 2.0, &mut out);
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("a=t,f=32,t=d,s=32,v=32,i=950000"));
+
+        out.clear();
+        c.encode_show(8, 16, 1, 2.0, &mut out);
+        assert!(!String::from_utf8_lossy(&out).contains("a=t,"));
+
+        c.invalidate();
+        out.clear();
+        c.encode_show(8, 16, 1, 2.0, &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("a=t,f=32,t=d,s=32,v=32,i=950000"));
+
+        out.clear();
+        c.encode_show(8, 16, 1, 1.5, &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("a=t,f=32,t=d,s=24,v=24,i=950000"));
     }
 }

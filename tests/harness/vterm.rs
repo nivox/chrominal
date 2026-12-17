@@ -488,7 +488,24 @@ impl VirtualTerm {
 
         if action == "q" {
             let transfer = params.get("t").map(|s| s.as_str()).unwrap_or("d");
-            if transfer == "t" {
+            if transfer == "s" {
+                if self.config.local_fs {
+                    if let Ok(name_bytes) = b64_decode(&String::from_utf8_lossy(payload_b64)) {
+                        if let Ok(c_name) = std::ffi::CString::new(name_bytes) {
+                            let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
+                            if fd >= 0 {
+                                unsafe {
+                                    libc::close(fd);
+                                    libc::shm_unlink(c_name.as_ptr());
+                                }
+                                replies.push(format!("\x1b_Gi={id};OK\x1b\\").into_bytes());
+                                return;
+                            }
+                        }
+                    }
+                }
+                replies.push(format!("\x1b_Gi={id};ENOTSUP:remote\x1b\\").into_bytes());
+            } else if transfer == "t" {
                 if self.config.local_fs {
                     if let Ok(path_bytes) = b64_decode(&String::from_utf8_lossy(payload_b64)) {
                         let path = String::from_utf8_lossy(&path_bytes).into_owned();
@@ -595,7 +612,37 @@ fn decode_kitty_image(
     payload_b64: &[u8],
 ) -> Result<RgbaImage, String> {
     let transfer = params.get("t").map(|s| s.as_str()).unwrap_or("d");
-    let raw_bytes = if transfer == "t" {
+    let raw_bytes = if transfer == "s" {
+        let name_bytes = b64_decode(&String::from_utf8_lossy(payload_b64))?;
+        let c_name =
+            std::ffi::CString::new(name_bytes).map_err(|_| "invalid shm name".to_string())?;
+        let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
+        if fd < 0 {
+            return Err("shm_open failed".to_string());
+        }
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        let rc = unsafe { libc::fstat(fd, &mut st) };
+        let mut data = if rc == 0 && st.st_size > 0 {
+            vec![0u8; st.st_size as usize]
+        } else {
+            Vec::new()
+        };
+        let mut off = 0usize;
+        while off < data.len() {
+            let n =
+                unsafe { libc::read(fd, data.as_mut_ptr().add(off) as *mut _, data.len() - off) };
+            if n <= 0 {
+                break;
+            }
+            off += n as usize;
+        }
+        data.truncate(off);
+        unsafe {
+            libc::close(fd);
+            libc::shm_unlink(c_name.as_ptr());
+        }
+        data
+    } else if transfer == "t" {
         let path_bytes = b64_decode(&String::from_utf8_lossy(payload_b64))?;
         let path = String::from_utf8_lossy(&path_bytes).into_owned();
         let data = std::fs::read(&path).map_err(|e| format!("read temp {path}: {e}"))?;
