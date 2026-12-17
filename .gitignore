@@ -1,0 +1,8 @@
+/target/
+/kittybrowser/
+/terminal-browser/
+/result
+/result-*
+/.direnv/
+.DS_Store
+*.swp

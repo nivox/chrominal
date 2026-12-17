@@ -1,0 +1,188 @@
+# Application Design
+
+User experience, visual layout, interaction modes, and keybindings for **chrominal**.
+
+---
+
+## 1. Vision & Principles
+
+* **Keyboard-first, Vim-native:** Every common browsing action — scrolling, clicking links, hovering/selecting with a cursor, searching, switching tabs — works cleanly without touching a mouse.
+* **Single-tab visual focus:** Maximize viewport area. No horizontal tab strip; switch tabs through a fast Telescope-style fuzzy picker.
+* **Modal clarity:** The current mode is always visible in the bottom bar with a distinct color badge, and `Esc` behaves predictably.
+* **Zero-latency local feedback:** Hint filtering, Visual cursor movement, and tab-picker navigation update locally in the terminal without waiting on Chrome round-trips.
+
+---
+
+## 2. Screen Layout
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Example Domain — https://example.com                     100%  [2/7]       │  ← Top bar (1 row, toggleable)
+├────────────────────────────────────────────────────────────────────────────┤
+│                                                                            │
+│                                                                            │
+│                         Web Page Viewport                                  │  ← Kitty graphics (z < -2³⁰)
+│                       (full-bleed pixels)                                  │     Visual cursor at z = -1
+│                                                                            │     Hint pills & modals as text
+│                                                                            │
+├────────────────────────────────────────────────────────────────────────────┤
+│ NORMAL  gg                                                 42%  (or msg)   │  ← Bottom bar (1 row, always on)
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+* **Top bar (optional, 1 row):** Sanitized page title & URL (truncated cleanly with Unicode width awareness), loading spinner while navigating, zoom percentage (shown when ≠ 100%), and tab counter `[current/total]`. Hidden with `--no-top-bar` or `:topbar`.
+* **Bottom bar (always visible, 1 row):**
+  * Left: Color-coded mode badge (`NORMAL` blue, `VISUAL` magenta, `HINTS` yellow, `INSERT` green, `BROWSER` red).
+  * Middle: Pending key sequence/count (e.g. `5j`, `g`), or active inline prompt (`o `, `/`, `:`).
+  * Right: Contextual info — scroll percentage, Visual cursor `(x, y)` coordinates, or transient status notices (`Copied`, `Passkey blocked`, `File chooser blocked`).
+
+---
+
+## 3. Interaction Modes & State Machine
+
+```text
+                       ┌──────────────────────────┐
+           ┌──────────►│          NORMAL          │◄──────────┐
+           │           └─┬──────┬──────┬───────┬──┘           │
+           │ Esc         │v     │f/F   │i or   │Shift+Esc     │ Shift+Esc
+           │             ▼      ▼      │focus  ▼              │ (or Ctrl-])
+      ┌────┴─────┐  ┌────────┐ ┌─────┐ │  ┌─────────┐         │
+      │  INSERT  │◄─┤ VISUAL │ │HINTS│ │  │ BROWSER │─────────┘
+      └──────────┘  └────────┘ └─────┘ │  └─────────┘
+           ▲          (Esc→Normal)     │  (all keys to Chrome)
+           └───────────────────────────┘
+                     (Esc→Normal + blur)
+
+  Transient overlays from Normal (Esc returns to Normal):
+    • Picker  (b / T)       — Telescope-style fuzzy tab switcher
+    • Prompt  (o/O / /? / :) — Inline bottom-bar editor
+    • Dialog  (Chrome event) — JS alert / confirm / prompt modal
+```
+
+### Why `Insert` and `Browser` Are Separate
+* **`Insert` mode** is for typing into `<input>`, `<textarea>`, and `contenteditable` fields. Plain `Esc` returns to `Normal` and blurs the active element. It can be entered manually (`i`) or automatically when clicking/hinting an editable element (and exits to `Normal` when the element blurs).
+* **`Browser` (Passthrough) mode** forwards **every** key — including `Esc`, `Ctrl-*`, and `j`/`k` — straight to Chrome so keyboard-heavy web apps (Gmail, GitHub, Figma, Jira, in-page modals) behave natively. Only a single unambiguous escape hatch (`Shift+Esc` under Kitty keyboard protocol, or `Ctrl-]` in legacy terminals) returns to `Normal`.
+
+---
+
+## 4. Keybindings
+
+### Normal Mode
+| Keys | Action |
+| :--- | :--- |
+| `j` / `k` / `h` / `l` | Scroll down / up / left / right (supports counts, e.g. `5j`) |
+| `d` / `u` or `Ctrl-d` / `Ctrl-u` | Scroll half-page down / up |
+| `gg` / `G` | Scroll to top / bottom |
+| `H` / `L` | History back / forward |
+| `r` / `R` | Reload / hard reload (bypass cache) |
+| `o` / `O` | Open URL or search in current tab / new tab |
+| `/` / `?` | Find in page forward / backward |
+| `n` / `N` | Next / previous find match |
+| `f` / `F` / `yf` | Hints: click in current tab / open in new tab / yank link URL |
+| `v` | Enter **Visual** (cursor) mode |
+| `i` | Enter **Insert** mode |
+| `Shift+Esc` (`Ctrl-]`) | Enter **Browser** (passthrough) mode |
+| `b` or `T` | Open Telescope-style **Tab Switcher** |
+| `t` | Open new tab (focuses `o` prompt) |
+| `x` | Close current tab |
+| `gt` / `gT` / `Ctrl-^` | Next tab / previous tab / last-used tab |
+| `yy` | Yank current URL to clipboard (OSC 52) |
+| `p` / `P` | Open clipboard URL in current / new tab |
+| `+` / `-` / `0` | Zoom in / out / reset |
+| `:` | Open command prompt (`:q`, `:open`, `:tabnew`, `:reload`, `:topbar`, `:help`) |
+
+### Visual (Cursor) Mode
+| Keys | Action |
+| :--- | :--- |
+| `h` / `j` / `k` / `l` | Move cursor by 1 terminal cell (supports counts) |
+| `H` / `J` / `K` / `L` | Coarse jump (5 cells) |
+| `Ctrl-h` / `j` / `k` / `l` | Fine pixel step (4 px) for small targets |
+| `Enter` / `Space` / `c` | Left-click at cursor |
+| `m` | Middle-click at cursor (open in new tab) |
+| `R` | Right-click at cursor |
+| `s` | Toggle drag-select (holds left button while moving) |
+| `y` | Copy active selection (if dragging) or yank link/text under cursor |
+| `i` | Left-click at cursor and enter **Insert** mode |
+| `e` / `Tab` | Snap cursor to nearest clickable element |
+| `Esc` | Hide cursor and return to **Normal** mode |
+
+### Hints Mode
+| Keys | Action |
+| :--- | :--- |
+| Hint chars (`a`–`z`) | Narrow matching hints; unique match activates immediately |
+| `Backspace` | Remove last typed hint character |
+| `Esc` | Cancel hints and return to **Normal** mode |
+
+### Insert & Browser Modes
+* **Insert:** All text and editing keys go to Chrome; `Esc` blurs the focused element and returns to `Normal`. Bracketed paste forwards via `Input.insertText`.
+* **Browser:** All keys (including `Esc`) go to Chrome; `Shift+Esc` (or `Ctrl-]`) returns to `Normal`.
+
+### Inline Prompt (`o`, `O`, `/`, `?`, `:`)
+* Standard single-line editing (`Left`/`Right`, `Home`/`End`, `Ctrl-a`/`Ctrl-e`, `Ctrl-w`, `Ctrl-u`, `Backspace`, `Delete`, bracketed paste).
+* `Enter` submits; `Esc` cancels and returns to `Normal`.
+
+---
+
+## 5. Visual (Cursor) Mode Details
+
+* **Rendering:** A high-contrast RGBA pointer/crosshair sprite uploaded once (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the cursor costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
+* **Hover feedback:** Sends throttled `Input.dispatchMouseEvent(mouseMoved)` (e.g., at most every ~50 ms while moving) so CSS `:hover` menus and tooltips respond naturally.
+* **Coordinates:** Bottom bar shows the cursor's CSS pixel coordinates `(x, y)` and whether drag-select (`DRAG`) is active.
+
+---
+
+## 6. Vimium-Style Link Hints
+
+1. **Discovery:** Pressing `f`, `F`, or `yf` runs a single `Runtime.evaluate` collecting visible, non-occluded clickable elements (`a[href]`, `button`, `input`, `select`, `textarea`, `[role="button"|"link"|"tab"|"menuitem"]`, `[onclick]`, `[tabindex]`, `label`, `summary`), traversing open shadow roots and same-origin iframes. Returns viewport bounding rects, click centers, element kind (editable vs clickable), href (for `yf`), and the current `scrollOffsetX/Y`.
+2. **Prefix-free codes:** Generates labels from the home-row alphabet (`asdfghjkl`) using a prefix-free scheme sized to the target count so no label is a prefix of another.
+3. **Rendering:** Draws colored pills (e.g., bold dark text on yellow background; matched prefix dimmed) as plain terminal text via `ratatui` at the cell nearest each element's top-left, nudging collisions by 1 cell. Filtering on each keystroke happens locally in <1 ms with zero Chrome repaint.
+4. **Activation & staleness:** On unique match, clears pills and dispatches real CDP `mousePressed` + `mouseReleased` at the stored CSS-pixel center (middle button for `F`; copies `href` via OSC 52 for `yf`). If the target is editable, transitions to `Insert` mode. If a screencast frame arrives with a different `scrollOffsetX/Y` while hints are open, hints are canceled so stale coordinates are never clicked.
+
+---
+
+## 7. First-Class Tabs & Telescope-Style Tab Switcher
+
+Pressing `b` or `T` opens a centered floating overlay (collapsing to a single list pane when terminal width `< 90` columns):
+
+```text
+╭─ Tabs (3/7) ───────────────╮╭─ Preview ──────────────────╮
+│ > docs                     ││                            │
+│────────────────────────────││   [downscaled cached       │
+│ > *Rust std::io docs       ││    screenshot of selected  │
+│    doc.rust-lang.org/...   ││    tab at z = -1]          │
+│   Kitty Graphics Protocol  ││                            │
+│    sw.kovidgoyal.net/...   ││                            │
+│   MDN Web Docs             ││                            │
+╰────────────────────────────╯╰────────────────────────────╯
+```
+
+* **Ordering & fuzzy matching:** Tabs default to most-recently-used (MRU) order. Typing filters by title and URL using a built-in subsequence scorer (weighting consecutive runs, word boundaries, title over URL, and recency), highlighting matched characters.
+* **Preview pane:** Displays the highlighted tab's downscaled cached screenshot at `z = -1` inside the bordered preview box. Over SSH, each thumbnail is transmitted once and cached by Kitty image ID while the picker is open; moving selection is a ~60-byte `a=p` re-placement. All preview placements are deleted on close.
+* **Picker keys:** Type to filter; `Ctrl-j`/`Ctrl-k`, `Ctrl-n`/`Ctrl-p`, or `↑`/`↓` to move; `Enter` to switch; `Ctrl-d`/`Ctrl-x` to close the highlighted tab in place; `Esc` to cancel.
+* **Opener-aware closing:** Closing a tab returns focus to its `opener` tab if still open, otherwise to the most recently used tab.
+* **Reusability:** The picker widget is generic over item lists and preview providers so it can later back history, bookmarks, or a command palette.
+
+---
+
+## 8. Search, URL Prompt, Clipboard & Dialogs
+
+* **Find in page (`/` / `?`):** Uses `window.find` in v1 (selects and scrolls to the match; `n`/`N` steps forward/backward). Upgrading to `CSS.highlights` for all-match highlighting and `3/12` counts is tracked as a post-v1 enhancement.
+* **URL normalization (`o` / `O`):** Recognizes full URLs (`https://...`, `file://...`), `localhost` / IP / bare hosts with dots (prepends `https://` or `http://` for local), and falls back to a web search query for plain terms.
+* **Clipboard:** Page copies (`copy`/`cut` or `navigator.clipboard.writeText`) and `yy`/`yf`/`y` emit **OSC 52** so copying works seamlessly over SSH. Pasting uses terminal bracketed paste (`CSI 200 ~ ... CSI 201 ~`) forwarded via `Input.insertText`.
+* **JS dialogs & headless notices:** `alert`, `confirm`, and `prompt` render as a small centered `ratatui` modal (`Enter` accepts, `Esc` dismisses) so Chrome never hangs. Refused passkey prompts and intercepted file choosers display a non-blocking notice in the bottom bar.
+
+---
+
+## 9. CLI & Environment Variables
+
+```text
+chrominal [OPTIONS] [URL]
+```
+
+| Flag | Env var | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--chrome <path>` | `CHROMINAL_CHROME` | Auto-detect | Path or binary name of system Chrome/Chromium |
+| `--scale <f64>` | `CHROMINAL_SCALE` | `2` (macOS) / `1` (Linux) | Fixed device pixel ratio for Chrome screencast |
+| `--no-top-bar` | — | Off | Start with the 1-row top bar hidden |
+| `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable layers) |
+| `--version` / `--help` | — | — | Print version or usage |

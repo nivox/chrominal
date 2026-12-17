@@ -1,0 +1,48 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "qlty": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797296194,
+        "narHash": "sha256-XU74bA+wCfSQP5XZd67Qadh6M6QrNGJsABkBLBQ5HvY=",
+        "owner": "nivox",
+        "repo": "qlty-flake",
+        "rev": "2df45671652ad01da125072a95ed92b3676e3892",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nivox",
+        "repo": "qlty-flake",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "qlty": "qlty"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
