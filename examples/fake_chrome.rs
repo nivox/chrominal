@@ -181,6 +181,27 @@ fn main() {
                         send(&mut writer, &reply(id, sid, json!({})));
                     }
                 }
+                "Runtime.evaluate" => {
+                    let expr = msg
+                        .pointer("/params/expression")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let result = if expr.contains("__chrominal_hints") {
+                        json!({
+                            "result": {
+                                "type": "string",
+                                "value": r#"{"items":[{"x":120,"y":120,"left":80,"top":100,"editable":false,"href":"https://second.test"},{"x":260,"y":120,"left":220,"top":100,"editable":true,"href":""}],"scrollX":0,"scrollY":0}"#
+                            }
+                        })
+                    } else if expr == "document.title" {
+                        json!({ "result": { "type": "string", "value": "Fake Page" } })
+                    } else {
+                        json!({ "result": { "type": "number", "value": 0 } })
+                    };
+                    if let Some(id) = id {
+                        send(&mut writer, &reply(id, sid, result));
+                    }
+                }
                 _ => {
                     if let Some(id) = id {
                         send(&mut writer, &reply(id, sid, json!({})));

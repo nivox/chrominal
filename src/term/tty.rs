@@ -189,8 +189,14 @@ impl WriterThread {
     pub fn submit(&self, frame: Vec<u8>) {
         let (lock, cvar) = &*self.state;
         if let Ok(mut guard) = lock.lock() {
-            // Latest-frame backpressure: overwrite any unsent frame.
-            guard.pending = Some(frame);
+            match guard.pending {
+                Some(ref mut prev) if prev.len() < 512 * 1024 => {
+                    prev.extend_from_slice(&frame);
+                }
+                _ => {
+                    guard.pending = Some(frame);
+                }
+            }
             cvar.notify_all();
         }
     }

@@ -11,10 +11,12 @@ use crate::base64;
 use crate::cli::CliArgs;
 use crate::engine::cdp::{self, FrameDecoder};
 use crate::engine::chrome::{self, ChromeProcess, WindowTracker};
+use crate::hints::{self, HintSession};
 use crate::input::keymap::{self, Action, NormalKeymap};
 use crate::input::mode::{Mode, Overlay};
 use crate::profile;
 use crate::tabs::TabManager;
+use crate::term::cursor::VisualCursor;
 use crate::term::graphics::{self, TempFrameDir};
 use crate::term::input::{InputParser, KeyCode, KeyEvent, MouseEvent, MouseKind, TermEvent};
 use crate::term::layers::Layers;
@@ -32,11 +34,20 @@ enum AppEvent {
     WriterIdle,
 }
 
+enum EvalKind {
+    Title,
+    Hints { new_tab: bool, yank: bool },
+    SnapCursor,
+    YankUnderCursor,
+}
+
 struct AppState {
     mode: Mode,
     overlay: Overlay,
     keymap: NormalKeymap,
     tabs: TabManager,
+    hints: Option<HintSession>,
+    cursor: VisualCursor,
     show_top_bar: bool,
     spinner_tick: usize,
     zoom_pct: u16,
@@ -46,6 +57,7 @@ struct AppState {
     last_yank: Option<String>,
     pending_clip_open: Option<(bool, Instant)>,
     pending_attaches: HashMap<u64, String>,
+    pending_evals: HashMap<u64, EvalKind>,
     initial_url: String,
     initial_navigated: bool,
     user_agent: Option<String>,
@@ -60,6 +72,8 @@ impl AppState {
             overlay: Overlay::None,
             keymap: NormalKeymap::default(),
             tabs: TabManager::new(),
+            hints: None,
+            cursor: VisualCursor::new(),
             show_top_bar,
             spinner_tick: 0,
             zoom_pct: 100,
@@ -69,6 +83,7 @@ impl AppState {
             last_yank: None,
             pending_clip_open: None,
             pending_attaches: HashMap::new(),
+            pending_evals: HashMap::new(),
             initial_url: initial_url.to_string(),
             initial_navigated: false,
             user_agent: None,
@@ -492,16 +507,69 @@ fn handle_cdp_message(
             }
             return Ok(());
         }
-        // Capture document.title from Runtime.evaluate replies.
-        if let Some(title) = msg.pointer("/result/result/value").and_then(|v| v.as_str()) {
-            if let Some(sid) = msg.get("sessionId").and_then(|v| v.as_str()) {
-                if let Some(idx) = state.tabs.find_by_session(sid) {
-                    if !title.is_empty() && state.tabs.tabs[idx].title != title {
-                        state.tabs.tabs[idx].title = title.to_string();
-                        state.ui_dirty = true;
+        if let Some(kind) = state.pending_evals.remove(&id) {
+            if let Some(val_str) = msg.pointer("/result/result/value").and_then(|v| v.as_str()) {
+                match kind {
+                    EvalKind::Title => {
+                        if let Some(sid) = msg.get("sessionId").and_then(|v| v.as_str()) {
+                            if let Some(idx) = state.tabs.find_by_session(sid) {
+                                if !val_str.is_empty() && state.tabs.tabs[idx].title != val_str {
+                                    state.tabs.tabs[idx].title = val_str.to_string();
+                                    state.ui_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    EvalKind::Hints { new_tab, yank } => {
+                        let (cw, ch) = term_size.cell_px();
+                        if let Some(sess) = HintSession::from_json(
+                            val_str,
+                            new_tab,
+                            yank,
+                            cw,
+                            ch,
+                            state.row_offset(),
+                            term_size.cols,
+                            term_size.rows,
+                            scale,
+                        ) {
+                            state.hints = Some(sess);
+                            state.mode = Mode::Hints;
+                            state.ui_dirty = true;
+                        } else {
+                            state.set_notice("No clickable elements");
+                        }
+                    }
+                    EvalKind::SnapCursor => {
+                        if let Ok(v) = serde_json::from_str::<Value>(val_str) {
+                            if let (Some(x), Some(y)) = (
+                                v.get("x").and_then(|n| n.as_i64()),
+                                v.get("y").and_then(|n| n.as_i64()),
+                            ) {
+                                state.cursor.x = x as i32;
+                                state.cursor.y = y as i32;
+                                let (cw, ch) = term_size.cell_px();
+                                state.cursor.encode_show(
+                                    cw,
+                                    ch,
+                                    state.row_offset(),
+                                    scale,
+                                    extra_out,
+                                );
+                                state.ui_dirty = true;
+                            }
+                        }
+                    }
+                    EvalKind::YankUnderCursor => {
+                        if !val_str.is_empty() {
+                            emit_osc52(extra_out, val_str);
+                            state.last_yank = Some(val_str.to_string());
+                            state.set_notice("Copied");
+                        }
                     }
                 }
             }
+            return Ok(());
         }
         return Ok(());
     }
@@ -543,6 +611,26 @@ fn handle_cdp_message(
                 }
             }
         }
+        "Target.targetInfoChanged" => {
+            if let Some(info) = msg.pointer("/params/targetInfo") {
+                if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
+                    if let Some(idx) = state.tabs.find_by_target(tid) {
+                        if let Some(t) = info.get("title").and_then(|v| v.as_str()) {
+                            if !t.is_empty() && state.tabs.tabs[idx].title != t {
+                                state.tabs.tabs[idx].title = t.to_string();
+                                state.ui_dirty = true;
+                            }
+                        }
+                        if let Some(u) = info.get("url").and_then(|v| v.as_str()) {
+                            if !u.is_empty() && state.tabs.tabs[idx].url != u {
+                                state.tabs.tabs[idx].url = u.to_string();
+                                state.ui_dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         "Target.targetDestroyed" => {
             if let Some(tid) = msg.pointer("/params/targetId").and_then(|v| v.as_str()) {
                 if let Some(idx) = state.tabs.find_by_target(tid) {
@@ -563,6 +651,23 @@ fn handle_cdp_message(
             if msg_sid == state.tabs.active_session_id() {
                 if let Some(frame_id) = msg.pointer("/params/sessionId").and_then(|v| v.as_i64()) {
                     chrome.ack_queue.push_back(frame_id);
+                }
+                if let Some(ref hs) = state.hints {
+                    let sx = msg
+                        .pointer("/params/metadata/scrollOffsetX")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v.round() as i32)
+                        .unwrap_or(hs.scroll_x);
+                    let sy = msg
+                        .pointer("/params/metadata/scrollOffsetY")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v.round() as i32)
+                        .unwrap_or(hs.scroll_y);
+                    if (sx - hs.scroll_x).abs() > 2 || (sy - hs.scroll_y).abs() > 2 {
+                        state.hints = None;
+                        state.mode = Mode::Normal;
+                        state.ui_dirty = true;
+                    }
                 }
                 if let Some(data_b64) = msg.pointer("/params/data").and_then(|v| v.as_str()) {
                     *newest_frame = Some(data_b64.to_string());
@@ -597,11 +702,13 @@ fn handle_cdp_message(
                     state.tabs.tabs[idx].loading = false;
                     state.ui_dirty = true;
                 }
-                let _ = chrome.send(
+                if let Ok(eid) = chrome.send(
                     "Runtime.evaluate",
                     json!({ "expression": "document.title", "returnByValue": true }),
                     Some(sid),
-                );
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::Title);
+                }
             }
         }
         "Runtime.bindingCalled" => {
@@ -827,7 +934,13 @@ fn handle_key(
                 let _ = chrome.dispatch_key_event(sid, key);
             }
         }
-        Mode::Normal | Mode::Visual | Mode::Hints => {
+        Mode::Hints => {
+            handle_hints_key(state, key, chrome, extra_out);
+        }
+        Mode::Visual => {
+            handle_visual_key(state, key, chrome, term_size, scale, extra_out);
+        }
+        Mode::Normal => {
             let action = state.keymap.handle_key(key);
             state.ui_dirty = true;
             dispatch_action(
@@ -835,6 +948,240 @@ fn handle_key(
             );
         }
     }
+}
+
+fn handle_hints_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeProcess,
+    extra_out: &mut Vec<u8>,
+) {
+    state.ui_dirty = true;
+    match key.code {
+        KeyCode::Esc => {
+            state.hints = None;
+            state.mode = Mode::Normal;
+        }
+        KeyCode::Backspace => {
+            if let Some(ref mut hs) = state.hints {
+                hs.backspace();
+            }
+        }
+        KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
+            let activated = state
+                .hints
+                .as_mut()
+                .and_then(|hs| hs.push_char(ch).map(|t| (t, hs.new_tab, hs.yank)));
+            if let Some((target, new_tab, yank)) = activated {
+                state.hints = None;
+                state.mode = if target.editable && !yank && !new_tab {
+                    Mode::Insert
+                } else {
+                    Mode::Normal
+                };
+                if yank {
+                    if !target.href.is_empty() {
+                        emit_osc52(extra_out, &target.href);
+                        state.last_yank = Some(target.href);
+                        state.set_notice("Copied link URL");
+                    } else {
+                        state.set_notice("Element has no href");
+                    }
+                } else if let Some(sid) = state.tabs.active_session_id() {
+                    let button = if new_tab { "middle" } else { "left" };
+                    click_at(chrome, sid, target.x, target.y, button);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_visual_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeProcess,
+    term_size: TermSize,
+    scale: f64,
+    extra_out: &mut Vec<u8>,
+) {
+    state.ui_dirty = true;
+    let (cw, ch) = term_size.cell_px();
+    let max_x = ((term_size.width_px as f64) / scale).round() as i32;
+    let max_y =
+        (((state.viewport_rows(term_size.rows) as u32 * ch as u32) as f64) / scale).round() as i32;
+    let step_x = ((cw as f64) / scale).round().max(4.0) as i32;
+    let step_y = ((ch as f64) / scale).round().max(4.0) as i32;
+    let sid = state.tabs.active_session_id().map(str::to_string);
+
+    let mut moved = false;
+    match (&key.code, key.mods.ctrl) {
+        (KeyCode::Esc, _) => {
+            if state.cursor.dragging {
+                if let Some(ref s) = sid {
+                    let _ = chrome.send(
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseReleased", "x": state.cursor.x, "y": state.cursor.y, "button": "left", "clickCount": 1 }),
+                        Some(s),
+                    );
+                }
+            }
+            state.cursor.encode_hide(extra_out);
+            state.mode = Mode::Normal;
+            return;
+        }
+        (KeyCode::Char('h'), false) => {
+            state.cursor.move_by(-step_x, 0, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('l'), false) => {
+            state.cursor.move_by(step_x, 0, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('k'), false) => {
+            state.cursor.move_by(0, -step_y, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('j'), false) => {
+            state.cursor.move_by(0, step_y, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('H'), false) => {
+            state.cursor.move_by(-step_x * 5, 0, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('L'), false) => {
+            state.cursor.move_by(step_x * 5, 0, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('K'), false) => {
+            state.cursor.move_by(0, -step_y * 5, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('J'), false) => {
+            state.cursor.move_by(0, step_y * 5, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('h'), true) => {
+            state.cursor.move_by(-4, 0, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('l'), true) => {
+            state.cursor.move_by(4, 0, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('k'), true) => {
+            state.cursor.move_by(0, -4, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Char('j'), true) => {
+            state.cursor.move_by(0, 4, max_x, max_y);
+            moved = true;
+        }
+        (KeyCode::Enter, _) | (KeyCode::Char(' '), false) | (KeyCode::Char('c'), false) => {
+            if let Some(ref s) = sid {
+                click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
+            }
+        }
+        (KeyCode::Char('m'), false) => {
+            if let Some(ref s) = sid {
+                click_at(chrome, s, state.cursor.x, state.cursor.y, "middle");
+            }
+        }
+        (KeyCode::Char('R'), false) => {
+            if let Some(ref s) = sid {
+                click_at(chrome, s, state.cursor.x, state.cursor.y, "right");
+            }
+        }
+        (KeyCode::Char('i'), false) => {
+            if let Some(ref s) = sid {
+                click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
+            }
+            state.cursor.encode_hide(extra_out);
+            state.mode = Mode::Insert;
+            return;
+        }
+        (KeyCode::Char('s'), false) => {
+            state.cursor.dragging = !state.cursor.dragging;
+            if let Some(ref s) = sid {
+                let kind = if state.cursor.dragging {
+                    "mousePressed"
+                } else {
+                    "mouseReleased"
+                };
+                let _ = chrome.send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": kind, "x": state.cursor.x, "y": state.cursor.y, "button": "left", "clickCount": 1 }),
+                    Some(s),
+                );
+            }
+        }
+        (KeyCode::Char('y'), false) => {
+            if let Some(ref s) = sid {
+                let expr = format!(
+                    "(() => {{ const sel = String(window.getSelection() || ''); if (sel) return sel; const el = document.elementFromPoint({}, {}); return el ? (el.href || el.innerText || '') : ''; }})()",
+                    state.cursor.x, state.cursor.y
+                );
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": expr, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::YankUnderCursor);
+                }
+            }
+        }
+        (KeyCode::Char('e'), false) | (KeyCode::Tab, false) => {
+            if let Some(ref s) = sid {
+                let expr = format!(
+                    "(() => {{ const els = document.querySelectorAll('a[href],button,input,select,textarea,[role=button]'); let best = null, bd = 1e9; for (const e of els) {{ const r = e.getBoundingClientRect(); if (r.width < 2 || r.height < 2) continue; const cx = r.left + r.width/2, cy = r.top + r.height/2; const d = Math.hypot(cx - {}, cy - {}); if (d > 4 && d < bd) {{ bd = d; best = {{ x: Math.round(cx), y: Math.round(cy) }}; }} }} return best ? JSON.stringify(best) : ''; }})()",
+                    state.cursor.x, state.cursor.y
+                );
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": expr, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::SnapCursor);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if moved {
+        state
+            .cursor
+            .encode_place(cw, ch, state.row_offset(), scale, extra_out);
+        if state.cursor.should_send_hover() {
+            if let Some(ref s) = sid {
+                let buttons = if state.cursor.dragging { 1 } else { 0 };
+                let _ = chrome.send(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseMoved",
+                        "x": state.cursor.x,
+                        "y": state.cursor.y,
+                        "buttons": buttons,
+                    }),
+                    Some(s),
+                );
+            }
+        }
+    }
+}
+
+fn click_at(chrome: &mut ChromeProcess, sid: &str, x: i32, y: i32, button: &str) {
+    let _ = chrome.send(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1 }),
+        Some(sid),
+    );
+    let _ = chrome.send(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1 }),
+        Some(sid),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1199,6 +1546,27 @@ fn dispatch_action(
         Action::EnterInsert => state.mode = Mode::Insert,
         Action::EnterBrowser => state.mode = Mode::Browser,
         Action::ExitToNormal { .. } => state.mode = Mode::Normal,
+        Action::StartHints { new_tab, yank } => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": hints::HINTS_QUERY_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state
+                        .pending_evals
+                        .insert(eid, EvalKind::Hints { new_tab, yank });
+                }
+            }
+        }
+        Action::EnterVisual => {
+            state.mode = Mode::Visual;
+            let (cw, ch) = term_size.cell_px();
+            state
+                .cursor
+                .encode_show(cw, ch, state.row_offset(), scale, extra_out);
+            state.ui_dirty = true;
+        }
         _ => {}
     }
 }
@@ -1286,6 +1654,12 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
     };
     let right_info = if let Some((ref msg, _)) = state.status_notice {
         msg.clone()
+    } else if state.mode == Mode::Visual {
+        if state.cursor.dragging {
+            format!("({}, {}) DRAG", state.cursor.x, state.cursor.y)
+        } else {
+            format!("({}, {})", state.cursor.x, state.cursor.y)
+        }
     } else {
         format!("{}%", state.scroll_pct)
     };
@@ -1329,6 +1703,10 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
                 right_info: &right_info,
             },
         );
+
+        if let Some(ref hs) = state.hints {
+            hints::render_hints(frame, area, hs);
+        }
 
         if let Overlay::Picker(ref picker) = state.overlay {
             picker.render(frame, area);

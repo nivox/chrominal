@@ -316,3 +316,90 @@ fn real_m4_tabs_popup_picker() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(processes_matching(&marker).is_empty());
 }
+
+#[test]
+fn fake_m5_hints_and_visual() {
+    let fake = fake_chrome_bin();
+    let fake_str = fake.to_str().unwrap();
+    let mut sess = PtySession::spawn(
+        &["--chrome", fake_str, "https://example.test"],
+        100,
+        30,
+        8,
+        16,
+        TermConfig::default(),
+    );
+
+    assert!(sess.wait_for_image(Duration::from_secs(10)));
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
+
+    // Enter Hints mode via f.
+    sess.send_str("f");
+    assert!(sess.wait_for_text("HINTS", Duration::from_secs(5)));
+    sess.dump_if_configured("m5_fake_hints");
+
+    // Cancel Hints via Esc.
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
+
+    // Enter Visual mode via v, move cursor, verify z = -1 sprite placement.
+    sess.send_str("v");
+    assert!(sess.wait_for_text("VISUAL", Duration::from_secs(5)));
+    sess.send_str("lljj");
+    assert!(sess.wait_for(
+        |vt| vt
+            .placements
+            .iter()
+            .any(|p| p.z == -1 && p.image_id == 950_000),
+        Duration::from_secs(5)
+    ));
+    sess.dump_if_configured("m5_fake_visual");
+
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn real_m5_hints_and_visual() {
+    if std::env::var("CHROMINAL_SMOKE").is_err() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let url = format!("{}/", server.base_url);
+    let mut sess = PtySession::spawn(&[&url], 100, 30, 8, 16, TermConfig::default());
+    let marker = sess.profile_marker.clone();
+
+    assert!(sess.wait_for_image(Duration::from_secs(20)));
+    assert!(sess.wait_for_text("Chrominal Home", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(400));
+
+    // Trigger Vimium hints on real page.
+    sess.send_str("f");
+    assert!(sess.wait_for_text("HINTS", Duration::from_secs(5)));
+    sess.dump_if_configured("m5_real_hints");
+
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
+
+    // Enter Visual cursor mode and move cursor.
+    sess.send_str("v");
+    assert!(sess.wait_for_text("VISUAL", Duration::from_secs(5)));
+    sess.send_str("LLJJ");
+    assert!(sess.wait_for(
+        |vt| vt
+            .placements
+            .iter()
+            .any(|p| p.z == -1 && p.image_id == 950_000),
+        Duration::from_secs(5)
+    ));
+    sess.dump_if_configured("m5_real_visual");
+
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(10)).success());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(processes_matching(&marker).is_empty());
+}

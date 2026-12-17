@@ -2,6 +2,7 @@ mod app;
 mod base64;
 mod cli;
 mod engine;
+mod hints;
 mod input;
 mod profile;
 mod tabs;
