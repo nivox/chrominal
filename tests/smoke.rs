@@ -199,8 +199,8 @@ fn fake_m3_ui_modes_prompt_clipboard() {
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
 
-    // Enter Browser mode via Ctrl-], then exit via Ctrl-].
-    sess.send_bytes(&[0x1d]);
+    // Enter Browser mode via b, then exit via Ctrl-].
+    sess.send_str("b");
     assert!(sess.wait_for_text("BROWSER", Duration::from_secs(5)));
     sess.send_bytes(&[0x1d]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
@@ -273,8 +273,8 @@ fn fake_m4_tabs_and_picker() {
     sess.send_str(":tabnew https://second.test\r");
     assert!(sess.wait_for_text("[2/2]", Duration::from_secs(5)));
 
-    // Open Telescope tab picker via b (2-pane at 110x34).
-    sess.send_str("b");
+    // Open Telescope tab picker via T (2-pane at 110x34).
+    sess.send_str("T");
     assert!(sess.wait_for_text("Tabs (2/2)", Duration::from_secs(5)));
     assert!(sess.wait_for_text("Preview", Duration::from_secs(5)));
     sess.dump_if_configured("m4_picker_2pane");
@@ -313,7 +313,7 @@ fn real_m4_tabs_popup_picker() {
     std::thread::sleep(Duration::from_millis(500));
 
     // Open Telescope picker
-    sess.send_str("b");
+    sess.send_str("T");
     assert!(sess.wait_for_text("Tabs (2/2)", Duration::from_secs(5)));
     assert!(sess.wait_for_text("Preview", Duration::from_secs(5)));
     sess.dump_if_configured("m4_real_picker");

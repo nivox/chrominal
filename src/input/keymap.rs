@@ -60,9 +60,6 @@ impl NormalKeymap {
     pub fn handle_key(&mut self, key: &KeyEvent) -> Action {
         if key.code == KeyCode::Esc {
             self.clear();
-            if key.mods.shift {
-                return Action::EnterBrowser;
-            }
             return Action::None;
         }
 
@@ -70,7 +67,6 @@ impl NormalKeymap {
             self.clear();
             return match key.code {
                 KeyCode::Char('c') => Action::Quit,
-                KeyCode::Char(']') => Action::EnterBrowser,
                 KeyCode::Char('d') => Action::ScrollHalfPage { down: true },
                 KeyCode::Char('u') => Action::ScrollHalfPage { down: false },
                 KeyCode::Char('^') => Action::LastTab,
@@ -169,7 +165,8 @@ impl NormalKeymap {
             },
             't' => Action::NewTabPrompt,
             'x' => Action::CloseTab,
-            'b' | 'T' => Action::OpenTabPicker,
+            'b' => Action::EnterBrowser,
+            'T' => Action::OpenTabPicker,
             '+' | '=' => Action::ZoomIn,
             '-' => Action::ZoomOut,
             _ => Action::None,
@@ -241,6 +238,31 @@ mod tests {
 
         assert_eq!(km.handle_key(&ch('y')), Action::None);
         assert_eq!(km.handle_key(&ch('y')), Action::YankUrl);
+    }
+
+    #[test]
+    fn browser_mode_uses_b_only_and_tab_picker_uses_t() {
+        let mut km = NormalKeymap::default();
+        assert_eq!(km.handle_key(&ch('b')), Action::EnterBrowser);
+        assert_eq!(km.handle_key(&ch('T')), Action::OpenTabPicker);
+
+        let shift_esc = KeyEvent {
+            code: KeyCode::Esc,
+            mods: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(km.handle_key(&shift_esc), Action::None);
+
+        let ctrl_bracket = KeyEvent {
+            code: KeyCode::Char(']'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(km.handle_key(&ctrl_bracket), Action::None);
     }
 
     #[test]

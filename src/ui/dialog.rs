@@ -116,11 +116,11 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  i / Shift+Esc, Ctrl-] Insert mode / Browser passthrough",
+            "  i / b                 Insert / Browser (Shift+Esc, Ctrl-] exit)",
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  b / T, t, x, gt/gT    Tab picker, new/close/switch tab",
+            "  T, t, x, gt/gT        Tab picker, new/close/switch tab",
             Style::default().bg(bg),
         ),
         Line::styled(
