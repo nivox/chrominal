@@ -32,9 +32,9 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 * **Top bar (optional, 1 row):** Sanitized page title & URL (truncated cleanly with Unicode width awareness), loading spinner while navigating, zoom percentage (shown when ≠ 100%), and tab counter `[current/total]`. Hidden with `--no-top-bar` or `:topbar`.
 * **Bottom bar (always visible, 1 row):**
-  * Left: Color-coded mode badge (`NORMAL` blue, `VISUAL` magenta, `HINTS` yellow, `INSERT` green, `BROWSER` red).
+  * Left: Color-coded mode badge (`NORMAL` blue, `VISUAL` magenta, `CARET` cyan, `HINTS` yellow, `INSERT` green, `BROWSER` red).
   * Middle: Pending key sequence/count (e.g. `5j`, `g`), or active inline prompt (`o `, `/`, `:`).
-  * Right: Contextual info — scroll percentage, Visual cursor `(x, y)` coordinates, or transient status notices (`Copied`, `Passkey blocked`, `File chooser blocked`).
+  * Right: Contextual info — scroll percentage, Visual/Caret `(x, y)` coordinates (with `SELECT` when selecting), or transient status notices (`Copied`, `Passkey blocked`, `File chooser blocked`).
 
 ---
 
@@ -80,7 +80,8 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `/` / `?` | Find in page forward / backward |
 | `n` / `N` | Next / previous find match |
 | `f` / `F` / `yf` | Hints: click in current tab / open in new tab / yank link URL |
-| `v` | Enter **Visual** (cursor) mode |
+| `v` | Enter **Visual** (cursor) mode at the current mouse pointer position |
+| `c` | Enter **Caret** (text navigation) mode at the current mouse pointer position |
 | `i` | Enter **Insert** mode |
 | `b` | Enter **Browser** (passthrough) mode |
 | `T` | Open Telescope-style **Tab Switcher** |
@@ -99,14 +100,27 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `h` / `j` / `k` / `l` | Move cursor by 1 terminal cell (supports counts) |
 | `H` / `J` / `K` / `L` | Coarse jump (5 cells) |
 | `Ctrl-h` / `j` / `k` / `l` | Fine pixel step (4 px) for small targets |
-| `Enter` / `Space` / `c` | Left-click at cursor |
+| `Enter` / `Space` | Left-click at cursor |
 | `m` | Middle-click at cursor (open in new tab) |
 | `R` | Right-click at cursor |
-| `v` (or `s`) | Start/toggle visual selection at cursor marker (moving cursor selects from marker to cursor) |
+| `c` | Switch to **Caret** mode at the current cursor position |
+| `s` | Start/toggle visual selection at cursor marker (moving cursor selects from marker to cursor) |
 | `y` | Copy active selection (or yank link/text under cursor if none) |
 | `i` | Left-click at cursor and enter **Insert** mode |
 | `e` / `Tab` | Snap cursor to nearest clickable element |
 | `Esc` | Exit visual selection keeping the selection (or hide cursor and return to **Normal** mode) |
+
+### Caret (Text) Mode
+| Keys | Action |
+| :--- | :--- |
+| `h` / `j` / `k` / `l` | Move caret by character / line (supports counts, e.g. `5j`) |
+| `w` / `b` | Move caret forward / backward by word (supports counts) |
+| `^` / `0` / `$` | Move caret to start / end of visual line |
+| `{` / `}` | Move caret to start / end of paragraph (supports counts) |
+| `s` | Toggle text selection (motions extend selection instead of moving) |
+| `y` | Copy active selection via OSC 52 |
+| `v` | Switch to **Visual** mode at the current caret position |
+| `Esc` | Exit selection keeping the selection (or hide caret and return to **Normal** mode) |
 
 ### Hints Mode
 | Keys | Action |
@@ -126,11 +140,12 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 ---
 
-## 5. Visual (Cursor) Mode Details
+## 5. Visual (Cursor) & Caret (Text) Mode Details
 
-* **Rendering:** A high-contrast RGBA pointer sprite nearest-neighbor scaled by `--scale` at upload time (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the cursor costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
-* **Hover feedback:** Sends throttled `Input.dispatchMouseEvent(mouseMoved)` (e.g., at most every ~50 ms while moving) so CSS `:hover` menus and tooltips respond naturally.
-* **Coordinates:** Bottom bar shows the cursor's CSS pixel coordinates `(x, y)` and whether drag-select (`DRAG`) is active.
+* **Rendering:** In Visual mode, a high-contrast RGBA pointer sprite (and in Caret mode, a vertical bar caret sprite) is scaled by effective DPR at upload time (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the Visual cursor costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
+* **Caret text navigation:** Entering Caret mode (`c`) snaps to the nearest visible text node at the current mouse/cursor position; motions use Blink's `Selection.modify` (supporting counts and auto-scroll) and update the Kitty caret sprite to the focus caret's bounding rect.
+* **Hover feedback:** Visual mode sends throttled `Input.dispatchMouseEvent(mouseMoved)` (at most every ~50 ms while moving without selection) so CSS `:hover` menus and tooltips respond naturally.
+* **Coordinates:** Bottom bar shows the cursor/caret CSS pixel coordinates `(x, y)` and `SELECT` when selection is active.
 
 ---
 

@@ -409,6 +409,7 @@ enum EvalKind {
     Title,
     Hints { new_tab: bool, yank: bool },
     SnapCursor,
+    CaretRect,
     YankUnderCursor,
     StuckProbe,
 }
@@ -439,7 +440,11 @@ struct AppState {
     last_scroll_y: Option<i32>,
     pending_scroll: (i32, i32),
     click_tracker: ClickTracker,
+    last_mouse_css: Option<(i32, i32)>,
     has_selection: bool,
+    caret_selecting: bool,
+    caret_height: i32,
+    caret_count: Option<u32>,
     screencast: ScreencastController,
     last_cdp_frame_at: Instant,
     pending_load_check: Option<Instant>,
@@ -475,7 +480,11 @@ impl AppState {
             last_scroll_y: None,
             pending_scroll: (0, 0),
             click_tracker: ClickTracker::default(),
+            last_mouse_css: None,
             has_selection: false,
+            caret_selecting: false,
+            caret_height: 18,
+            caret_count: None,
             screencast: ScreencastController::new(format, quality),
             last_cdp_frame_at: Instant::now(),
             pending_load_check: None,
@@ -649,7 +658,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                 &mut extra_out,
                             );
                         } else if matches!(state.overlay, Overlay::None)
-                            && !matches!(state.mode, Mode::Visual | Mode::Hints)
+                            && !matches!(state.mode, Mode::Visual | Mode::Caret | Mode::Hints)
                         {
                             match m.kind {
                                 MouseKind::Move(buttons) => {
@@ -685,6 +694,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                                 args.scale,
                                                 state.zoom_pct,
                                                 &mut state.click_tracker,
+                                                &mut state.last_mouse_css,
                                             );
                                         }
                                         dispatch_mouse(
@@ -698,6 +708,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                             args.scale,
                                             state.zoom_pct,
                                             &mut state.click_tracker,
+                                            &mut state.last_mouse_css,
                                         );
                                     }
                                 }
@@ -792,6 +803,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         args.scale,
                         state.zoom_pct,
                         &mut state.click_tracker,
+                        &mut state.last_mouse_css,
                     );
                 }
             }
@@ -1259,6 +1271,34 @@ fn handle_cdp_message(
                             }
                         }
                     }
+                    EvalKind::CaretRect => {
+                        if let Ok(v) = serde_json::from_str::<Value>(val_str) {
+                            if let (Some(x), Some(y)) = (
+                                v.get("x").and_then(|n| n.as_i64()),
+                                v.get("y").and_then(|n| n.as_i64()),
+                            ) {
+                                state.cursor.x = x as i32;
+                                state.cursor.y = y as i32;
+                                if let Some(h) = v.get("h").and_then(|n| n.as_i64()) {
+                                    if h >= 6 {
+                                        state.caret_height = h as i32;
+                                    }
+                                }
+                                if state.mode == Mode::Caret {
+                                    let (cw, ch) = term_size.cell_px();
+                                    state.cursor.encode_show_caret(
+                                        cw,
+                                        ch,
+                                        state.row_offset(),
+                                        effective_scale(scale, state.zoom_pct),
+                                        state.caret_height,
+                                        extra_out,
+                                    );
+                                    state.ui_dirty = true;
+                                }
+                            }
+                        }
+                    }
                     EvalKind::YankUnderCursor => {
                         if !val_str.is_empty() {
                             emit_osc52(extra_out, val_str);
@@ -1584,6 +1624,16 @@ fn reset_viewport_graphics(
             effective_scale(scale, state.zoom_pct),
             out,
         );
+    } else if state.mode == Mode::Caret {
+        let (cw, ch) = term_size.cell_px();
+        state.cursor.encode_show_caret(
+            cw,
+            ch,
+            state.row_offset(),
+            effective_scale(scale, state.zoom_pct),
+            state.caret_height,
+            out,
+        );
     }
     if let Overlay::Picker(ref mut p) = state.overlay {
         p.invalidate_previews();
@@ -1781,6 +1831,9 @@ fn handle_key(
         Mode::Visual => {
             handle_visual_key(state, key, chrome, term_size, scale, extra_out);
         }
+        Mode::Caret => {
+            handle_caret_key(state, key, chrome, term_size, scale, extra_out);
+        }
         Mode::Normal => {
             let action = state
                 .keymap
@@ -1916,11 +1969,19 @@ fn handle_visual_key(
             state.cursor.move_by(0, 4, max_x, max_y);
             moved = true;
         }
-        (KeyCode::Enter, _) | (KeyCode::Char(' '), false) | (KeyCode::Char('c'), false) => {
+        (KeyCode::Enter, _) | (KeyCode::Char(' '), false) => {
             state.cursor.anchor = None;
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
             }
+        }
+        (KeyCode::Char('c'), false) => {
+            state.cursor.anchor = None;
+            state.mode = Mode::Caret;
+            state.caret_selecting = false;
+            state.caret_count = None;
+            snap_caret_at(state, chrome, state.cursor.x, state.cursor.y);
+            return;
         }
         (KeyCode::Char('m'), false) => {
             state.cursor.anchor = None;
@@ -1943,7 +2004,7 @@ fn handle_visual_key(
             state.mode = Mode::Insert;
             return;
         }
-        (KeyCode::Char('v'), false) | (KeyCode::Char('s'), false) => {
+        (KeyCode::Char('s'), false) => {
             if state.cursor.anchor.take().is_none() {
                 let (x, y) = (state.cursor.x, state.cursor.y);
                 state.cursor.anchor = Some((x, y));
@@ -2031,6 +2092,232 @@ fn update_visual_selection(
         }})()"
     );
     let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
+}
+
+fn seed_cursor_from_mouse(state: &mut AppState, term_size: TermSize, scale: f64) {
+    let (_, ch) = term_size.cell_px();
+    let vp_height_px = (state.viewport_rows(term_size.rows) as u32) * (ch as u32);
+    let (css_w, css_h) = zoomed_css_dims(term_size.width_px, vp_height_px, scale, state.zoom_pct);
+    let (x, y) = state
+        .last_mouse_css
+        .unwrap_or(((css_w / 2) as i32, (css_h / 2) as i32));
+    state.cursor.x = x.clamp(0, css_w.saturating_sub(1) as i32);
+    state.cursor.y = y.clamp(0, css_h.saturating_sub(1) as i32);
+}
+
+fn handle_caret_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeProcess,
+    term_size: TermSize,
+    scale: f64,
+    extra_out: &mut Vec<u8>,
+) {
+    state.ui_dirty = true;
+    if let KeyCode::Char(ch) = key.code {
+        if !key.mods.ctrl
+            && !key.mods.alt
+            && ch.is_ascii_digit()
+            && (ch != '0' || state.caret_count.is_some())
+        {
+            let digit = (ch as u8 - b'0') as u32;
+            state.caret_count = Some(
+                state
+                    .caret_count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit)
+                    .min(200),
+            );
+            return;
+        }
+    }
+
+    let count = state.caret_count.take().unwrap_or(1);
+    let alter = if state.caret_selecting {
+        "extend"
+    } else {
+        "move"
+    };
+
+    match (&key.code, key.mods.ctrl) {
+        (KeyCode::Esc, _) => {
+            if state.caret_selecting {
+                state.caret_selecting = false;
+                return;
+            }
+            state.cursor.encode_hide(extra_out);
+            state.mode = Mode::Normal;
+        }
+        (KeyCode::Char('v'), false) => {
+            state.caret_selecting = false;
+            state.cursor.anchor = None;
+            state.mode = Mode::Visual;
+            let (cw, ch) = term_size.cell_px();
+            state.cursor.encode_show(
+                cw,
+                ch,
+                state.row_offset(),
+                effective_scale(scale, state.zoom_pct),
+                extra_out,
+            );
+        }
+        (KeyCode::Char('s'), false) => {
+            state.caret_selecting = !state.caret_selecting;
+        }
+        (KeyCode::Char('y'), false) => {
+            state.caret_selecting = false;
+            if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "String(window.getSelection() || '')",
+                        "returnByValue": true,
+                    }),
+                    Some(&sid),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::YankUnderCursor);
+                }
+            }
+        }
+        (KeyCode::Char('h'), false) | (KeyCode::Left, false) => {
+            move_caret(state, chrome, alter, "backward", "character", count);
+        }
+        (KeyCode::Char('l'), false) | (KeyCode::Right, false) => {
+            move_caret(state, chrome, alter, "forward", "character", count);
+        }
+        (KeyCode::Char('j'), false) | (KeyCode::Down, false) => {
+            move_caret(state, chrome, alter, "forward", "line", count);
+        }
+        (KeyCode::Char('k'), false) | (KeyCode::Up, false) => {
+            move_caret(state, chrome, alter, "backward", "line", count);
+        }
+        (KeyCode::Char('w'), false) => {
+            move_caret(state, chrome, alter, "forward", "word", count);
+        }
+        (KeyCode::Char('b'), false) => {
+            move_caret(state, chrome, alter, "backward", "word", count);
+        }
+        (KeyCode::Char('^'), false) | (KeyCode::Char('0'), false) | (KeyCode::Home, false) => {
+            move_caret(state, chrome, alter, "backward", "lineboundary", 1);
+        }
+        (KeyCode::Char('$'), false) | (KeyCode::End, false) => {
+            move_caret(state, chrome, alter, "forward", "lineboundary", 1);
+        }
+        (KeyCode::Char('{'), false) => {
+            move_caret(state, chrome, alter, "backward", "paragraphboundary", count);
+        }
+        (KeyCode::Char('}'), false) => {
+            move_caret(state, chrome, alter, "forward", "paragraphboundary", count);
+        }
+        _ => {}
+    }
+}
+
+fn snap_caret_at(state: &mut AppState, chrome: &mut ChromeProcess, x: i32, y: i32) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    let expr = format!(
+        "(() => {{ \
+            const rectOf = (r) => {{ \
+                let b = r.getBoundingClientRect(); \
+                if ((!b || (b.width === 0 && b.height === 0)) && r.getClientRects().length > 0) b = r.getClientRects()[0]; \
+                if (!b || (b.width === 0 && b.height === 0)) {{ \
+                    const p = r.startContainer && r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer && r.startContainer.parentElement; \
+                    if (p) b = p.getBoundingClientRect(); \
+                }} \
+                return b ? {{ x: Math.round(b.left), y: Math.round(b.top), h: Math.round(b.height || 18) }} : null; \
+            }}; \
+            let r = null; \
+            if (document.caretRangeFromPoint) r = document.caretRangeFromPoint({x}, {y}); \
+            else if (document.caretPositionFromPoint) {{ \
+                const p = document.caretPositionFromPoint({x}, {y}); \
+                if (p) {{ r = document.createRange(); r.setStart(p.offsetNode, p.offset); r.collapse(true); }} \
+            }} \
+            const nearText = r && r.startContainer && r.startContainer.nodeType === 3 && (() => {{ \
+                const b = rectOf(r); \
+                return b && Math.hypot(b.x - {x}, b.y - {y}) <= 32; \
+            }})(); \
+            if (!nearText && document.body) {{ \
+                const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); \
+                let best = null, bd = 1e9, n; \
+                while ((n = tw.nextNode())) {{ \
+                    if (!n.nodeValue || !n.nodeValue.trim()) continue; \
+                    const nr = document.createRange(); nr.selectNodeContents(n); \
+                    const b = nr.getBoundingClientRect(); \
+                    if (b.width < 1 || b.height < 1 || b.bottom < 0 || b.top > window.innerHeight) continue; \
+                    const cx = Math.max(b.left, Math.min({x}, b.right)); \
+                    const cy = Math.max(b.top, Math.min({y}, b.bottom)); \
+                    const d = Math.hypot(cx - {x}, cy - {y}); \
+                    if (d < bd) {{ bd = d; best = {{ node: n, end: {x} > (b.left + b.right) / 2 }}; }} \
+                }} \
+                if (best) {{ \
+                    r = document.createRange(); \
+                    r.setStart(best.node, best.end ? best.node.nodeValue.length : 0); \
+                    r.collapse(true); \
+                }} \
+            }} \
+            if (!r) return ''; \
+            const s = window.getSelection(); \
+            if (s) {{ s.removeAllRanges(); s.addRange(r); }} \
+            const b = rectOf(r); \
+            return b ? JSON.stringify(b) : ''; \
+        }})()"
+    );
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+        Some(&sid),
+    ) {
+        state.pending_evals.insert(eid, EvalKind::CaretRect);
+    }
+}
+
+fn move_caret(
+    state: &mut AppState,
+    chrome: &mut ChromeProcess,
+    alter: &str,
+    direction: &str,
+    granularity: &str,
+    count: u32,
+) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    let expr = format!(
+        "(() => {{ \
+            const s = window.getSelection(); \
+            if (!s || s.rangeCount === 0) return ''; \
+            for (let i = 0; i < {count}; i++) s.modify('{alter}', '{direction}', '{granularity}'); \
+            const focusRect = () => {{ \
+                if (!s.focusNode) return null; \
+                const r = document.createRange(); \
+                try {{ r.setStart(s.focusNode, s.focusOffset); r.collapse(true); }} catch (_) {{ return null; }} \
+                let b = r.getBoundingClientRect(); \
+                if ((!b || (b.width === 0 && b.height === 0)) && r.getClientRects().length > 0) b = r.getClientRects()[0]; \
+                if (!b || (b.width === 0 && b.height === 0)) {{ \
+                    const p = s.focusNode.nodeType === 1 ? s.focusNode : s.focusNode.parentElement; \
+                    if (p) b = p.getBoundingClientRect(); \
+                }} \
+                return b; \
+            }}; \
+            let b = focusRect(); \
+            if (b && (b.top < 0 || b.bottom > window.innerHeight)) {{ \
+                const p = s.focusNode && (s.focusNode.nodeType === 1 ? s.focusNode : s.focusNode.parentElement); \
+                if (p && p.scrollIntoView) p.scrollIntoView({{ block: 'nearest' }}); \
+                b = focusRect(); \
+            }} \
+            return b ? JSON.stringify({{ x: Math.round(b.left), y: Math.round(b.top), h: Math.round(b.height || 18) }}) : ''; \
+        }})()"
+    );
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+        Some(&sid),
+    ) {
+        state.pending_evals.insert(eid, EvalKind::CaretRect);
+    }
 }
 
 fn click_at(chrome: &mut ChromeProcess, sid: &str, x: i32, y: i32, button: &str) {
@@ -2464,7 +2751,10 @@ fn dispatch_action(
             }
         }
         Action::EnterVisual => {
+            seed_cursor_from_mouse(state, term_size, scale);
             state.mode = Mode::Visual;
+            state.cursor.anchor = None;
+            state.caret_selecting = false;
             let (cw, ch) = term_size.cell_px();
             state.cursor.encode_show(
                 cw,
@@ -2473,6 +2763,15 @@ fn dispatch_action(
                 effective_scale(scale, state.zoom_pct),
                 extra_out,
             );
+            state.ui_dirty = true;
+        }
+        Action::EnterCaret => {
+            seed_cursor_from_mouse(state, term_size, scale);
+            state.mode = Mode::Caret;
+            state.cursor.anchor = None;
+            state.caret_selecting = false;
+            state.caret_count = None;
+            snap_caret_at(state, chrome, state.cursor.x, state.cursor.y);
             state.ui_dirty = true;
         }
         Action::ZoomIn => {
@@ -2587,6 +2886,7 @@ fn dispatch_mouse(
     scale: f64,
     zoom_pct: u16,
     click_tracker: &mut ClickTracker,
+    last_mouse_css: &mut Option<(i32, i32)>,
 ) {
     let Some((x, y)) = mouse_to_css(
         m.x,
@@ -2600,6 +2900,7 @@ fn dispatch_mouse(
     ) else {
         return;
     };
+    *last_mouse_css = Some((x, y));
     let (kind, button, buttons, click_count) = match m.kind {
         MouseKind::Down(b) => (
             "mousePressed",
@@ -2659,6 +2960,12 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
         msg.clone()
     } else if state.mode == Mode::Visual {
         if state.cursor.is_selecting() {
+            format!("({}, {}) SELECT", state.cursor.x, state.cursor.y)
+        } else {
+            format!("({}, {})", state.cursor.x, state.cursor.y)
+        }
+    } else if state.mode == Mode::Caret {
+        if state.caret_selecting {
             format!("({}, {}) SELECT", state.cursor.x, state.cursor.y)
         } else {
             format!("({}, {})", state.cursor.x, state.cursor.y)

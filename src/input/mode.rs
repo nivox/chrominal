@@ -10,6 +10,7 @@ pub enum Mode {
     Insert,
     Browser,
     Visual,
+    Caret,
     Hints,
 }
 

@@ -124,7 +124,7 @@ Before launching Chrome:
 4. Send a `DECRQM` query (`CSI ? 1016 $ p`) to confirm SGR pixel-mouse support, plus terminal identity (`XTVERSION` / `TERM_PROGRAM`) to detect known quirks (e.g., WezTerm's overlapping-placement bug → force whole-frame mode).
 
 ### Terminal Modes, Sizing & Input
-* Raw `termios`, alternate screen, synchronized updates (`CSI ? 2026 h/l`), focus reporting (`1004`), bracketed paste (`2004`), SGR mouse (`1000;1003;1006`, plus pixel-mouse `1016` when confirmed by `DECRQM`). Mouse movement, clicks (with multi-click `clickCount` 1–3 tracking for double/triple-click), drags (with `buttons`/`modifiers`), and wheel events are mapped to CSS pixels (accounting for top bar offset, `scale`, and `zoom_pct`) and forwarded in Normal, Browser, and Insert modes (interactive with the context menu overlay when open; ignored over other overlays and in Visual/Hints). Keyboard scrolls (`j`/`k`/`h`/`l`/`d`/`u`) coalesce per batch into a single compositor-level `mouseWheel` event.
+* Raw `termios`, alternate screen, synchronized updates (`CSI ? 2026 h/l`), focus reporting (`1004`), bracketed paste (`2004`), SGR mouse (`1000;1003;1006`, plus pixel-mouse `1016` when confirmed by `DECRQM`). Mouse movement, clicks (with multi-click `clickCount` 1–3 tracking for double/triple-click), drags (with `buttons`/`modifiers`), and wheel events are mapped to CSS pixels (accounting for top bar offset, `scale`, and `zoom_pct`) and forwarded in Normal, Browser, and Insert modes (interactive with the context menu overlay when open; ignored over other overlays and in Visual/Caret/Hints). The last mouse CSS position seeds Visual (`v`) and Caret (`c`) entry. Keyboard scrolls (`j`/`k`/`h`/`l`/`d`/`u`) coalesce per batch into a single compositor-level `mouseWheel` event.
 * **Kitty keyboard protocol (level 1, `CSI > 1 u`):** Disambiguates `Esc`, `Shift+Esc`, `Ctrl+I` vs `Tab`, and `Cmd` on macOS. In legacy terminals without Kitty keyboard support, a ~15–25 ms timeout disambiguates a lone `Esc` from an escape sequence prefix.
 * **Size & DPR:** Reads `TIOCGWINSZ` (falling back to `CSI 16 t` for cell pixel dimensions), refreshed via `SIGWINCH` and a 100 ms poll for late pane-layout updates. `--scale` defaults to `2` on macOS and `1` on Linux. Zoom divides the CSS viewport and sets `deviceScaleFactor` to `scale * (zoom_pct / 100)` so Chrome renders crisp 1:1 native pixels without terminal upscaling.
 
@@ -132,7 +132,7 @@ Before launching Chrome:
 ```text
   Top    │ Terminal text layer (ratatui bars, prompts, Telescope borders/list, hint pills)
   ───────┼────────────────────────────────────────────────────────────────────────────────
-  z = -1 │ Above cell backgrounds, below text: Visual cursor sprite & Telescope preview
+  z = -1 │ Above cell backgrounds, below text: Visual/Caret sprite & Telescope preview
   ───────┼────────────────────────────────────────────────────────────────────────────────
   z < -2³⁰│ Below text AND cell backgrounds (base -2_000_000_000): Page base & delta strips
 ```

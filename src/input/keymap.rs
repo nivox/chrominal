@@ -29,6 +29,7 @@ pub enum Action {
     OpenTabPicker,
     StartHints { new_tab: bool, yank: bool },
     EnterVisual,
+    EnterCaret,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -170,6 +171,7 @@ impl NormalKeymap {
             'P' => Action::OpenClipboard { new_tab: true },
             'i' => Action::EnterInsert,
             'v' => Action::EnterVisual,
+            'c' => Action::EnterCaret,
             'f' => Action::StartHints {
                 new_tab: false,
                 yank: false,
@@ -272,6 +274,7 @@ mod tests {
     fn browser_mode_uses_b_only_and_tab_picker_uses_t() {
         let mut km = NormalKeymap::default();
         assert_eq!(km.handle_key(&ch('b')), Action::EnterBrowser);
+        assert_eq!(km.handle_key(&ch('c')), Action::EnterCaret);
         assert_eq!(km.handle_key(&ch('T')), Action::OpenTabPicker);
 
         let shift_esc = KeyEvent {

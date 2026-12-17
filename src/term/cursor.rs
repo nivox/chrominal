@@ -6,11 +6,17 @@ pub const CURSOR_IMAGE_ID: u32 = 950_000;
 pub const CURSOR_Z: i32 = -1;
 const SPRITE_SIZE: u32 = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpriteKind {
+    Pointer(u32),
+    Caret(u32, u32),
+}
+
 pub struct VisualCursor {
     pub x: i32,
     pub y: i32,
     pub anchor: Option<(i32, i32)>,
-    uploaded_size: Option<u32>,
+    uploaded: Option<SpriteKind>,
     last_hover_sent: Instant,
 }
 
@@ -20,7 +26,7 @@ impl VisualCursor {
             x: 100,
             y: 100,
             anchor: None,
-            uploaded_size: None,
+            uploaded: None,
             last_hover_sent: Instant::now() - Duration::from_secs(1),
         }
     }
@@ -30,7 +36,7 @@ impl VisualCursor {
     }
 
     pub fn invalidate(&mut self) {
-        self.uploaded_size = None;
+        self.uploaded = None;
     }
 
     pub fn move_by(&mut self, dx: i32, dy: i32, max_x: i32, max_y: i32) {
@@ -56,14 +62,41 @@ impl VisualCursor {
         out: &mut Vec<u8>,
     ) {
         let size = scaled_sprite_size(scale);
-        if self.uploaded_size != Some(size) {
+        let kind = SpriteKind::Pointer(size);
+        if self.uploaded != Some(kind) {
             let rgba = pointer_sprite_rgba(size);
             let b64 = base64::encode(&rgba);
             out.extend_from_slice(
                 format!("\x1b_Ga=t,f=32,t=d,s={size},v={size},i={CURSOR_IMAGE_ID},q=2;{b64}\x1b\\")
                     .as_bytes(),
             );
-            self.uploaded_size = Some(size);
+            self.uploaded = Some(kind);
+        }
+        self.encode_place(cell_w, cell_h, row_offset, scale, out);
+    }
+
+    pub fn encode_show_caret(
+        &mut self,
+        cell_w: u16,
+        cell_h: u16,
+        row_offset: u16,
+        scale: f64,
+        height_css: i32,
+        out: &mut Vec<u8>,
+    ) {
+        let w = (3.0 * scale).round().clamp(3.0, 8.0) as u32;
+        let h = ((height_css.max(10) as f64) * scale)
+            .round()
+            .clamp(10.0, 96.0) as u32;
+        let kind = SpriteKind::Caret(w, h);
+        if self.uploaded != Some(kind) {
+            let rgba = caret_sprite_rgba(w, h);
+            let b64 = base64::encode(&rgba);
+            out.extend_from_slice(
+                format!("\x1b_Ga=t,f=32,t=d,s={w},v={h},i={CURSOR_IMAGE_ID},q=2;{b64}\x1b\\")
+                    .as_bytes(),
+            );
+            self.uploaded = Some(kind);
         }
         self.encode_place(cell_w, cell_h, row_offset, scale, out);
     }
@@ -101,6 +134,23 @@ impl VisualCursor {
 
 fn scaled_sprite_size(scale: f64) -> u32 {
     ((SPRITE_SIZE as f64) * scale).round().clamp(8.0, 128.0) as u32
+}
+
+/// High-contrast vertical bar (1px black border, bright cyan-white core) for Caret mode.
+fn caret_sprite_rgba(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let border_y = y == 0 || y + 1 == h;
+        for x in 0..w {
+            let border_x = x == 0 || x + 1 == w;
+            if border_x || border_y {
+                out.extend_from_slice(&[0, 0, 0, 255]);
+            } else {
+                out.extend_from_slice(&[80, 235, 255, 255]);
+            }
+        }
+    }
+    out
 }
 
 /// High-contrast white arrow with black outline on transparent background,
@@ -185,5 +235,23 @@ mod tests {
         out.clear();
         c.encode_show(8, 16, 1, 1.5, &mut out);
         assert!(String::from_utf8_lossy(&out).contains("a=t,f=32,t=d,s=24,v=24,i=950000"));
+    }
+
+    #[test]
+    fn uploads_caches_and_switches_caret_sprite() {
+        let mut c = VisualCursor::new();
+        let mut out = Vec::new();
+        c.encode_show_caret(8, 16, 1, 1.0, 18, &mut out);
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("a=t,f=32,t=d,s=3,v=18,i=950000"));
+        assert!(s.contains("a=p,i=950000,p=1,"));
+
+        out.clear();
+        c.encode_show_caret(8, 16, 1, 1.0, 18, &mut out);
+        assert!(!String::from_utf8_lossy(&out).contains("a=t,"));
+
+        out.clear();
+        c.encode_show(8, 16, 1, 1.0, &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("a=t,f=32,t=d,s=16,v=16,i=950000"));
     }
 }

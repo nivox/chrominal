@@ -103,6 +103,7 @@ pub fn render_bottom_bar(frame: &mut Frame, area: Rect, info: &BottomBarInfo<'_>
     let (badge_text, badge_bg) = match info.mode {
         Mode::Normal => (" NORMAL ", Color::Rgb(45, 110, 210)),
         Mode::Visual => (" VISUAL ", Color::Rgb(165, 65, 195)),
+        Mode::Caret => (" CARET ", Color::Rgb(45, 175, 195)),
         Mode::Hints => (" HINTS ", Color::Rgb(210, 165, 35)),
         Mode::Insert => (" INSERT ", Color::Rgb(45, 160, 85)),
         Mode::Browser => (" BROWSER ", Color::Rgb(200, 55, 65)),

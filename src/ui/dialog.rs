@@ -112,7 +112,7 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  v                     Visual cursor mode (hjkl, c, v select, y, e)",
+            "  v / c                 Visual cursor / Caret text mode (s select, y copy)",
             Style::default().bg(bg),
         ),
         Line::styled(
