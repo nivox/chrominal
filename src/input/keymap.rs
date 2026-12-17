@@ -16,6 +16,7 @@ pub enum Action {
     OpenPrompt(PromptKind),
     FindNext { backward: bool },
     YankUrl,
+    YankSelection,
     OpenClipboard { new_tab: bool },
     EnterInsert,
     EnterBrowser,
@@ -57,7 +58,12 @@ impl NormalKeymap {
         self.pending = None;
     }
 
+    #[allow(dead_code)]
     pub fn handle_key(&mut self, key: &KeyEvent) -> Action {
+        self.handle_key_with_selection(key, false)
+    }
+
+    pub fn handle_key_with_selection(&mut self, key: &KeyEvent, has_selection: bool) -> Action {
         if key.code == KeyCode::Esc {
             self.clear();
             return Action::None;
@@ -78,6 +84,15 @@ impl NormalKeymap {
             self.clear();
             return Action::None;
         };
+
+        if has_selection
+            && self.pending.is_none()
+            && self.count.is_none()
+            && !key.mods.alt
+            && ch == 'y'
+        {
+            return Action::YankSelection;
+        }
 
         // Accumulate numeric count (leading '0' is ZoomReset, not count).
         if self.pending.is_none() && ch.is_ascii_digit() {
@@ -238,6 +253,19 @@ mod tests {
 
         assert_eq!(km.handle_key(&ch('y')), Action::None);
         assert_eq!(km.handle_key(&ch('y')), Action::YankUrl);
+
+        assert_eq!(
+            km.handle_key_with_selection(&ch('y'), true),
+            Action::YankSelection
+        );
+        assert_eq!(km.handle_key_with_selection(&ch('y'), false), Action::None);
+        assert_eq!(
+            km.handle_key_with_selection(&ch('f'), false),
+            Action::StartHints {
+                new_tab: false,
+                yank: true
+            }
+        );
     }
 
     #[test]

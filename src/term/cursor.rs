@@ -9,7 +9,7 @@ const SPRITE_SIZE: u32 = 16;
 pub struct VisualCursor {
     pub x: i32,
     pub y: i32,
-    pub dragging: bool,
+    pub anchor: Option<(i32, i32)>,
     uploaded_size: Option<u32>,
     last_hover_sent: Instant,
 }
@@ -19,10 +19,14 @@ impl VisualCursor {
         Self {
             x: 100,
             y: 100,
-            dragging: false,
+            anchor: None,
             uploaded_size: None,
             last_hover_sent: Instant::now() - Duration::from_secs(1),
         }
+    }
+
+    pub fn is_selecting(&self) -> bool {
+        self.anchor.is_some()
     }
 
     pub fn invalidate(&mut self) {
@@ -91,7 +95,7 @@ impl VisualCursor {
         out.extend_from_slice(
             format!("\x1b_Ga=d,d=i,i={CURSOR_IMAGE_ID},p=1,q=2;\x1b\\").as_bytes(),
         );
-        self.dragging = false;
+        self.anchor = None;
     }
 }
 

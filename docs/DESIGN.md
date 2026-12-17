@@ -87,6 +87,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `t` | Open new tab (focuses `o` prompt) |
 | `x` | Close current tab |
 | `gt` / `gT` / `Ctrl-^` | Next tab / previous tab / last-used tab |
+| `y` | Copy selected text (when text is selected on the page) |
 | `yy` | Yank current URL to clipboard (OSC 52) |
 | `p` / `P` | Open clipboard URL in current / new tab |
 | `+` / `-` / `0` | Zoom in / out / reset |
@@ -101,11 +102,11 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `Enter` / `Space` / `c` | Left-click at cursor |
 | `m` | Middle-click at cursor (open in new tab) |
 | `R` | Right-click at cursor |
-| `s` | Toggle drag-select (holds left button while moving) |
-| `y` | Copy active selection (if dragging) or yank link/text under cursor |
+| `v` (or `s`) | Start/toggle visual selection at cursor marker (moving cursor selects from marker to cursor) |
+| `y` | Copy active selection (or yank link/text under cursor if none) |
 | `i` | Left-click at cursor and enter **Insert** mode |
 | `e` / `Tab` | Snap cursor to nearest clickable element |
-| `Esc` | Hide cursor and return to **Normal** mode |
+| `Esc` | Exit visual selection keeping the selection (or hide cursor and return to **Normal** mode) |
 
 ### Hints Mode
 | Keys | Action |

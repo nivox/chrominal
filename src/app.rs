@@ -439,6 +439,7 @@ struct AppState {
     last_scroll_y: Option<i32>,
     pending_scroll: (i32, i32),
     click_tracker: ClickTracker,
+    has_selection: bool,
     screencast: ScreencastController,
     last_cdp_frame_at: Instant,
     pending_load_check: Option<Instant>,
@@ -474,6 +475,7 @@ impl AppState {
             last_scroll_y: None,
             pending_scroll: (0, 0),
             click_tracker: ClickTracker::default(),
+            has_selection: false,
             screencast: ScreencastController::new(format, quality),
             last_cdp_frame_at: Instant::now(),
             pending_load_check: None,
@@ -1241,6 +1243,18 @@ fn handle_cdp_message(
                                     effective_scale(scale, state.zoom_pct),
                                     extra_out,
                                 );
+                                if let Some((ax, ay)) = state.cursor.anchor {
+                                    if let Some(sid) = state.tabs.active_session_id() {
+                                        update_visual_selection(
+                                            chrome,
+                                            sid,
+                                            ax,
+                                            ay,
+                                            state.cursor.x,
+                                            state.cursor.y,
+                                        );
+                                    }
+                                }
                                 state.ui_dirty = true;
                             }
                         }
@@ -1419,6 +1433,7 @@ fn handle_cdp_message(
                     }
                     if Some(sid) == state.tabs.active_session_id() {
                         state.last_scroll_y = None;
+                        state.has_selection = false;
                         state.screencast.clear_streak();
                     }
                 }
@@ -1487,6 +1502,8 @@ fn handle_cdp_message(
                 state.set_notice(payload);
             } else if name == "__chrominal_contextmenu" && !payload.is_empty() {
                 open_context_menu(state, payload, term_size, scale);
+            } else if name == "__chrominal_selection" {
+                state.has_selection = payload == "1";
             } else if name == "__chrominal_focus" && state.mode != Mode::Browser {
                 let editable = payload == "1";
                 if editable && state.mode == Mode::Normal {
@@ -1554,6 +1571,7 @@ fn reset_viewport_graphics(
     state.frame_gen = state.frame_gen.wrapping_add(1);
     state.ready_frame = None;
     state.last_scroll_y = None;
+    state.has_selection = false;
     state.click_tracker.reset();
     layers.reset(out);
     state.cursor.invalidate();
@@ -1764,7 +1782,9 @@ fn handle_key(
             handle_visual_key(state, key, chrome, term_size, scale, extra_out);
         }
         Mode::Normal => {
-            let action = state.keymap.handle_key(key);
+            let action = state
+                .keymap
+                .handle_key_with_selection(key, state.has_selection);
             state.ui_dirty = true;
             dispatch_action(
                 state, action, chrome, term_size, scale, wt, layers, extra_out,
@@ -1841,14 +1861,8 @@ fn handle_visual_key(
     let mut moved = false;
     match (&key.code, key.mods.ctrl) {
         (KeyCode::Esc, _) => {
-            if state.cursor.dragging {
-                if let Some(ref s) = sid {
-                    let _ = chrome.send(
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseReleased", "x": state.cursor.x, "y": state.cursor.y, "button": "left", "clickCount": 1 }),
-                        Some(s),
-                    );
-                }
+            if state.cursor.anchor.take().is_some() {
+                return;
             }
             state.cursor.encode_hide(extra_out);
             state.mode = Mode::Normal;
@@ -1903,21 +1917,25 @@ fn handle_visual_key(
             moved = true;
         }
         (KeyCode::Enter, _) | (KeyCode::Char(' '), false) | (KeyCode::Char('c'), false) => {
+            state.cursor.anchor = None;
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
             }
         }
         (KeyCode::Char('m'), false) => {
+            state.cursor.anchor = None;
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "middle");
             }
         }
         (KeyCode::Char('R'), false) => {
+            state.cursor.anchor = None;
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "right");
             }
         }
         (KeyCode::Char('i'), false) => {
+            state.cursor.anchor = None;
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
             }
@@ -1925,22 +1943,17 @@ fn handle_visual_key(
             state.mode = Mode::Insert;
             return;
         }
-        (KeyCode::Char('s'), false) => {
-            state.cursor.dragging = !state.cursor.dragging;
-            if let Some(ref s) = sid {
-                let kind = if state.cursor.dragging {
-                    "mousePressed"
-                } else {
-                    "mouseReleased"
-                };
-                let _ = chrome.send(
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": kind, "x": state.cursor.x, "y": state.cursor.y, "button": "left", "clickCount": 1 }),
-                    Some(s),
-                );
+        (KeyCode::Char('v'), false) | (KeyCode::Char('s'), false) => {
+            if state.cursor.anchor.take().is_none() {
+                let (x, y) = (state.cursor.x, state.cursor.y);
+                state.cursor.anchor = Some((x, y));
+                if let Some(ref s) = sid {
+                    update_visual_selection(chrome, s, x, y, x, y);
+                }
             }
         }
         (KeyCode::Char('y'), false) => {
+            state.cursor.anchor = None;
             if let Some(ref s) = sid {
                 let expr = format!(
                     "(() => {{ const sel = String(window.getSelection() || ''); if (sel) return sel; const el = document.elementFromPoint({}, {}); return el ? (el.href || el.innerText || '') : ''; }})()",
@@ -1977,22 +1990,47 @@ fn handle_visual_key(
         state
             .cursor
             .encode_place(cw, ch, state.row_offset(), eff_scale, extra_out);
-        if state.cursor.should_send_hover() {
+        if let Some((ax, ay)) = state.cursor.anchor {
             if let Some(ref s) = sid {
-                let buttons = if state.cursor.dragging { 1 } else { 0 };
+                update_visual_selection(chrome, s, ax, ay, state.cursor.x, state.cursor.y);
+            }
+        } else if state.cursor.should_send_hover() {
+            if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Input.dispatchMouseEvent",
                     json!({
                         "type": "mouseMoved",
                         "x": state.cursor.x,
                         "y": state.cursor.y,
-                        "buttons": buttons,
+                        "buttons": 0,
                     }),
                     Some(s),
                 );
             }
         }
     }
+}
+
+fn update_visual_selection(
+    chrome: &mut ChromeProcess,
+    sid: &str,
+    ax: i32,
+    ay: i32,
+    cx: i32,
+    cy: i32,
+) {
+    let expr = format!(
+        "(() => {{ \
+            const caretAt = (x, y) => {{ \
+                if (document.caretRangeFromPoint) {{ const r = document.caretRangeFromPoint(x, y); return r ? {{ node: r.startContainer, offset: r.startOffset }} : null; }} \
+                if (document.caretPositionFromPoint) {{ const p = document.caretPositionFromPoint(x, y); return p ? {{ node: p.offsetNode, offset: p.offset }} : null; }} \
+                return null; \
+            }}; \
+            const a = caretAt({ax}, {ay}), b = caretAt({cx}, {cy}); \
+            if (a && b) {{ const s = window.getSelection(); if (s) s.setBaseAndExtent(a.node, a.offset, b.node, b.offset); }} \
+        }})()"
+    );
+    let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
 }
 
 fn click_at(chrome: &mut ChromeProcess, sid: &str, x: i32, y: i32, button: &str) {
@@ -2391,6 +2429,20 @@ fn dispatch_action(
             state.last_yank = Some(url);
             state.set_notice("Copied URL");
         }
+        Action::YankSelection => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "String(window.getSelection() || '')",
+                        "returnByValue": true,
+                    }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::YankUnderCursor);
+                }
+            }
+        }
         Action::OpenClipboard { new_tab } => {
             extra_out.extend_from_slice(b"\x1b]52;c;?\x1b\\");
             state.pending_clip_open = Some((new_tab, Instant::now() + Duration::from_millis(250)));
@@ -2556,7 +2608,15 @@ fn dispatch_mouse(
             click_tracker.on_down(b, x, y, Instant::now()),
         ),
         MouseKind::Up(b) => ("mouseReleased", mouse_button(b), 0, click_tracker.on_up(b)),
-        MouseKind::Move(btns) => ("mouseMoved", "none", btns, 0),
+        MouseKind::Move(btns) => {
+            let btn = match btns {
+                1 => "left",
+                2 => "right",
+                4 => "middle",
+                _ => "none",
+            };
+            ("mouseMoved", btn, btns, 0)
+        }
         _ => return,
     };
     let _ = chrome.send(
@@ -2598,8 +2658,8 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
     let right_info = if let Some((ref msg, _)) = state.status_notice {
         msg.clone()
     } else if state.mode == Mode::Visual {
-        if state.cursor.dragging {
-            format!("({}, {}) DRAG", state.cursor.x, state.cursor.y)
+        if state.cursor.is_selecting() {
+            format!("({}, {}) SELECT", state.cursor.x, state.cursor.y)
         } else {
             format!("({}, {})", state.cursor.x, state.cursor.y)
         }

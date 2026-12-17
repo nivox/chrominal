@@ -48,6 +48,16 @@ const BOOTSTRAP_HOOKS_JS: &str = r#"
   document.addEventListener('cut', () => {
     try { sendCopy(String(window.getSelection() || '')); } catch (_) {}
   }, true);
+  let lastHasSel = false;
+  document.addEventListener('selectionchange', () => {
+    try {
+      const hasSel = String(window.getSelection() || '').length > 0;
+      if (hasSel !== lastHasSel) {
+        lastHasSel = hasSel;
+        window.__chrominal_selection(hasSel ? '1' : '0');
+      }
+    } catch (_) {}
+  });
   document.addEventListener('contextmenu', (e) => {
     if (e.defaultPrevented) return;
     setTimeout(() => {
@@ -365,6 +375,11 @@ impl ChromeProcess {
         self.send(
             "Runtime.addBinding",
             json!({ "name": "__chrominal_contextmenu" }),
+            Some(session_id),
+        )?;
+        self.send(
+            "Runtime.addBinding",
+            json!({ "name": "__chrominal_selection" }),
             Some(session_id),
         )?;
         self.send(
