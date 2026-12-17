@@ -55,6 +55,21 @@ const BOOTSTRAP_HOOKS_JS: &str = r#"
       return orig(text).catch(() => {});
     };
   }
+  if (navigator.credentials) {
+    const rejectPasskey = (orig) => function(opts) {
+      if (opts && opts.publicKey && opts.mediation !== 'conditional') {
+        try { window.__chrominal_notice('Passkey blocked'); } catch (_) {}
+        return Promise.reject(new DOMException('Passkey unavailable in headless terminal', 'NotAllowedError'));
+      }
+      return orig.apply(this, arguments);
+    };
+    if (navigator.credentials.get) {
+      navigator.credentials.get = rejectPasskey(navigator.credentials.get);
+    }
+    if (navigator.credentials.create) {
+      navigator.credentials.create = rejectPasskey(navigator.credentials.create);
+    }
+  }
 })();
 "#;
 
@@ -287,6 +302,16 @@ impl ChromeProcess {
         self.send(
             "Runtime.addBinding",
             json!({ "name": "__chrominal_focus" }),
+            Some(session_id),
+        )?;
+        self.send(
+            "Runtime.addBinding",
+            json!({ "name": "__chrominal_notice" }),
+            Some(session_id),
+        )?;
+        self.send(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
             Some(session_id),
         )?;
         self.send(

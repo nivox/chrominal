@@ -162,6 +162,20 @@ fn main() {
                     if let Some(id) = id {
                         send(&mut writer, &reply(id, sid, json!({ "frameId": "F1" })));
                     }
+                    if current_url.contains("dialog.test") {
+                        send(
+                            &mut writer,
+                            &json!({
+                                "method": "Page.javascriptDialogOpening",
+                                "sessionId": sid.unwrap_or("S_T1"),
+                                "params": {
+                                    "type": "alert",
+                                    "message": "Fake JS alert message",
+                                    "defaultPrompt": ""
+                                }
+                            }),
+                        );
+                    }
                     if let Some(ref active_sid) = screencast_sid {
                         emit_frame(&mut writer, active_sid, frame_seq, width, height);
                         frame_seq += 1;

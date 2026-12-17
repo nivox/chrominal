@@ -24,8 +24,36 @@ use crate::term::size::TermSize;
 use crate::term::tty::{self, RawTty, WriterThread};
 use crate::ui::backend::AnsiBackend;
 use crate::ui::bars::{self, BottomBarInfo, TopBarInfo};
+use crate::ui::dialog::{self, DialogState};
 use crate::ui::picker::{PickerItem, PickerState};
 use crate::ui::prompt::{PromptKind, PromptState};
+
+const ZOOM_LEVELS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
+pub fn step_zoom(current: u16, delta: i32) -> u16 {
+    let idx = ZOOM_LEVELS.iter().position(|&z| z >= current).unwrap_or(5);
+    let next = (idx as i32 + delta).clamp(0, (ZOOM_LEVELS.len() - 1) as i32) as usize;
+    ZOOM_LEVELS[next]
+}
+
+pub fn zoomed_css_dims(width_px: u16, vp_height_px: u32, scale: f64, zoom_pct: u16) -> (u32, u32) {
+    let factor = scale * (zoom_pct as f64 / 100.0);
+    let w = ((width_px as f64) / factor).round().max(1.0) as u32;
+    let h = ((vp_height_px as f64) / factor).round().max(1.0) as u32;
+    (w, h)
+}
+
+struct StuckProbe {
+    eval_id: u64,
+    sent_at: Instant,
+    session_id: String,
+}
+
+impl StuckProbe {
+    fn is_timed_out(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.sent_at) >= Duration::from_secs(5)
+    }
+}
 
 enum AppEvent {
     Term(TermEvent),
@@ -39,6 +67,7 @@ enum EvalKind {
     Hints { new_tab: bool, yank: bool },
     SnapCursor,
     YankUnderCursor,
+    StuckProbe,
 }
 
 struct AppState {
@@ -58,6 +87,7 @@ struct AppState {
     pending_clip_open: Option<(bool, Instant)>,
     pending_attaches: HashMap<u64, String>,
     pending_evals: HashMap<u64, EvalKind>,
+    stuck_probe: Option<StuckProbe>,
     initial_url: String,
     initial_navigated: bool,
     user_agent: Option<String>,
@@ -84,6 +114,7 @@ impl AppState {
             pending_clip_open: None,
             pending_attaches: HashMap::new(),
             pending_evals: HashMap::new(),
+            stuck_probe: None,
             initial_url: initial_url.to_string(),
             initial_navigated: false,
             user_agent: None,
@@ -323,6 +354,15 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             }
         }
 
+        if let Some(ref probe) = state.stuck_probe {
+            if probe.is_timed_out(Instant::now()) {
+                let sid = probe.session_id.clone();
+                state.stuck_probe = None;
+                let _ = chrome.send("Runtime.terminateExecution", json!({}), Some(&sid));
+                state.set_notice("Terminated unresponsive script");
+            }
+        }
+
         if let Some((_, until)) = &state.status_notice {
             if Instant::now() >= *until {
                 state.status_notice = None;
@@ -346,7 +386,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 term_size,
                 row_offset,
                 vp_rows,
-                force_whole,
+                force_whole || state.zoom_pct != 100,
                 &mut layers,
                 &mut state.tabs,
                 &mut temp_dir,
@@ -457,16 +497,19 @@ fn handle_cdp_message(
                 for info in infos {
                     if info.get("type").and_then(|v| v.as_str()) == Some("page") {
                         if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
-                            let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                            let title = info.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                            state.tabs.add_tab(
-                                tid.to_string(),
-                                url.to_string(),
-                                title.to_string(),
-                                None,
-                                !found,
-                            );
-                            attach_target(state, chrome, tid)?;
+                            if state.tabs.find_by_target(tid).is_none() {
+                                let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                let title =
+                                    info.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                                state.tabs.add_tab(
+                                    tid.to_string(),
+                                    url.to_string(),
+                                    title.to_string(),
+                                    None,
+                                    !found,
+                                );
+                                attach_target(state, chrome, tid)?;
+                            }
                             found = true;
                         }
                     }
@@ -567,7 +610,16 @@ fn handle_cdp_message(
                             state.set_notice("Copied");
                         }
                     }
+                    EvalKind::StuckProbe => {
+                        if state.stuck_probe.as_ref().map(|p| p.eval_id) == Some(id) {
+                            state.stuck_probe = None;
+                        }
+                    }
                 }
+            } else if matches!(kind, EvalKind::StuckProbe)
+                && state.stuck_probe.as_ref().map(|p| p.eval_id) == Some(id)
+            {
+                state.stuck_probe = None;
             }
             return Ok(());
         }
@@ -696,7 +748,7 @@ fn handle_cdp_message(
                 }
             }
         }
-        "Page.loadEventFired" => {
+        "Page.loadEventFired" | "Page.frameStoppedLoading" => {
             if let Some(sid) = msg_sid {
                 if let Some(idx) = state.tabs.find_by_session(sid) {
                     state.tabs.tabs[idx].loading = false;
@@ -711,6 +763,28 @@ fn handle_cdp_message(
                 }
             }
         }
+        "Page.javascriptDialogOpening" => {
+            let kind = msg
+                .pointer("/params/type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("alert")
+                .to_string();
+            let message = msg
+                .pointer("/params/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let default_prompt = msg
+                .pointer("/params/defaultPrompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            state.overlay = Overlay::Dialog(DialogState::new(kind, message, default_prompt));
+            state.ui_dirty = true;
+        }
+        "Page.fileChooserOpened" => {
+            state.set_notice("File chooser blocked");
+        }
         "Runtime.bindingCalled" => {
             let name = msg
                 .pointer("/params/name")
@@ -724,6 +798,8 @@ fn handle_cdp_message(
                 emit_osc52(extra_out, payload);
                 state.last_yank = Some(payload.to_string());
                 state.set_notice("Copied");
+            } else if name == "__chrominal_notice" && !payload.is_empty() {
+                state.set_notice(payload);
             } else if name == "__chrominal_focus" && state.mode != Mode::Browser {
                 let editable = payload == "1";
                 if editable && state.mode == Mode::Normal {
@@ -745,6 +821,9 @@ fn attach_target(
     chrome: &mut ChromeProcess,
     target_id: &str,
 ) -> Result<(), String> {
+    if state.pending_attaches.values().any(|t| t == target_id) {
+        return Ok(());
+    }
     let id = chrome.send(
         "Target.attachToTarget",
         json!({ "targetId": target_id, "flatten": true }),
@@ -899,6 +978,17 @@ fn handle_key(
         }
         Overlay::Picker(_) => {
             handle_picker_key(state, key, chrome, term_size, scale, wt, layers, extra_out);
+            return;
+        }
+        Overlay::Dialog(_) => {
+            handle_dialog_key(state, key, chrome);
+            return;
+        }
+        Overlay::Help => {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                state.overlay = Overlay::None;
+                state.ui_dirty = true;
+            }
             return;
         }
         Overlay::None => {}
@@ -1322,6 +1412,7 @@ fn submit_prompt(
     let sid = state.tabs.active_session_id().map(str::to_string);
     match kind {
         PromptKind::OpenCurrent => {
+            send_stuck_probe(state, chrome);
             let url = keymap::normalize_url(text);
             navigate_url(chrome, sid.as_deref(), &url, false);
             if let Some(t) = state.tabs.active_mut() {
@@ -1351,6 +1442,7 @@ fn submit_prompt(
             match cmd {
                 "q" | "quit" => state.quit = true,
                 "open" | "o" if !arg.is_empty() => {
+                    send_stuck_probe(state, chrome);
                     let url = keymap::normalize_url(arg);
                     navigate_url(chrome, sid.as_deref(), &url, false);
                     if let Some(t) = state.tabs.active_mut() {
@@ -1367,6 +1459,7 @@ fn submit_prompt(
                     navigate_url(chrome, sid.as_deref(), &url, true);
                 }
                 "reload" | "r" => {
+                    send_stuck_probe(state, chrome);
                     if let Some(ref s) = sid {
                         let _ = chrome.send("Page.reload", json!({}), Some(s));
                     }
@@ -1385,7 +1478,10 @@ fn submit_prompt(
                         );
                     }
                 }
-                "help" => state.set_notice("Keys: hjkl o/O t x gt/gT b / ? :q i Ctrl-] yy"),
+                "help" => {
+                    state.overlay = Overlay::Help;
+                    state.ui_dirty = true;
+                }
                 "" => {}
                 other => state.set_notice(format!("Unknown command: :{other}")),
             }
@@ -1447,6 +1543,7 @@ fn dispatch_action(
             }
         }
         Action::HistoryBack => {
+            send_stuck_probe(state, chrome);
             if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Runtime.evaluate",
@@ -1456,6 +1553,7 @@ fn dispatch_action(
             }
         }
         Action::HistoryForward => {
+            send_stuck_probe(state, chrome);
             if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Runtime.evaluate",
@@ -1465,6 +1563,7 @@ fn dispatch_action(
             }
         }
         Action::Reload { bypass_cache } => {
+            send_stuck_probe(state, chrome);
             if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Page.reload",
@@ -1567,7 +1666,33 @@ fn dispatch_action(
                 .encode_show(cw, ch, state.row_offset(), scale, extra_out);
             state.ui_dirty = true;
         }
-        _ => {}
+        Action::ZoomIn => {
+            apply_zoom(
+                state,
+                step_zoom(state.zoom_pct, 1),
+                chrome,
+                term_size,
+                scale,
+                wt,
+                layers,
+                extra_out,
+            );
+        }
+        Action::ZoomOut => {
+            apply_zoom(
+                state,
+                step_zoom(state.zoom_pct, -1),
+                chrome,
+                term_size,
+                scale,
+                wt,
+                layers,
+                extra_out,
+            );
+        }
+        Action::ZoomReset => {
+            apply_zoom(state, 100, chrome, term_size, scale, wt, layers, extra_out);
+        }
     }
 }
 
@@ -1710,6 +1835,10 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
 
         if let Overlay::Picker(ref picker) = state.overlay {
             picker.render(frame, area);
+        } else if let Overlay::Dialog(ref dlg) = state.overlay {
+            dialog::render_dialog(frame, area, dlg);
+        } else if matches!(state.overlay, Overlay::Help) {
+            dialog::render_help(frame, area);
         }
     });
 }
@@ -1771,10 +1900,21 @@ fn resize_viewport(
     scale: f64,
     wt: &mut WindowTracker,
 ) -> Result<(), String> {
+    resize_viewport_zoomed(chrome, sid, term_size, vp_rows, scale, 100, wt)
+}
+
+fn resize_viewport_zoomed(
+    chrome: &mut ChromeProcess,
+    sid: &str,
+    term_size: TermSize,
+    vp_rows: u16,
+    scale: f64,
+    zoom_pct: u16,
+    wt: &mut WindowTracker,
+) -> Result<(), String> {
     let (_, cell_h) = term_size.cell_px();
     let vp_height_px = (vp_rows as u32) * (cell_h as u32);
-    let css_w = ((term_size.width_px as f64) / scale).round().max(1.0) as u32;
-    let css_h = ((vp_height_px as f64) / scale).round().max(1.0) as u32;
+    let (css_w, css_h) = zoomed_css_dims(term_size.width_px, vp_height_px, scale, zoom_pct);
     let _ = wt.desired_window_bounds((css_w, css_h));
     chrome.send(
         "Emulation.setDeviceMetricsOverride",
@@ -1790,11 +1930,134 @@ fn resize_viewport(
         "Page.startScreencast",
         json!({
             "format": "png",
-            "maxWidth": (css_w as f64 * scale).round() as u32,
-            "maxHeight": (css_h as f64 * scale).round() as u32,
+            "maxWidth": term_size.width_px as u32,
+            "maxHeight": vp_height_px,
             "everyNthFrame": 1,
         }),
         Some(sid),
     )?;
     Ok(())
+}
+
+fn handle_dialog_key(state: &mut AppState, key: &KeyEvent, chrome: &mut ChromeProcess) {
+    state.ui_dirty = true;
+    match key.code {
+        KeyCode::Enter => {
+            let prompt_text = if let Overlay::Dialog(ref d) = state.overlay {
+                if d.is_prompt() {
+                    Some(d.prompt_text.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            state.overlay = Overlay::None;
+            if let Some(sid) = state.tabs.active_session_id() {
+                let mut params = json!({ "accept": true });
+                if let Some(pt) = prompt_text {
+                    params["promptText"] = Value::String(pt);
+                }
+                let _ = chrome.send("Page.handleJavaScriptDialog", params, Some(sid));
+            }
+        }
+        KeyCode::Esc => {
+            state.overlay = Overlay::None;
+            if let Some(sid) = state.tabs.active_session_id() {
+                let _ = chrome.send(
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": false }),
+                    Some(sid),
+                );
+            }
+        }
+        KeyCode::Backspace => {
+            if let Overlay::Dialog(ref mut d) = state.overlay {
+                if d.is_prompt() {
+                    d.prompt_text.pop();
+                }
+            }
+        }
+        KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
+            if let Overlay::Dialog(ref mut d) = state.overlay {
+                if d.is_prompt() {
+                    d.prompt_text.push(ch);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn send_stuck_probe(state: &mut AppState, chrome: &mut ChromeProcess) {
+    if state.stuck_probe.is_some() {
+        return;
+    }
+    if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+        if let Ok(eid) = chrome.send("Runtime.evaluate", json!({ "expression": "0" }), Some(&sid)) {
+            state.pending_evals.insert(eid, EvalKind::StuckProbe);
+            state.stuck_probe = Some(StuckProbe {
+                eval_id: eid,
+                sent_at: Instant::now(),
+                session_id: sid,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_zoom(
+    state: &mut AppState,
+    new_zoom: u16,
+    chrome: &mut ChromeProcess,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    if state.zoom_pct == new_zoom {
+        return;
+    }
+    state.zoom_pct = new_zoom;
+    layers.reset(extra_out);
+    if let Some(sid) = state.tabs.active_session_id() {
+        let _ = resize_viewport_zoomed(
+            chrome,
+            sid,
+            term_size,
+            state.viewport_rows(term_size.rows),
+            scale,
+            new_zoom,
+            wt,
+        );
+    }
+    state.ui_dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_steps_and_divides_viewport() {
+        assert_eq!(step_zoom(100, 1), 110);
+        assert_eq!(step_zoom(100, -1), 90);
+        assert_eq!(step_zoom(200, 1), 200);
+        assert_eq!(step_zoom(50, -1), 50);
+
+        let (w, h) = zoomed_css_dims(800, 600, 1.0, 200);
+        assert_eq!((w, h), (400, 300));
+    }
+
+    #[test]
+    fn stuck_probe_times_out_after_5s() {
+        let now = Instant::now();
+        let probe = StuckProbe {
+            eval_id: 1,
+            sent_at: now - Duration::from_secs(6),
+            session_id: "S1".into(),
+        };
+        assert!(probe.is_timed_out(now));
+    }
 }

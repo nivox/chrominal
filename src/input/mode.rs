@@ -1,3 +1,4 @@
+use crate::ui::dialog::DialogState;
 use crate::ui::picker::PickerState;
 use crate::ui::prompt::PromptState;
 
@@ -15,4 +16,6 @@ pub enum Overlay {
     None,
     Prompt(PromptState),
     Picker(PickerState<String>),
+    Dialog(DialogState),
+    Help,
 }

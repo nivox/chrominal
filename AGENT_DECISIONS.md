@@ -13,3 +13,9 @@ This file records non-trivial judgement calls made during implementation that we
 7. **Keychain Flags:** `--use-mock-keychain` (macOS) and `--password-store=basic` (Linux) are not passed by default; they are surfaced in the 20 s startup watchdog error message per `docs/ARCHITECTURE.md` §3.
 8. **Autonomous Smoke-Test Harness:** Implemented as a pure-Rust PTY + virtual Kitty terminal emulator in `tests/harness/` with a fake-CDP Chrome shim (`examples/fake_chrome.rs`) and local HTTP fixture server (`tests/harness/http.rs`), requiring zero extra `Cargo.toml` dependencies. It renders both text snapshots and composited PNG screenshots (respecting the z-index contract) to `SMOKE_DUMP_DIR` for automated assertions and visual inspection, and runs against both the fake-CDP shim (sandboxed) and real Chromium (`CHROMINAL_SMOKE=1`).
 9. **Binary-Only Crate Layout:** Kept `src/` as a binary crate (`src/main.rs`) with inline unit tests; integration/smoke tests exercise the compiled `chrominal` binary black-box over a real PTY.
+
+## Milestones 4–6
+
+10. **PTY Writer Coalescing (`src/term/tty.rs`):** `WriterThread::submit` appends pending frames while the queued buffer is under 512 KB (only dropping/overwriting when truly backed up) so incremental `ratatui` UI diffs are never silently lost while a large page frame is flushing.
+11. **Reserved Kitty Image IDs:** Page layers allocate IDs starting at `10`, Telescope picker thumbnails use `900_000+`, and the Visual cursor sprite uses `950_000`; `Layers::reset` / `emit_whole` delete only their own tracked image IDs rather than `a=d,d=A` so page repaints never disturb `z = -1` overlays.
+12. **Zoom Levels (`src/app.rs`):** Discrete zoom levels `[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]` divide CSS viewport dimensions by `scale * (zoom_pct / 100.0)` and force whole-frame rendering whenever `zoom_pct != 100`.

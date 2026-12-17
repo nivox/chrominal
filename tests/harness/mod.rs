@@ -73,9 +73,9 @@ impl PtySession {
             .env_remove("TMUX")
             .env_remove("STY")
             .env_remove("ZELLIJ")
-            .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) })
-            .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) })
-            .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) });
+            .stdin(unsafe { Stdio::from_raw_fd(libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 3)) })
+            .stdout(unsafe { Stdio::from_raw_fd(libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 3)) })
+            .stderr(unsafe { Stdio::from_raw_fd(libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 3)) });
 
         unsafe {
             cmd.pre_exec(move || {
@@ -138,6 +138,12 @@ impl PtySession {
 
     pub fn send_str(&mut self, s: &str) {
         self.send_bytes(s.as_bytes());
+    }
+
+    pub fn send_signal(&self, sig: libc::c_int) {
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, sig);
+        }
     }
 
     pub fn wait_for<F>(&self, pred: F, timeout: Duration) -> bool

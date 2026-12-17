@@ -1,3 +1,11 @@
+//! Autonomous PTY + virtual Kitty terminal smoke tests.
+//!
+//! Run fast fake-CDP tests:
+//!   cargo test --test smoke
+//!
+//! Run full real-Chromium smoke tests (with optional screenshot dumps):
+//!   CHROMINAL_SMOKE=1 SMOKE_DUMP_DIR=target/smoke cargo test --test smoke -- --test-threads=1
+
 mod harness;
 
 use std::time::Duration;
@@ -228,7 +236,11 @@ fn real_m3_bars_navigate_search_insert() {
 
     assert!(sess.wait_for_image(Duration::from_secs(20)));
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(10)));
-    assert!(sess.wait_for_text("Chrominal Home", Duration::from_secs(10)));
+    assert!(
+        sess.wait_for_text("Chrominal Home", Duration::from_secs(10)),
+        "expected Chrominal Home, got:\n{}",
+        sess.text()
+    );
     sess.dump_if_configured("m3_real_bars");
 
     // Navigate to /second via :open
@@ -372,7 +384,11 @@ fn real_m5_hints_and_visual() {
     let marker = sess.profile_marker.clone();
 
     assert!(sess.wait_for_image(Duration::from_secs(20)));
-    assert!(sess.wait_for_text("Chrominal Home", Duration::from_secs(10)));
+    assert!(
+        sess.wait_for_text("Chrominal Home", Duration::from_secs(10)),
+        "expected Chrominal Home, got:\n{}",
+        sess.text()
+    );
     std::thread::sleep(Duration::from_millis(400));
 
     // Trigger Vimium hints on real page.
@@ -399,6 +415,82 @@ fn real_m5_hints_and_visual() {
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
     sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(10)).success());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(processes_matching(&marker).is_empty());
+}
+
+#[test]
+fn fake_m6_dialog_zoom_wezterm() {
+    let fake = fake_chrome_bin();
+    let fake_str = fake.to_str().unwrap();
+    let mut sess = PtySession::spawn(
+        &["--chrome", fake_str, "https://dialog.test"],
+        100,
+        30,
+        8,
+        16,
+        TermConfig {
+            xtversion: "WezTerm 20240203".to_string(),
+            ..TermConfig::default()
+        },
+    );
+
+    assert!(sess.wait_for_text("Fake JS alert message", Duration::from_secs(10)));
+    sess.dump_if_configured("m6_fake_dialog");
+
+    // Accept JS dialog with Enter.
+    sess.send_str("\r");
+    assert!(sess.wait_for(
+        |vt| !vt.to_text().contains("Fake JS alert message"),
+        Duration::from_secs(5)
+    ));
+
+    // Zoom in (+), verify 110% in top bar, then reset (0).
+    sess.send_str("+");
+    assert!(sess.wait_for_text("110%", Duration::from_secs(5)));
+    sess.send_str("0");
+    assert!(sess.wait_for(|vt| !vt.to_text().contains("110%"), Duration::from_secs(5)));
+
+    // Open :help modal and dismiss with Esc.
+    sess.send_str(":help\r");
+    assert!(sess.wait_for_text("Chrominal Help", Duration::from_secs(5)));
+    sess.dump_if_configured("m6_fake_help");
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for(
+        |vt| !vt.to_text().contains("Chrominal Help"),
+        Duration::from_secs(5)
+    ));
+
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn real_m6_dialog_zoom_sighup() {
+    if std::env::var("CHROMINAL_SMOKE").is_err() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let url = format!("{}/", server.base_url);
+    let mut sess = PtySession::spawn(&[&url], 100, 30, 8, 16, TermConfig::default());
+    let marker = sess.profile_marker.clone();
+
+    assert!(sess.wait_for_image(Duration::from_secs(20)));
+    assert!(
+        sess.wait_for_text("Chrominal Home", Duration::from_secs(10)),
+        "expected Chrominal Home, got:\n{}",
+        sess.text()
+    );
+
+    // Zoom in and dump screenshot.
+    sess.send_str("+");
+    assert!(sess.wait_for_text("110%", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(400));
+    sess.dump_if_configured("m6_real_zoom");
+
+    // Clean exit via SIGHUP (simulating dropped SSH session).
+    sess.send_signal(libc::SIGHUP);
     assert!(sess.wait_for_exit(Duration::from_secs(10)).success());
     std::thread::sleep(Duration::from_millis(300));
     assert!(processes_matching(&marker).is_empty());
