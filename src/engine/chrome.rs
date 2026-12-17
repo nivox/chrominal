@@ -15,6 +15,49 @@ use serde_json::{json, Value};
 
 use super::cdp::{self, CdpPipePair};
 
+const BOOTSTRAP_HOOKS_JS: &str = r#"
+(() => {
+  if (window.__chrominalHooksInstalled) return;
+  window.__chrominalHooksInstalled = true;
+  const isEditable = (el) => {
+    if (!el) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return !el.readOnly && !el.disabled;
+    if (tag === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return !['button','submit','reset','checkbox','radio','file','image','range','color'].includes(t) && !el.readOnly && !el.disabled;
+    }
+    return !!el.isContentEditable;
+  };
+  document.addEventListener('focusin', (e) => {
+    try { window.__chrominal_focus(isEditable(e.target) ? '1' : '0'); } catch (_) {}
+  }, true);
+  document.addEventListener('focusout', () => {
+    setTimeout(() => {
+      try { window.__chrominal_focus(isEditable(document.activeElement) ? '1' : '0'); } catch (_) {}
+    }, 0);
+  }, true);
+  const sendCopy = (text) => {
+    if (typeof text === 'string' && text.length > 0) {
+      try { window.__chrominal_copy(text); } catch (_) {}
+    }
+  };
+  document.addEventListener('copy', () => {
+    try { sendCopy(String(window.getSelection() || '')); } catch (_) {}
+  }, true);
+  document.addEventListener('cut', () => {
+    try { sendCopy(String(window.getSelection() || '')); } catch (_) {}
+  }, true);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    const orig = navigator.clipboard.writeText.bind(navigator.clipboard);
+    navigator.clipboard.writeText = (text) => {
+      sendCopy(String(text));
+      return orig(text).catch(() => {});
+    };
+  }
+})();
+"#;
+
 const MACOS_CANDIDATES: &[&str] = &[
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -227,6 +270,114 @@ impl ChromeProcess {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub fn install_page_hooks(&mut self, session_id: &str) -> Result<(), String> {
+        self.send("Runtime.enable", json!({}), Some(session_id))?;
+        self.send(
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+            Some(session_id),
+        )?;
+        self.send(
+            "Runtime.addBinding",
+            json!({ "name": "__chrominal_copy" }),
+            Some(session_id),
+        )?;
+        self.send(
+            "Runtime.addBinding",
+            json!({ "name": "__chrominal_focus" }),
+            Some(session_id),
+        )?;
+        self.send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": BOOTSTRAP_HOOKS_JS }),
+            Some(session_id),
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_user_agent_override(
+        &mut self,
+        session_id: &str,
+        raw_ua: &str,
+    ) -> Result<(), String> {
+        let ua = raw_ua.replace("HeadlessChrome", "Chrome");
+        self.send(
+            "Emulation.setUserAgentOverride",
+            json!({ "userAgent": ua }),
+            Some(session_id),
+        )?;
+        Ok(())
+    }
+
+    pub fn dispatch_key_event(
+        &mut self,
+        session_id: &str,
+        key: &crate::term::input::KeyEvent,
+    ) -> Result<(), String> {
+        use crate::term::input::KeyCode;
+        let mut mods = 0u32;
+        if key.mods.alt {
+            mods |= 1;
+        }
+        if key.mods.ctrl {
+            mods |= 2;
+        }
+        if key.mods.super_key {
+            mods |= 4;
+        }
+        if key.mods.shift {
+            mods |= 8;
+        }
+        let (key_name, code_name, text, vk) = match key.code {
+            KeyCode::Char(c) => {
+                let s = c.to_string();
+                let t = if !key.mods.ctrl && !key.mods.alt && !key.mods.super_key {
+                    Some(s.clone())
+                } else {
+                    None
+                };
+                (s, String::new(), t, c as u32)
+            }
+            KeyCode::Enter => ("Enter".into(), "Enter".into(), Some("\r".into()), 13),
+            KeyCode::Tab => ("Tab".into(), "Tab".into(), None, 9),
+            KeyCode::Backspace => ("Backspace".into(), "Backspace".into(), None, 8),
+            KeyCode::Delete => ("Delete".into(), "Delete".into(), None, 46),
+            KeyCode::Esc => ("Escape".into(), "Escape".into(), None, 27),
+            KeyCode::Up => ("ArrowUp".into(), "ArrowUp".into(), None, 38),
+            KeyCode::Down => ("ArrowDown".into(), "ArrowDown".into(), None, 40),
+            KeyCode::Left => ("ArrowLeft".into(), "ArrowLeft".into(), None, 37),
+            KeyCode::Right => ("ArrowRight".into(), "ArrowRight".into(), None, 39),
+            KeyCode::Home => ("Home".into(), "Home".into(), None, 36),
+            KeyCode::End => ("End".into(), "End".into(), None, 35),
+            KeyCode::PageUp => ("PageUp".into(), "PageUp".into(), None, 33),
+            KeyCode::PageDown => ("PageDown".into(), "PageDown".into(), None, 34),
+        };
+        let mut down = json!({
+            "type": "keyDown",
+            "modifiers": mods,
+            "key": key_name,
+            "windowsVirtualKeyCode": vk,
+        });
+        if !code_name.is_empty() {
+            down["code"] = Value::String(code_name.clone());
+        }
+        if let Some(t) = text {
+            down["text"] = Value::String(t);
+        }
+        self.send("Input.dispatchKeyEvent", down, Some(session_id))?;
+        let mut up = json!({
+            "type": "keyUp",
+            "modifiers": mods,
+            "key": key_name,
+            "windowsVirtualKeyCode": vk,
+        });
+        if !code_name.is_empty() {
+            up["code"] = Value::String(code_name);
+        }
+        self.send("Input.dispatchKeyEvent", up, Some(session_id))?;
+        Ok(())
     }
 
     pub fn shutdown(&mut self) {

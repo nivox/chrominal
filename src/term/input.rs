@@ -1,0 +1,479 @@
+use crate::base64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+    pub super_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyCode {
+    Char(char),
+    Enter,
+    Tab,
+    Backspace,
+    Delete,
+    Esc,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub mods: Modifiers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKind {
+    Down(u8),
+    Up(u8),
+    Move,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub x: u16,
+    pub y: u16,
+    pub mods: Modifiers,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermEvent {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Paste(String),
+    Focus(bool),
+    ClipboardRead(String),
+}
+
+#[derive(Debug, Clone)]
+enum State {
+    Ground,
+    Esc,
+    Csi(Vec<u8>),
+    Osc(Vec<u8>),
+    OscEsc(Vec<u8>),
+    Apc(Vec<u8>),
+    ApcEsc(Vec<u8>),
+    Dcs(Vec<u8>),
+    DcsEsc(Vec<u8>),
+    Paste(Vec<u8>),
+}
+
+pub struct InputParser {
+    state: State,
+    utf8: Vec<u8>,
+}
+
+impl InputParser {
+    pub fn new() -> Self {
+        Self {
+            state: State::Ground,
+            utf8: Vec::new(),
+        }
+    }
+
+    pub fn has_pending_esc(&self) -> bool {
+        matches!(self.state, State::Esc)
+    }
+
+    pub fn flush_esc(&mut self) -> Option<TermEvent> {
+        if matches!(self.state, State::Esc) {
+            self.state = State::Ground;
+            Some(TermEvent::Key(KeyEvent {
+                code: KeyCode::Esc,
+                mods: Modifiers::default(),
+            }))
+        } else {
+            None
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<TermEvent> {
+        let mut out = Vec::new();
+        for &b in bytes {
+            let state = std::mem::replace(&mut self.state, State::Ground);
+            match state {
+                State::Ground => self.handle_ground(b, &mut out),
+                State::Esc => match b {
+                    b'[' => self.state = State::Csi(Vec::new()),
+                    b']' => self.state = State::Osc(Vec::new()),
+                    b'_' => self.state = State::Apc(Vec::new()),
+                    b'P' => self.state = State::Dcs(Vec::new()),
+                    0x1b => {
+                        out.push(TermEvent::Key(KeyEvent {
+                            code: KeyCode::Esc,
+                            mods: Modifiers::default(),
+                        }));
+                        self.state = State::Esc;
+                    }
+                    b if (0x20..0x7f).contains(&b) => {
+                        out.push(TermEvent::Key(KeyEvent {
+                            code: KeyCode::Char(b as char),
+                            mods: Modifiers {
+                                alt: true,
+                                ..Default::default()
+                            },
+                        }));
+                    }
+                    _ => {}
+                },
+                State::Csi(mut buf) => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.handle_csi(&buf, b, &mut out);
+                    } else {
+                        buf.push(b);
+                        self.state = State::Csi(buf);
+                    }
+                }
+                State::Osc(mut buf) => {
+                    if b == 0x07 {
+                        self.handle_osc(&buf, &mut out);
+                    } else if b == 0x1b {
+                        self.state = State::OscEsc(buf);
+                    } else {
+                        buf.push(b);
+                        self.state = State::Osc(buf);
+                    }
+                }
+                State::OscEsc(mut buf) => {
+                    if b == b'\\' {
+                        self.handle_osc(&buf, &mut out);
+                    } else {
+                        buf.push(0x1b);
+                        buf.push(b);
+                        self.state = State::Osc(buf);
+                    }
+                }
+                State::Apc(mut buf) => {
+                    if b == 0x1b {
+                        self.state = State::ApcEsc(buf);
+                    } else {
+                        buf.push(b);
+                        self.state = State::Apc(buf);
+                    }
+                }
+                State::ApcEsc(mut buf) => {
+                    if b == b'\\' {
+                        // Ignore async APC replies during runtime.
+                    } else {
+                        buf.push(0x1b);
+                        buf.push(b);
+                        self.state = State::Apc(buf);
+                    }
+                }
+                State::Dcs(mut buf) => {
+                    if b == 0x1b {
+                        self.state = State::DcsEsc(buf);
+                    } else {
+                        buf.push(b);
+                        self.state = State::Dcs(buf);
+                    }
+                }
+                State::DcsEsc(mut buf) => {
+                    if b == b'\\' {
+                        // Ignore DCS replies during runtime.
+                    } else {
+                        buf.push(0x1b);
+                        buf.push(b);
+                        self.state = State::Dcs(buf);
+                    }
+                }
+                State::Paste(mut buf) => {
+                    buf.push(b);
+                    if buf.ends_with(b"\x1b[201~") {
+                        let len = buf.len() - 6;
+                        let text = String::from_utf8_lossy(&buf[..len]).into_owned();
+                        out.push(TermEvent::Paste(text));
+                    } else {
+                        self.state = State::Paste(buf);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn handle_ground(&mut self, b: u8, out: &mut Vec<TermEvent>) {
+        match b {
+            0x1b => self.state = State::Esc,
+            b'\r' | b'\n' => out.push(TermEvent::Key(KeyEvent {
+                code: KeyCode::Enter,
+                mods: Modifiers::default(),
+            })),
+            b'\t' => out.push(TermEvent::Key(KeyEvent {
+                code: KeyCode::Tab,
+                mods: Modifiers::default(),
+            })),
+            0x7f | 0x08 => out.push(TermEvent::Key(KeyEvent {
+                code: KeyCode::Backspace,
+                mods: Modifiers::default(),
+            })),
+            // Ctrl-] (0x1d)
+            0x1d => out.push(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char(']'),
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            })),
+            // Ctrl-^ (0x1e)
+            0x1e => out.push(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char('^'),
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            })),
+            1..=26 => {
+                let ch = (b'a' + (b - 1)) as char;
+                out.push(TermEvent::Key(KeyEvent {
+                    code: KeyCode::Char(ch),
+                    mods: Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                }));
+            }
+            0x20..=0x7e => out.push(TermEvent::Key(KeyEvent {
+                code: KeyCode::Char(b as char),
+                mods: Modifiers::default(),
+            })),
+            0x80..=0xff => {
+                self.utf8.push(b);
+                if let Ok(s) = std::str::from_utf8(&self.utf8) {
+                    let chars: Vec<char> = s.chars().collect();
+                    self.utf8.clear();
+                    for ch in chars {
+                        out.push(TermEvent::Key(KeyEvent {
+                            code: KeyCode::Char(ch),
+                            mods: Modifiers::default(),
+                        }));
+                    }
+                } else if self.utf8.len() >= 4 {
+                    self.utf8.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_csi(&mut self, raw: &[u8], final_byte: u8, out: &mut Vec<TermEvent>) {
+        let s = String::from_utf8_lossy(raw);
+        if final_byte == b'I' && s.is_empty() {
+            out.push(TermEvent::Focus(true));
+            return;
+        }
+        if final_byte == b'O' && s.is_empty() {
+            out.push(TermEvent::Focus(false));
+            return;
+        }
+        if final_byte == b'~' && s == "200" {
+            self.state = State::Paste(Vec::new());
+            return;
+        }
+        if (final_byte == b'M' || final_byte == b'm') && s.starts_with('<') {
+            if let Some(ev) = parse_sgr_mouse(&s[1..], final_byte == b'm') {
+                out.push(TermEvent::Mouse(ev));
+            }
+            return;
+        }
+        if final_byte == b'u' {
+            if let Some(ev) = parse_kitty_key(&s) {
+                out.push(TermEvent::Key(ev));
+            }
+            return;
+        }
+
+        let mods = parse_csi_mods(&s);
+        let code = match final_byte {
+            b'A' => Some(KeyCode::Up),
+            b'B' => Some(KeyCode::Down),
+            b'C' => Some(KeyCode::Right),
+            b'D' => Some(KeyCode::Left),
+            b'H' => Some(KeyCode::Home),
+            b'F' => Some(KeyCode::End),
+            b'~' => match s.split(';').next().unwrap_or("") {
+                "1" | "7" => Some(KeyCode::Home),
+                "3" => Some(KeyCode::Delete),
+                "4" | "8" => Some(KeyCode::End),
+                "5" => Some(KeyCode::PageUp),
+                "6" => Some(KeyCode::PageDown),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(code) = code {
+            out.push(TermEvent::Key(KeyEvent { code, mods }));
+        }
+    }
+
+    fn handle_osc(&mut self, buf: &[u8], out: &mut Vec<TermEvent>) {
+        let s = String::from_utf8_lossy(buf);
+        if let Some(rest) = s.strip_prefix("52;") {
+            if let Some((_sel, b64)) = rest.split_once(';') {
+                if let Ok(bytes) = base64::decode(b64) {
+                    out.push(TermEvent::ClipboardRead(
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn decode_kitty_mods(m: u32) -> Modifiers {
+    let bits = m.saturating_sub(1);
+    Modifiers {
+        shift: bits & 1 != 0,
+        alt: bits & 2 != 0,
+        ctrl: bits & 4 != 0,
+        super_key: bits & 8 != 0,
+    }
+}
+
+fn parse_csi_mods(s: &str) -> Modifiers {
+    s.split(';')
+        .nth(1)
+        .and_then(|p| p.split(':').next())
+        .and_then(|p| p.parse::<u32>().ok())
+        .map(decode_kitty_mods)
+        .unwrap_or_default()
+}
+
+fn parse_kitty_key(s: &str) -> Option<KeyEvent> {
+    let mut parts = s.split(';');
+    let key_part = parts.next()?;
+    let mod_part = parts.next();
+
+    let mut key_subs = key_part.split(':');
+    let base_cp: u32 = key_subs.next()?.parse().ok()?;
+    let shifted_cp: Option<u32> = key_subs.next().and_then(|v| v.parse().ok());
+
+    let mut mods = Modifiers::default();
+    if let Some(mp) = mod_part {
+        let mut mp_subs = mp.split(':');
+        if let Some(m) = mp_subs.next().and_then(|v| v.parse::<u32>().ok()) {
+            mods = decode_kitty_mods(m);
+        }
+        // Ignore key release events (event_type == 3).
+        if mp_subs.next() == Some("3") {
+            return None;
+        }
+    }
+
+    let code = match base_cp {
+        27 => KeyCode::Esc,
+        13 => KeyCode::Enter,
+        9 => KeyCode::Tab,
+        127 => KeyCode::Backspace,
+        _ => {
+            let cp = if mods.shift && !mods.ctrl && !mods.alt {
+                shifted_cp.unwrap_or(base_cp)
+            } else {
+                base_cp
+            };
+            let mut ch = char::from_u32(cp)?;
+            if mods.shift
+                && !mods.ctrl
+                && !mods.alt
+                && shifted_cp.is_none()
+                && ch.is_ascii_lowercase()
+            {
+                ch = ch.to_ascii_uppercase();
+            }
+            KeyCode::Char(ch)
+        }
+    };
+    Some(KeyEvent { code, mods })
+}
+
+fn parse_sgr_mouse(s: &str, release: bool) -> Option<MouseEvent> {
+    let mut parts = s.split(';');
+    let cb: u16 = parts.next()?.parse().ok()?;
+    let x: u16 = parts.next()?.parse().ok()?;
+    let y: u16 = parts.next()?.parse().ok()?;
+    let mods = Modifiers {
+        shift: cb & 4 != 0,
+        alt: cb & 8 != 0,
+        ctrl: cb & 16 != 0,
+        super_key: false,
+    };
+    let kind = if cb & 64 != 0 {
+        if cb & 1 == 0 {
+            MouseKind::WheelUp
+        } else {
+            MouseKind::WheelDown
+        }
+    } else if cb & 32 != 0 {
+        MouseKind::Move
+    } else if release {
+        MouseKind::Up((cb & 3) as u8)
+    } else {
+        MouseKind::Down((cb & 3) as u8)
+    };
+    Some(MouseEvent { kind, x, y, mods })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kitty_kbd_and_lone_esc_timeout() {
+        let mut p = InputParser::new();
+        // Shift+Esc in Kitty protocol: CSI 27;2u
+        let evs = p.feed(b"\x1b[27;2u");
+        assert_eq!(
+            evs,
+            vec![TermEvent::Key(KeyEvent {
+                code: KeyCode::Esc,
+                mods: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            })]
+        );
+
+        // Lone Esc waits for flush_esc()
+        assert!(p.feed(b"\x1b").is_empty());
+        assert!(p.has_pending_esc());
+        assert_eq!(
+            p.flush_esc(),
+            Some(TermEvent::Key(KeyEvent {
+                code: KeyCode::Esc,
+                mods: Modifiers::default()
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_sgr_mouse_paste_and_osc52() {
+        let mut p = InputParser::new();
+        let evs = p.feed(b"\x1b[<0;12;5M\x1b[200~hello world\x1b[201~\x1b]52;c;aGk=\x1b\\");
+        assert_eq!(evs.len(), 3);
+        assert!(matches!(
+            evs[0],
+            TermEvent::Mouse(MouseEvent {
+                kind: MouseKind::Down(0),
+                x: 12,
+                y: 5,
+                ..
+            })
+        ));
+        assert_eq!(evs[1], TermEvent::Paste("hello world".to_string()));
+        assert_eq!(evs[2], TermEvent::ClipboardRead("hi".to_string()));
+    }
+}

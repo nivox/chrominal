@@ -43,7 +43,7 @@ fn fake_m1_renders_and_exits_cleanly() {
         );
     }
 
-    sess.send_str("q");
+    sess.send_str(":q\r");
     let status = sess.wait_for_exit(Duration::from_secs(5));
     assert!(status.success(), "expected clean exit, got {status:?}");
 }
@@ -82,7 +82,7 @@ fn real_m1_renders_and_exits_cleanly() {
         );
     }
 
-    sess.send_str("q");
+    sess.send_str(":q\r");
     let status = sess.wait_for_exit(Duration::from_secs(10));
     assert!(status.success(), "expected clean exit, got {status:?}");
 
@@ -122,7 +122,7 @@ fn fake_m2_local_and_ssh_transfer() {
         );
         assert!(vt.kitty_stats.image_uploads >= 1);
     }
-    local.send_str("q");
+    local.send_str(":q\r");
     assert!(local.wait_for_exit(Duration::from_secs(5)).success());
 
     // 2. Remote / SSH (t=d,f=24,o=z)
@@ -139,7 +139,7 @@ fn fake_m2_local_and_ssh_transfer() {
     );
     assert!(ssh.wait_for_image(Duration::from_secs(10)));
     ssh.dump_if_configured("m2_ssh");
-    ssh.send_str("q");
+    ssh.send_str(":q\r");
     assert!(ssh.wait_for_exit(Duration::from_secs(5)).success());
 }
 
@@ -157,7 +157,85 @@ fn real_m2_scroll_fixture_renders() {
     std::thread::sleep(Duration::from_millis(500));
     sess.dump_if_configured("m2_real_scroll");
 
-    sess.send_str("q");
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(10)).success());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(processes_matching(&marker).is_empty());
+}
+
+#[test]
+fn fake_m3_ui_modes_prompt_clipboard() {
+    let fake = fake_chrome_bin();
+    let fake_str = fake.to_str().unwrap();
+    let mut sess = PtySession::spawn(
+        &["--chrome", fake_str, "https://example.test"],
+        100,
+        30,
+        8,
+        16,
+        TermConfig::default(),
+    );
+
+    assert!(sess.wait_for_image(Duration::from_secs(10)));
+    assert!(
+        sess.wait_for_text("NORMAL", Duration::from_secs(5)),
+        "expected NORMAL badge, got:\n{}",
+        sess.text()
+    );
+    assert!(sess.text().contains("https://example.test"));
+    sess.dump_if_configured("m3_normal");
+
+    // Enter Insert mode, then Esc back to Normal.
+    sess.send_str("i");
+    assert!(sess.wait_for_text("INSERT", Duration::from_secs(5)));
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
+
+    // Enter Browser mode via Ctrl-], then exit via Ctrl-].
+    sess.send_bytes(&[0x1d]);
+    assert!(sess.wait_for_text("BROWSER", Duration::from_secs(5)));
+    sess.send_bytes(&[0x1d]);
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
+
+    // Yank URL via yy -> OSC 52 write.
+    sess.send_str("yy");
+    assert!(sess.wait_for(
+        |vt| vt
+            .osc52_writes
+            .iter()
+            .any(|w| w.contains("https://example.test")),
+        Duration::from_secs(5)
+    ));
+
+    // Toggle top bar via :topbar.
+    sess.send_str(":topbar\r");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!sess.text().contains("https://example.test"));
+
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn real_m3_bars_navigate_search_insert() {
+    if std::env::var("CHROMINAL_SMOKE").is_err() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let url = format!("{}/", server.base_url);
+    let mut sess = PtySession::spawn(&[&url], 100, 30, 8, 16, TermConfig::default());
+    let marker = sess.profile_marker.clone();
+
+    assert!(sess.wait_for_image(Duration::from_secs(20)));
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(10)));
+    assert!(sess.wait_for_text("Chrominal Home", Duration::from_secs(10)));
+    sess.dump_if_configured("m3_real_bars");
+
+    // Navigate to /second via :open
+    sess.send_str(&format!(":open {}/second\r", server.base_url));
+    assert!(sess.wait_for_text("Second Page", Duration::from_secs(10)));
+
+    sess.send_str(":q\r");
     assert!(sess.wait_for_exit(Duration::from_secs(10)).success());
     std::thread::sleep(Duration::from_millis(300));
     assert!(processes_matching(&marker).is_empty());

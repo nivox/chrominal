@@ -2,23 +2,91 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::Terminal;
 use serde_json::{json, Value};
 
 use crate::base64;
 use crate::cli::CliArgs;
 use crate::engine::cdp::{self, FrameDecoder};
 use crate::engine::chrome::{self, ChromeProcess, WindowTracker};
+use crate::input::keymap::{self, Action, NormalKeymap};
+use crate::input::mode::{Mode, Overlay};
 use crate::profile;
 use crate::term::graphics::{self, TempFrameDir};
+use crate::term::input::{InputParser, KeyCode, KeyEvent, MouseEvent, MouseKind, TermEvent};
 use crate::term::layers::Layers;
 use crate::term::size::TermSize;
 use crate::term::tty::{self, RawTty, WriterThread};
+use crate::ui::backend::AnsiBackend;
+use crate::ui::bars::{self, BottomBarInfo, TopBarInfo};
+use crate::ui::prompt::{PromptKind, PromptState};
 
 enum AppEvent {
-    InputBytes(Vec<u8>),
+    Term(TermEvent),
     Cdp(Value),
     CdpClosed,
     WriterIdle,
+}
+
+struct AppState {
+    mode: Mode,
+    overlay: Overlay,
+    keymap: NormalKeymap,
+    show_top_bar: bool,
+    title: String,
+    url: String,
+    loading: bool,
+    spinner_tick: usize,
+    zoom_pct: u16,
+    scroll_pct: u8,
+    status_notice: Option<(String, Instant)>,
+    last_search: String,
+    last_yank: Option<String>,
+    pending_clip_open: Option<(bool /* new_tab */, Instant)>,
+    ui_dirty: bool,
+    quit: bool,
+}
+
+impl AppState {
+    fn new(show_top_bar: bool, initial_url: &str) -> Self {
+        Self {
+            mode: Mode::Normal,
+            overlay: Overlay::None,
+            keymap: NormalKeymap::default(),
+            show_top_bar,
+            title: String::new(),
+            url: initial_url.to_string(),
+            loading: true,
+            spinner_tick: 0,
+            zoom_pct: 100,
+            scroll_pct: 0,
+            status_notice: None,
+            last_search: String::new(),
+            last_yank: None,
+            pending_clip_open: None,
+            ui_dirty: true,
+            quit: false,
+        }
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>) {
+        self.status_notice = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+        self.ui_dirty = true;
+    }
+
+    fn row_offset(&self) -> u16 {
+        if self.show_top_bar {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn viewport_rows(&self, total_rows: u16) -> u16 {
+        let chrome_rows = 1 + self.row_offset();
+        total_rows.saturating_sub(chrome_rows).max(1)
+    }
 }
 
 pub fn run(args: CliArgs) -> Result<(), String> {
@@ -34,83 +102,47 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         .enter_alt_screen()
         .map_err(|e| format!("failed to enter alt screen: {e}"))?;
 
-    let (mut chrome, mut cdp_reader) = ChromeProcess::spawn(&chrome_bin, &profile_dir, args.scale)?;
+    let (mut chrome, cdp_reader) = ChromeProcess::spawn(&chrome_bin, &profile_dir, args.scale)?;
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
+    spawn_cdp_reader(cdp_reader, tx.clone());
+    spawn_input_reader(tx.clone());
 
-    // Thread 2: CDP reader
-    let cdp_tx = tx.clone();
-    thread::spawn(move || {
-        let mut decoder = FrameDecoder::default();
-        let mut buf = [0u8; 65536];
-        loop {
-            match cdp::read_next_chunk(&mut cdp_reader, &mut buf) {
-                Ok(0) | Err(_) => {
-                    let _ = cdp_tx.send(AppEvent::CdpClosed);
-                    break;
-                }
-                Ok(n) => {
-                    for val in decoder.push(&buf[..n]).into_iter().flatten() {
-                        if cdp_tx.send(AppEvent::Cdp(val)).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    // Thread 3: Input reader
-    let input_tx = tx.clone();
-    thread::spawn(move || {
-        let mut buf = [0u8; 256];
-        loop {
-            let mut pfd = libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
-            if rc > 0 {
-                let n = unsafe {
-                    libc::read(libc::STDIN_FILENO, buf.as_mut_ptr() as *mut _, buf.len())
-                };
-                if n <= 0 {
-                    break;
-                }
-                if input_tx
-                    .send(AppEvent::InputBytes(buf[..n as usize].to_vec()))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        }
-    });
-
-    // Thread 4: Background PTY writer
     let writer_tx = tx;
     let writer = WriterThread::spawn(Some(Box::new(move || {
         let _ = writer_tx.send(AppEvent::WriterIdle);
     })));
 
+    let backend = AnsiBackend::new(
+        term_size.cols,
+        term_size.rows,
+        term_size.width_px,
+        term_size.height_px,
+    );
+    let mut terminal = Terminal::new(backend).map_err(|e| format!("ratatui init: {e}"))?;
+
     let force_whole = args.whole_frame || caps.force_whole_frame;
     let mut layers = Layers::new();
     let mut window_tracker = WindowTracker::new(cfg!(target_os = "macos"));
+    let mut state = AppState::new(!args.no_top_bar, &args.url);
+
+    let version_id = chrome.send("Browser.getVersion", json!({}), None)?;
     let get_targets_id = chrome.send("Target.getTargets", json!({}), None)?;
     let mut attach_id: Option<u64> = None;
     let mut session_id: Option<String> = None;
+    let mut user_agent: Option<String> = None;
+
     let mut last_activity = Instant::now();
     let mut last_ack = Instant::now() - Duration::from_secs(1);
     let mut last_resize_poll = Instant::now();
+    let mut last_spinner = Instant::now();
     let mut focused = true;
 
     loop {
-        if tty::exit_requested() {
+        if tty::exit_requested() || state.quit {
             break;
         }
 
-        // Collect first event, then drain all queued events for burst coalescing.
         let mut batch = Vec::new();
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(ev) => {
@@ -124,20 +156,56 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         }
 
         let mut newest_frame: Option<String> = None;
-        let mut quit = false;
+        let mut extra_out = Vec::new();
+        let mut last_mouse_move: Option<MouseEvent> = None;
+        let mut wheel_delta: i32 = 0;
 
         for ev in batch {
             match ev {
-                AppEvent::InputBytes(bytes) => {
+                AppEvent::Term(tev) => {
                     last_activity = Instant::now();
-                    if bytes.windows(3).any(|w| w == b"\x1b[I") {
-                        focused = true;
-                    }
-                    if bytes.windows(3).any(|w| w == b"\x1b[O") {
-                        focused = false;
-                    }
-                    if bytes.contains(&b'q') || bytes.contains(&3) {
-                        quit = true;
+                    match tev {
+                        TermEvent::Focus(f) => focused = f,
+                        TermEvent::ClipboardRead(text) => {
+                            if let Some((new_tab, _)) = state.pending_clip_open.take() {
+                                let url = keymap::normalize_url(&text);
+                                navigate_url(&mut chrome, session_id.as_deref(), &url, new_tab);
+                                state.url = url;
+                                state.ui_dirty = true;
+                            }
+                        }
+                        TermEvent::Paste(text) => {
+                            handle_paste(&mut state, &mut chrome, session_id.as_deref(), &text);
+                        }
+                        TermEvent::Mouse(m) => match m.kind {
+                            MouseKind::Move => last_mouse_move = Some(m),
+                            MouseKind::WheelUp => wheel_delta -= 120,
+                            MouseKind::WheelDown => wheel_delta += 120,
+                            _ => {
+                                if let Some(sid) = session_id.as_deref() {
+                                    dispatch_mouse(
+                                        &mut chrome,
+                                        sid,
+                                        &m,
+                                        term_size,
+                                        state.row_offset(),
+                                    );
+                                }
+                            }
+                        },
+                        TermEvent::Key(key) => {
+                            handle_key(
+                                &mut state,
+                                &key,
+                                &mut chrome,
+                                session_id.as_deref(),
+                                term_size,
+                                args.scale,
+                                &mut window_tracker,
+                                &mut layers,
+                                &mut extra_out,
+                            );
+                        }
                     }
                 }
                 AppEvent::CdpClosed => {
@@ -145,13 +213,22 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         writer.shutdown();
                         return Err("Chrome startup timed out".to_string());
                     }
-                    quit = true;
+                    state.quit = true;
                 }
                 AppEvent::WriterIdle => {}
                 AppEvent::Cdp(msg) => {
                     chrome.disarm_watchdog();
                     if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
-                        if id == get_targets_id {
+                        if id == version_id {
+                            if let Some(ua) =
+                                msg.pointer("/result/userAgent").and_then(|v| v.as_str())
+                            {
+                                user_agent = Some(ua.to_string());
+                                if let Some(sid) = session_id.as_deref() {
+                                    let _ = chrome.apply_user_agent_override(sid, ua);
+                                }
+                            }
+                        } else if id == get_targets_id {
                             if let Some(tid) = first_page_target(&msg) {
                                 attach_id = Some(chrome.send(
                                     "Target.attachToTarget",
@@ -174,8 +251,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                     &mut chrome,
                                     sid,
                                     term_size,
+                                    state.viewport_rows(term_size.rows),
                                     args.scale,
                                     &args.url,
+                                    user_agent.as_deref(),
                                     &mut window_tracker,
                                 )?;
                             } else if let Some(tid) =
@@ -188,45 +267,167 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                 )?);
                             }
                         }
-                    } else if msg.get("method").and_then(|v| v.as_str())
-                        == Some("Page.screencastFrame")
-                    {
-                        if let Some(frame_id) =
-                            msg.pointer("/params/sessionId").and_then(|v| v.as_i64())
-                        {
-                            chrome.ack_queue.push_back(frame_id);
+                    } else if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+                        match method {
+                            "Page.screencastFrame" => {
+                                if let Some(frame_id) =
+                                    msg.pointer("/params/sessionId").and_then(|v| v.as_i64())
+                                {
+                                    chrome.ack_queue.push_back(frame_id);
+                                }
+                                if let Some(data_b64) =
+                                    msg.pointer("/params/data").and_then(|v| v.as_str())
+                                {
+                                    newest_frame = Some(data_b64.to_string());
+                                }
+                            }
+                            "Page.frameNavigated" => {
+                                if msg.pointer("/params/frame/parentId").is_none() {
+                                    if let Some(u) =
+                                        msg.pointer("/params/frame/url").and_then(|v| v.as_str())
+                                    {
+                                        state.url = u.to_string();
+                                        state.ui_dirty = true;
+                                    }
+                                }
+                            }
+                            "Page.loadEventFired" => {
+                                state.loading = false;
+                                state.ui_dirty = true;
+                                if let Some(sid) = session_id.as_deref() {
+                                    let _ = chrome.send(
+                                        "Runtime.evaluate",
+                                        json!({ "expression": "document.title", "returnByValue": true }),
+                                        Some(sid),
+                                    );
+                                }
+                            }
+                            "Runtime.bindingCalled" => {
+                                let name = msg
+                                    .pointer("/params/name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let payload = msg
+                                    .pointer("/params/payload")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if name == "__chrominal_copy" && !payload.is_empty() {
+                                    emit_osc52(&mut extra_out, payload);
+                                    state.last_yank = Some(payload.to_string());
+                                    state.set_notice("Copied");
+                                } else if name == "__chrominal_focus" && state.mode != Mode::Browser
+                                {
+                                    let editable = payload == "1";
+                                    if editable && state.mode == Mode::Normal {
+                                        state.mode = Mode::Insert;
+                                        state.ui_dirty = true;
+                                    } else if !editable && state.mode == Mode::Insert {
+                                        state.mode = Mode::Normal;
+                                        state.ui_dirty = true;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        if let Some(data_b64) = msg.pointer("/params/data").and_then(|v| v.as_str())
-                        {
-                            newest_frame = Some(data_b64.to_string());
+                    }
+                    // Capture document.title from Runtime.evaluate replies.
+                    if let Some(title) =
+                        msg.pointer("/result/result/value").and_then(|v| v.as_str())
+                    {
+                        if !title.is_empty() && title != state.title {
+                            state.title = title.to_string();
+                            state.ui_dirty = true;
                         }
                     }
                 }
             }
         }
 
-        if quit {
+        if state.quit {
             break;
         }
 
-        // Render only the newest coalesced screencast frame.
-        if let Some(data_b64) = newest_frame {
-            render_frame(
-                &data_b64,
-                term_size,
-                force_whole,
-                &mut layers,
-                &mut temp_dir,
-                &writer,
-            );
-        } else {
-            let mut out = Vec::new();
-            if layers.maybe_idle_flatten(0, &mut temp_dir, &mut out) && !out.is_empty() {
-                writer.submit(out);
+        // Apply coalesced mouse move / wheel.
+        if let Some(sid) = session_id.as_deref() {
+            if let Some(m) = last_mouse_move {
+                dispatch_mouse(&mut chrome, sid, &m, term_size, state.row_offset());
+            }
+            if wheel_delta != 0 {
+                let _ = chrome.send(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseWheel",
+                        "x": 100,
+                        "y": 100,
+                        "deltaX": 0,
+                        "deltaY": wheel_delta,
+                    }),
+                    Some(sid),
+                );
             }
         }
 
-        // Adaptive ack pacing: immediate when active, 100 ms idle, 500 ms unfocused.
+        // Pending clipboard open timeout -> fallback to last in-process yank.
+        if let Some((new_tab, deadline)) = state.pending_clip_open {
+            if Instant::now() >= deadline {
+                state.pending_clip_open = None;
+                if let Some(yanked) = state.last_yank.clone() {
+                    let url = keymap::normalize_url(&yanked);
+                    navigate_url(&mut chrome, session_id.as_deref(), &url, new_tab);
+                    state.url = url;
+                    state.ui_dirty = true;
+                } else {
+                    state.set_notice("Clipboard unavailable");
+                }
+            }
+        }
+
+        // Expire transient status notice.
+        if let Some((_, until)) = &state.status_notice {
+            if Instant::now() >= *until {
+                state.status_notice = None;
+                state.ui_dirty = true;
+            }
+        }
+
+        // Loading spinner tick.
+        if state.loading && last_spinner.elapsed() >= Duration::from_millis(120) {
+            last_spinner = Instant::now();
+            state.spinner_tick = state.spinner_tick.wrapping_add(1);
+            state.ui_dirty = true;
+        }
+
+        // Build atomic frame: Kitty graphics first, then ratatui UI diff.
+        let mut frame_buf = extra_out;
+        let row_offset = state.row_offset();
+        let vp_rows = state.viewport_rows(term_size.rows);
+
+        if let Some(data_b64) = newest_frame {
+            render_page_frame(
+                &data_b64,
+                term_size,
+                row_offset,
+                vp_rows,
+                force_whole,
+                &mut layers,
+                &mut temp_dir,
+                &mut frame_buf,
+            );
+        } else {
+            layers.maybe_idle_flatten(row_offset, &mut temp_dir, &mut frame_buf);
+        }
+
+        if state.ui_dirty {
+            draw_ui(&mut terminal, &state);
+            frame_buf.extend_from_slice(&terminal.backend_mut().take_bytes());
+            state.ui_dirty = false;
+        }
+
+        if !frame_buf.is_empty() {
+            writer.submit(frame_buf);
+        }
+
+        // Adaptive ack pacing.
         if let Some(sid) = session_id.as_deref() {
             let ack_interval = if !focused {
                 Duration::from_millis(500)
@@ -241,14 +442,22 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             }
         }
 
-        // Resize polling (SIGWINCH or 100 ms poll).
+        // Resize polling.
         if tty::take_resized() || last_resize_poll.elapsed() >= Duration::from_millis(100) {
             last_resize_poll = Instant::now();
             if let Ok(new_size) = TermSize::query() {
                 if new_size != term_size {
                     term_size = new_size;
+                    terminal.backend_mut().resize(
+                        term_size.cols,
+                        term_size.rows,
+                        term_size.width_px,
+                        term_size.height_px,
+                    );
+                    let _ = terminal.autoresize();
                     let mut out = Vec::new();
                     layers.reset(&mut out);
+                    state.ui_dirty = true;
                     if !out.is_empty() {
                         writer.submit(out);
                     }
@@ -257,6 +466,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                             &mut chrome,
                             sid,
                             term_size,
+                            state.viewport_rows(term_size.rows),
                             args.scale,
                             &mut window_tracker,
                         );
@@ -272,28 +482,507 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn render_frame(
+fn spawn_cdp_reader(mut cdp_reader: std::fs::File, tx: mpsc::Sender<AppEvent>) {
+    thread::spawn(move || {
+        let mut decoder = FrameDecoder::default();
+        let mut buf = [0u8; 65536];
+        loop {
+            match cdp::read_next_chunk(&mut cdp_reader, &mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(AppEvent::CdpClosed);
+                    break;
+                }
+                Ok(n) => {
+                    for val in decoder.push(&buf[..n]).into_iter().flatten() {
+                        if tx.send(AppEvent::Cdp(val)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_input_reader(tx: mpsc::Sender<AppEvent>) {
+    thread::spawn(move || {
+        let mut parser = InputParser::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let timeout = if parser.has_pending_esc() { 20 } else { 50 };
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+            if rc > 0 {
+                let n = unsafe {
+                    libc::read(libc::STDIN_FILENO, buf.as_mut_ptr() as *mut _, buf.len())
+                };
+                if n <= 0 {
+                    break;
+                }
+                for ev in parser.feed(&buf[..n as usize]) {
+                    if tx.send(AppEvent::Term(ev)).is_err() {
+                        return;
+                    }
+                }
+            } else if rc == 0 {
+                if let Some(ev) = parser.flush_esc() {
+                    if tx.send(AppEvent::Term(ev)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeProcess,
+    session_id: Option<&str>,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    // Active prompt overlay intercepts all keys.
+    if let Overlay::Prompt(_) = state.overlay {
+        handle_prompt_key(
+            state, key, chrome, session_id, term_size, scale, wt, layers, extra_out,
+        );
+        return;
+    }
+
+    match state.mode {
+        Mode::Browser => {
+            if (key.code == KeyCode::Esc && key.mods.shift)
+                || (key.code == KeyCode::Char(']') && key.mods.ctrl)
+            {
+                state.mode = Mode::Normal;
+                state.ui_dirty = true;
+                return;
+            }
+            if let Some(sid) = session_id {
+                let _ = chrome.dispatch_key_event(sid, key);
+            }
+        }
+        Mode::Insert => {
+            if key.code == KeyCode::Esc && !key.mods.shift && !key.mods.ctrl {
+                state.mode = Mode::Normal;
+                state.ui_dirty = true;
+                if let Some(sid) = session_id {
+                    let _ = chrome.send(
+                        "Runtime.evaluate",
+                        json!({ "expression": "document.activeElement && document.activeElement.blur()" }),
+                        Some(sid),
+                    );
+                }
+                return;
+            }
+            if let Some(sid) = session_id {
+                let _ = chrome.dispatch_key_event(sid, key);
+            }
+        }
+        Mode::Normal | Mode::Visual | Mode::Hints => {
+            let action = state.keymap.handle_key(key);
+            state.ui_dirty = true;
+            dispatch_action(state, action, chrome, session_id, term_size, extra_out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_prompt_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeProcess,
+    session_id: Option<&str>,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    let Overlay::Prompt(ref mut prompt) = state.overlay else {
+        return;
+    };
+    state.ui_dirty = true;
+
+    match (&key.code, key.mods.ctrl) {
+        (KeyCode::Esc, _) => {
+            state.overlay = Overlay::None;
+        }
+        (KeyCode::Enter, _) => {
+            let kind = prompt.kind;
+            let text = prompt.text.clone();
+            state.overlay = Overlay::None;
+            submit_prompt(
+                state, kind, &text, chrome, session_id, term_size, scale, wt, layers, extra_out,
+            );
+        }
+        (KeyCode::Backspace, _) => prompt.backspace(),
+        (KeyCode::Delete, _) => prompt.delete(),
+        (KeyCode::Left, _) => prompt.move_left(),
+        (KeyCode::Right, _) => prompt.move_right(),
+        (KeyCode::Home, _) => prompt.move_home(),
+        (KeyCode::End, _) => prompt.move_end(),
+        (KeyCode::Char('a'), true) => prompt.move_home(),
+        (KeyCode::Char('e'), true) => prompt.move_end(),
+        (KeyCode::Char('u'), true) => prompt.kill_to_start(),
+        (KeyCode::Char('w'), true) => prompt.delete_word_back(),
+        (KeyCode::Char('c'), true) => state.overlay = Overlay::None,
+        (KeyCode::Char(ch), false) if !key.mods.alt => prompt.insert_char(*ch),
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_prompt(
+    state: &mut AppState,
+    kind: PromptKind,
+    text: &str,
+    chrome: &mut ChromeProcess,
+    session_id: Option<&str>,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    match kind {
+        PromptKind::OpenCurrent => {
+            let url = keymap::normalize_url(text);
+            navigate_url(chrome, session_id, &url, false);
+            state.url = url;
+            state.loading = true;
+        }
+        PromptKind::OpenNewTab => {
+            let url = keymap::normalize_url(text);
+            navigate_url(chrome, session_id, &url, true);
+        }
+        PromptKind::FindForward | PromptKind::FindBackward => {
+            if !text.is_empty() {
+                state.last_search = text.to_string();
+                let backward = kind == PromptKind::FindBackward;
+                run_window_find(chrome, session_id, text, backward);
+            }
+        }
+        PromptKind::Command => {
+            let mut parts = text.trim().splitn(2, char::is_whitespace);
+            let cmd = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("").trim();
+            match cmd {
+                "q" | "quit" => state.quit = true,
+                "open" | "o" if !arg.is_empty() => {
+                    let url = keymap::normalize_url(arg);
+                    navigate_url(chrome, session_id, &url, false);
+                    state.url = url;
+                    state.loading = true;
+                }
+                "tabnew" | "t" => {
+                    let url = if arg.is_empty() {
+                        "about:blank".to_string()
+                    } else {
+                        keymap::normalize_url(arg)
+                    };
+                    navigate_url(chrome, session_id, &url, true);
+                }
+                "reload" | "r" => {
+                    if let Some(sid) = session_id {
+                        let _ = chrome.send("Page.reload", json!({}), Some(sid));
+                    }
+                }
+                "topbar" => {
+                    state.show_top_bar = !state.show_top_bar;
+                    layers.reset(extra_out);
+                    if let Some(sid) = session_id {
+                        let _ = resize_viewport(
+                            chrome,
+                            sid,
+                            term_size,
+                            state.viewport_rows(term_size.rows),
+                            scale,
+                            wt,
+                        );
+                    }
+                }
+                "help" => state.set_notice("Keys: hjkl o/O / ? :q i Ctrl-] yy"),
+                "" => {}
+                other => state.set_notice(format!("Unknown command: :{other}")),
+            }
+        }
+    }
+}
+
+fn dispatch_action(
+    state: &mut AppState,
+    action: Action,
+    chrome: &mut ChromeProcess,
+    session_id: Option<&str>,
+    term_size: TermSize,
+    extra_out: &mut Vec<u8>,
+) {
+    match action {
+        Action::None | Action::ForwardKeyToChrome(_) => {}
+        Action::Quit => state.quit = true,
+        Action::Scroll { dx, dy } => {
+            if let Some(sid) = session_id {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": format!("window.scrollBy({dx}, {dy})") }),
+                    Some(sid),
+                );
+            }
+        }
+        Action::ScrollHalfPage { down } => {
+            if let Some(sid) = session_id {
+                let half = (term_size.height_px as i32 / 2).max(100);
+                let dy = if down { half } else { -half };
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": format!("window.scrollBy(0, {dy})") }),
+                    Some(sid),
+                );
+            }
+        }
+        Action::ScrollTop => {
+            if let Some(sid) = session_id {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "window.scrollTo(0, 0)" }),
+                    Some(sid),
+                );
+            }
+        }
+        Action::ScrollBottom => {
+            if let Some(sid) = session_id {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "window.scrollTo(0, document.documentElement.scrollHeight)" }),
+                    Some(sid),
+                );
+            }
+        }
+        Action::HistoryBack => {
+            if let Some(sid) = session_id {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "history.back()" }),
+                    Some(sid),
+                );
+            }
+        }
+        Action::HistoryForward => {
+            if let Some(sid) = session_id {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "history.forward()" }),
+                    Some(sid),
+                );
+            }
+        }
+        Action::Reload { bypass_cache } => {
+            if let Some(sid) = session_id {
+                let _ = chrome.send(
+                    "Page.reload",
+                    json!({ "ignoreCache": bypass_cache }),
+                    Some(sid),
+                );
+                state.loading = true;
+            }
+        }
+        Action::OpenPrompt(kind) => {
+            state.overlay = Overlay::Prompt(PromptState::new(kind, ""));
+        }
+        Action::FindNext { backward } => {
+            if !state.last_search.is_empty() {
+                let q = state.last_search.clone();
+                run_window_find(chrome, session_id, &q, backward);
+            }
+        }
+        Action::YankUrl => {
+            emit_osc52(extra_out, &state.url);
+            state.last_yank = Some(state.url.clone());
+            state.set_notice("Copied URL");
+        }
+        Action::OpenClipboard { new_tab } => {
+            extra_out.extend_from_slice(b"\x1b]52;c;?\x1b\\");
+            state.pending_clip_open = Some((new_tab, Instant::now() + Duration::from_millis(250)));
+        }
+        Action::EnterInsert => state.mode = Mode::Insert,
+        Action::EnterBrowser => state.mode = Mode::Browser,
+        Action::ExitToNormal { .. } => state.mode = Mode::Normal,
+        _ => {}
+    }
+}
+
+fn handle_paste(
+    state: &mut AppState,
+    chrome: &mut ChromeProcess,
+    session_id: Option<&str>,
+    text: &str,
+) {
+    if let Overlay::Prompt(ref mut prompt) = state.overlay {
+        prompt.insert_str(text);
+        state.ui_dirty = true;
+        return;
+    }
+    if matches!(state.mode, Mode::Insert | Mode::Browser) {
+        if let Some(sid) = session_id {
+            let _ = chrome.send("Input.insertText", json!({ "text": text }), Some(sid));
+        }
+    }
+}
+
+fn navigate_url(chrome: &mut ChromeProcess, session_id: Option<&str>, url: &str, new_tab: bool) {
+    if new_tab {
+        let _ = chrome.send("Target.createTarget", json!({ "url": url }), None);
+    } else if let Some(sid) = session_id {
+        let _ = chrome.send("Page.navigate", json!({ "url": url }), Some(sid));
+    }
+}
+
+fn run_window_find(
+    chrome: &mut ChromeProcess,
+    session_id: Option<&str>,
+    query: &str,
+    backward: bool,
+) {
+    if let Some(sid) = session_id {
+        let escaped = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+        let expr = format!("window.find({escaped}, false, {backward}, true)");
+        let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
+    }
+}
+
+fn emit_osc52(out: &mut Vec<u8>, text: &str) {
+    let b64 = base64::encode(text.as_bytes());
+    out.extend_from_slice(format!("\x1b]52;c;{b64}\x1b\\").as_bytes());
+}
+
+fn dispatch_mouse(
+    chrome: &mut ChromeProcess,
+    sid: &str,
+    m: &MouseEvent,
+    term_size: TermSize,
+    row_offset: u16,
+) {
+    let (cw, ch) = term_size.cell_px();
+    let x = (m.x.saturating_sub(1) as i32) * (cw as i32);
+    let y = (m.y.saturating_sub(1 + row_offset) as i32).max(0) * (ch as i32);
+    let (kind, button, click_count) = match m.kind {
+        MouseKind::Down(b) => ("mousePressed", mouse_button(b), 1),
+        MouseKind::Up(b) => ("mouseReleased", mouse_button(b), 1),
+        MouseKind::Move => ("mouseMoved", "none", 0),
+        _ => return,
+    };
+    let _ = chrome.send(
+        "Input.dispatchMouseEvent",
+        json!({
+            "type": kind,
+            "x": x,
+            "y": y,
+            "button": button,
+            "clickCount": click_count,
+        }),
+        Some(sid),
+    );
+}
+
+fn mouse_button(b: u8) -> &'static str {
+    match b {
+        1 => "middle",
+        2 => "right",
+        _ => "left",
+    }
+}
+
+fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
+    let prompt_ref = match &state.overlay {
+        Overlay::Prompt(p) => Some(p),
+        Overlay::None => None,
+    };
+    let right_info = if let Some((ref msg, _)) = state.status_notice {
+        msg.clone()
+    } else {
+        format!("{}%", state.scroll_pct)
+    };
+    let pending = state.keymap.pending_display();
+
+    let _ = terminal.draw(|frame| {
+        let area = frame.area();
+        let top_h = if state.show_top_bar { 1 } else { 0 };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(top_h),
+                Constraint::Min(0),
+                Constraint::Length(1),
+            ])
+            .split(area);
+
+        if state.show_top_bar {
+            bars::render_top_bar(
+                frame,
+                chunks[0],
+                &TopBarInfo {
+                    title: &state.title,
+                    url: &state.url,
+                    loading: state.loading,
+                    spinner_tick: state.spinner_tick,
+                    zoom_pct: state.zoom_pct,
+                    tab_index: 0,
+                    tab_count: 1,
+                },
+            );
+        }
+
+        // Leave chunks[1] untouched (Color::Reset) so Kitty page pixels show through.
+        let _: Rect = chunks[1];
+
+        bars::render_bottom_bar(
+            frame,
+            chunks[2],
+            &BottomBarInfo {
+                mode: state.mode,
+                pending_keys: &pending,
+                prompt: prompt_ref,
+                right_info: &right_info,
+            },
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_page_frame(
     data_b64: &str,
     term_size: TermSize,
+    row_offset: u16,
+    vp_rows: u16,
     force_whole: bool,
     layers: &mut Layers,
     temp_dir: &mut Option<TempFrameDir>,
-    writer: &WriterThread,
+    out: &mut Vec<u8>,
 ) {
     let Ok(png_bytes) = base64::decode(data_b64) else {
         return;
     };
     if force_whole {
-        let seq = graphics::encode_whole_png_frame(
+        out.extend_from_slice(&graphics::encode_whole_png_frame(
             &png_bytes,
             1,
             1,
             0,
-            0,
+            row_offset,
             term_size.cols,
-            term_size.rows,
-        );
-        writer.submit(seq);
+            vp_rows,
+        ));
         return;
     }
     let Ok((w, h, rgba)) = graphics::decode_png_rgba(&png_bytes) else {
@@ -302,13 +991,9 @@ fn render_frame(
     let rgb = graphics::rgba_to_rgb(&rgba);
     let (cw, cropped) = WindowTracker::crop_rgb_if_clamped(&rgb, w, h, term_size.width_px as u32);
     let (cell_w, cell_h) = term_size.cell_px();
-    let mut out = Vec::new();
     layers.update(
-        &cropped, cw, h, cell_w, cell_h, 0, false, temp_dir, &mut out,
+        &cropped, cw, h, cell_w, cell_h, row_offset, false, temp_dir, out,
     );
-    if !out.is_empty() {
-        writer.submit(out);
-    }
 }
 
 fn first_page_target(msg: &Value) -> Option<&str> {
@@ -319,16 +1004,23 @@ fn first_page_target(msg: &Value) -> Option<&str> {
         .and_then(|t| t.get("targetId").and_then(|v| v.as_str()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_page_session(
     chrome: &mut ChromeProcess,
     sid: &str,
     term_size: TermSize,
+    vp_rows: u16,
     scale: f64,
     url: &str,
+    user_agent: Option<&str>,
     wt: &mut WindowTracker,
 ) -> Result<(), String> {
     chrome.send("Page.enable", json!({}), Some(sid))?;
-    resize_viewport(chrome, sid, term_size, scale, wt)?;
+    chrome.install_page_hooks(sid)?;
+    if let Some(ua) = user_agent {
+        let _ = chrome.apply_user_agent_override(sid, ua);
+    }
+    resize_viewport(chrome, sid, term_size, vp_rows, scale, wt)?;
     chrome.send("Page.navigate", json!({ "url": url }), Some(sid))?;
     Ok(())
 }
@@ -337,11 +1029,14 @@ fn resize_viewport(
     chrome: &mut ChromeProcess,
     sid: &str,
     term_size: TermSize,
+    vp_rows: u16,
     scale: f64,
     wt: &mut WindowTracker,
 ) -> Result<(), String> {
+    let (_, cell_h) = term_size.cell_px();
+    let vp_height_px = (vp_rows as u32) * (cell_h as u32);
     let css_w = ((term_size.width_px as f64) / scale).round().max(1.0) as u32;
-    let css_h = ((term_size.height_px as f64) / scale).round().max(1.0) as u32;
+    let css_h = ((vp_height_px as f64) / scale).round().max(1.0) as u32;
     let _ = wt.desired_window_bounds((css_w, css_h));
     chrome.send(
         "Emulation.setDeviceMetricsOverride",

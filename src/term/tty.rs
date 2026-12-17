@@ -92,7 +92,11 @@ impl RawTty {
 
     pub fn enter_alt_screen(&mut self) -> io::Result<()> {
         let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[2J\x1b[H")?;
+        // Alt screen, hide cursor, focus 1004, SGR mouse 1006 + pixel 1016,
+        // bracketed paste 2004, Kitty keyboard protocol level 1.
+        out.write_all(
+            b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000;1006;1016h\x1b[?2004h\x1b[>1u\x1b[2J\x1b[H",
+        )?;
         out.flush()?;
         self.in_alt_screen = true;
         Ok(())
@@ -103,7 +107,9 @@ impl Drop for RawTty {
     fn drop(&mut self) {
         if self.in_alt_screen {
             let mut out = io::stdout().lock();
-            let _ = out.write_all(b"\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[?1004l\x1b[?25h\x1b[?1049l");
+            let _ = out.write_all(
+                b"\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[<u\x1b[?2004l\x1b[?1000;1006;1016l\x1b[?1004l\x1b[?25h\x1b[?1049l",
+            );
             let _ = out.flush();
         }
         unsafe {

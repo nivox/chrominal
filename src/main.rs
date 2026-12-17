@@ -2,8 +2,10 @@ mod app;
 mod base64;
 mod cli;
 mod engine;
+mod input;
 mod profile;
 mod term;
+mod ui;
 
 fn main() {
     let args = match cli::parse_env() {

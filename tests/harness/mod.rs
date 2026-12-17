@@ -162,6 +162,34 @@ impl PtySession {
         self.wait_for(|vt| !vt.placements.is_empty(), timeout)
     }
 
+    pub fn wait_for_text(&self, needle: &str, timeout: Duration) -> bool {
+        self.wait_for(|vt| vt.to_text().contains(needle), timeout)
+    }
+
+    pub fn text(&self) -> String {
+        let (lock, _) = &*self.term;
+        lock.lock().unwrap().to_text()
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
+        {
+            let (lock, _) = &*self.term;
+            let mut vt = lock.lock().unwrap();
+            vt.resize(cols, rows, cell_w, cell_h);
+        }
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: cols * cell_w,
+            ws_ypixel: rows * cell_h,
+        };
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::ioctl(self.master_write.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGWINCH);
+        }
+    }
+
     pub fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
         let deadline = Instant::now() + timeout;
         loop {
@@ -217,13 +245,24 @@ fn open_pty(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> (RawFd, RawFd) {
         assert!(master >= 0, "posix_openpt failed");
         assert_eq!(libc::grantpt(master), 0, "grantpt failed");
         assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
-        let mut name_buf = [0 as libc::c_char; 128];
-        assert_eq!(
-            libc::ptsname_r(master, name_buf.as_mut_ptr(), name_buf.len()),
-            0,
-            "ptsname_r failed"
-        );
-        let name = CStr::from_ptr(name_buf.as_ptr());
+        #[cfg(target_os = "linux")]
+        let name = {
+            let mut name_buf = [0 as libc::c_char; 128];
+            assert_eq!(
+                libc::ptsname_r(master, name_buf.as_mut_ptr(), name_buf.len()),
+                0,
+                "ptsname_r failed"
+            );
+            CStr::from_ptr(name_buf.as_ptr()).to_owned()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let name = {
+            static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+            let _g = PTSNAME_LOCK.lock().unwrap();
+            let ptr = libc::ptsname(master);
+            assert!(!ptr.is_null(), "ptsname failed");
+            CStr::from_ptr(ptr).to_owned()
+        };
         let slave = libc::open(
             name.as_ptr(),
             libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
