@@ -1,0 +1,235 @@
+#![allow(dead_code)]
+
+pub mod http;
+pub mod render;
+pub mod vterm;
+
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use vterm::{TermConfig, VirtualTerm};
+
+pub const CHROMINAL_BIN: &str = env!("CARGO_BIN_EXE_chrominal");
+
+static BUILD_FAKE_CHROME: Once = Once::new();
+
+pub fn fake_chrome_bin() -> PathBuf {
+    BUILD_FAKE_CHROME.call_once(|| {
+        let status = Command::new("cargo")
+            .args(["build", "--offline", "--quiet", "--example", "fake_chrome"])
+            .status()
+            .expect("build fake_chrome example");
+        assert!(status.success(), "failed to build fake_chrome example");
+    });
+    let bin = Path::new(CHROMINAL_BIN);
+    bin.parent().unwrap().join("examples").join("fake_chrome")
+}
+
+pub struct PtySession {
+    child: Child,
+    master_write: File,
+    pub term: Arc<(Mutex<VirtualTerm>, Condvar)>,
+    pub temp_root: PathBuf,
+    pub profile_marker: String,
+}
+
+impl PtySession {
+    pub fn spawn(
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        config: TermConfig,
+    ) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let profile_marker = format!("chrominal-smoke-{}-{nanos}", std::process::id());
+        let temp_root = std::env::temp_dir().join(&profile_marker);
+        let xdg_data = temp_root.join("data");
+        let xdg_cfg = temp_root.join("config");
+        let xdg_cache = temp_root.join("cache");
+        std::fs::create_dir_all(&xdg_data).unwrap();
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        std::fs::create_dir_all(&xdg_cache).unwrap();
+
+        let (master_fd, slave_fd) = open_pty(cols, rows, cols * cell_w, rows * cell_h);
+
+        let mut cmd = Command::new(CHROMINAL_BIN);
+        cmd.args(args)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .env_remove("TMUX")
+            .env_remove("STY")
+            .env_remove("ZELLIJ")
+            .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) })
+            .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) })
+            .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) });
+
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn().expect("spawn chrominal in PTY");
+        unsafe { libc::close(slave_fd) };
+
+        let master_read_fd = unsafe { libc::dup(master_fd) };
+        let mut master_read = unsafe { File::from_raw_fd(master_read_fd) };
+        let master_write = unsafe { File::from_raw_fd(master_fd) };
+        let reply_write_fd = unsafe { libc::dup(master_fd) };
+        let mut reply_write = unsafe { File::from_raw_fd(reply_write_fd) };
+
+        let term = Arc::new((
+            Mutex::new(VirtualTerm::new(cols, rows, cell_w, cell_h, config)),
+            Condvar::new(),
+        ));
+        let term_bg = Arc::clone(&term);
+
+        thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            loop {
+                match master_read.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let replies = {
+                            let (lock, cvar) = &*term_bg;
+                            let mut vt = lock.lock().unwrap();
+                            let r = vt.feed(&buf[..n]);
+                            cvar.notify_all();
+                            r
+                        };
+                        for rep in replies {
+                            let _ = reply_write.write_all(&rep);
+                            let _ = reply_write.flush();
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            child,
+            master_write,
+            term,
+            temp_root,
+            profile_marker,
+        }
+    }
+
+    pub fn send_bytes(&mut self, bytes: &[u8]) {
+        self.master_write.write_all(bytes).unwrap();
+        self.master_write.flush().unwrap();
+    }
+
+    pub fn send_str(&mut self, s: &str) {
+        self.send_bytes(s.as_bytes());
+    }
+
+    pub fn wait_for<F>(&self, pred: F, timeout: Duration) -> bool
+    where
+        F: Fn(&VirtualTerm) -> bool,
+    {
+        let (lock, cvar) = &*self.term;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap();
+        while !pred(&guard) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
+            guard = g;
+        }
+        true
+    }
+
+    pub fn wait_for_image(&self, timeout: Duration) -> bool {
+        self.wait_for(|vt| !vt.placements.is_empty(), timeout)
+    }
+
+    pub fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                panic!("chrominal did not exit within {}s", timeout.as_secs());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn dump_if_configured(&self, name: &str) {
+        if let Ok(dir) = std::env::var("SMOKE_DUMP_DIR") {
+            let dir = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let (lock, _) = &*self.term;
+            let vt = lock.lock().unwrap();
+            let _ = std::fs::write(dir.join(format!("{name}.txt")), vt.to_text());
+            let _ = render::save_png(&vt, &dir.join(format!("{name}.png")));
+        }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.temp_root);
+    }
+}
+
+pub fn processes_matching(needle: &str) -> Vec<(u32, String)> {
+    let out = Command::new("ps")
+        .args(["-e", "-ww", "-o", "pid=,args="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, cmd) = line.trim().split_once(' ')?;
+            Some((pid.parse().ok()?, cmd.to_string()))
+        })
+        .filter(|(pid, cmd)| *pid != std::process::id() && cmd.contains(needle))
+        .collect()
+}
+
+fn open_pty(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> (RawFd, RawFd) {
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt failed");
+        assert_eq!(libc::grantpt(master), 0, "grantpt failed");
+        assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
+        let name_ptr = libc::ptsname(master);
+        assert!(!name_ptr.is_null(), "ptsname failed");
+        let name = CStr::from_ptr(name_ptr);
+        let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        assert!(slave >= 0, "open slave pty failed");
+
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: xpixel,
+            ws_ypixel: ypixel,
+        };
+        libc::ioctl(master, libc::TIOCSWINSZ, &ws);
+        (master, slave)
+    }
+}

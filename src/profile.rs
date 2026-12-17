@@ -1,0 +1,200 @@
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+pub struct ProfileGuard {
+    #[allow(dead_code)]
+    pub path: PathBuf,
+    _lock_file: File,
+}
+
+pub fn default_profile_dir() -> Result<PathBuf, String> {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return Ok(PathBuf::from(xdg).join("chrominal").join("profile"));
+        }
+    }
+    let home = env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+    Ok(PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("chrominal")
+        .join("profile"))
+}
+
+pub fn prepare_profile(dir: &Path) -> Result<ProfileGuard, String> {
+    ensure_secure_dir(dir)?;
+    let lock_path = dir.join("chrominal.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open profile lock {}: {e}", lock_path.display()))?;
+
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err(format!(
+            "profile {} is already in use by another chrominal instance",
+            dir.display()
+        ));
+    }
+
+    seed_preferences(dir)?;
+
+    Ok(ProfileGuard {
+        path: dir.to_path_buf(),
+        _lock_file: lock_file,
+    })
+}
+
+fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("failed to create profile dir {}: {e}", dir.display()))?;
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to stat profile dir {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "profile path {} must be a real directory (not a symlink)",
+            dir.display()
+        ));
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "profile dir {} is owned by uid {}, expected {}",
+            dir.display(),
+            meta.uid(),
+            euid
+        ));
+    }
+
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to chmod 0700 {}: {e}", dir.display()))?;
+    }
+
+    Ok(())
+}
+
+pub fn seed_preferences(profile_dir: &Path) -> Result<(), String> {
+    let default_dir = profile_dir.join("Default");
+    if !default_dir.exists() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&default_dir)
+            .map_err(|e| format!("failed to create {}: {e}", default_dir.display()))?;
+    }
+    let prefs_path = default_dir.join("Preferences");
+    let mut root: Map<String, Value> = if prefs_path.exists() {
+        let raw = fs::read_to_string(&prefs_path)
+            .map_err(|e| format!("failed to read {}: {e}", prefs_path.display()))?;
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        Map::new()
+    };
+
+    root.insert("credentials_enable_service".to_string(), json!(false));
+
+    let profile_obj = root
+        .entry("profile".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(obj) = profile_obj.as_object_mut() {
+        obj.insert("password_manager_enabled".to_string(), json!(false));
+    }
+
+    let autofill_obj = root
+        .entry("autofill".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(obj) = autofill_obj.as_object_mut() {
+        obj.insert("profile_enabled".to_string(), json!(false));
+        obj.insert("credit_card_enabled".to_string(), json!(false));
+    }
+
+    let encoded = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|e| format!("failed to serialize Preferences: {e}"))?;
+    fs::write(&prefs_path, encoded)
+        .map_err(|e| format!("failed to write {}: {e}", prefs_path.display()))?;
+    fs::set_permissions(&prefs_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to chmod {}: {e}", prefs_path.display()))?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        env::temp_dir().join(format!("chrominal-profile-test-{name}-{nanos}"))
+    }
+
+    #[test]
+    fn creates_0700_dir_seeds_preferences_and_locks() {
+        let dir = temp_dir("basic");
+        let guard = prepare_profile(&dir).unwrap();
+
+        let meta = fs::symlink_metadata(&dir).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        let prefs_raw = fs::read_to_string(dir.join("Default/Preferences")).unwrap();
+        let prefs: Value = serde_json::from_str(&prefs_raw).unwrap();
+        assert_eq!(prefs["credentials_enable_service"], json!(false));
+        assert_eq!(prefs["profile"]["password_manager_enabled"], json!(false));
+        assert_eq!(prefs["autofill"]["profile_enabled"], json!(false));
+        assert_eq!(prefs["autofill"]["credit_card_enabled"], json!(false));
+
+        // Second concurrent lock must fail.
+        assert!(prepare_profile(&dir).is_err());
+
+        drop(guard);
+        // After dropping guard, lock can be acquired again.
+        let _guard2 = prepare_profile(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_existing_preferences_keys() {
+        let dir = temp_dir("preserve");
+        fs::create_dir_all(dir.join("Default")).unwrap();
+        fs::write(
+            dir.join("Default/Preferences"),
+            r#"{"custom_key": 42, "profile": {"name": "test"}}"#,
+        )
+        .unwrap();
+
+        seed_preferences(&dir).unwrap();
+        let prefs: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("Default/Preferences")).unwrap())
+                .unwrap();
+        assert_eq!(prefs["custom_key"], json!(42));
+        assert_eq!(prefs["profile"]["name"], json!("test"));
+        assert_eq!(prefs["profile"]["password_manager_enabled"], json!(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
