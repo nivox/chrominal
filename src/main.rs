@@ -4,6 +4,7 @@ mod cli;
 mod engine;
 mod input;
 mod profile;
+mod tabs;
 mod term;
 mod ui;
 

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use crate::engine::chrome::{self, ChromeProcess, WindowTracker};
 use crate::input::keymap::{self, Action, NormalKeymap};
 use crate::input::mode::{Mode, Overlay};
 use crate::profile;
+use crate::tabs::TabManager;
 use crate::term::graphics::{self, TempFrameDir};
 use crate::term::input::{InputParser, KeyCode, KeyEvent, MouseEvent, MouseKind, TermEvent};
 use crate::term::layers::Layers;
@@ -20,6 +22,7 @@ use crate::term::size::TermSize;
 use crate::term::tty::{self, RawTty, WriterThread};
 use crate::ui::backend::AnsiBackend;
 use crate::ui::bars::{self, BottomBarInfo, TopBarInfo};
+use crate::ui::picker::{PickerItem, PickerState};
 use crate::ui::prompt::{PromptKind, PromptState};
 
 enum AppEvent {
@@ -33,17 +36,19 @@ struct AppState {
     mode: Mode,
     overlay: Overlay,
     keymap: NormalKeymap,
+    tabs: TabManager,
     show_top_bar: bool,
-    title: String,
-    url: String,
-    loading: bool,
     spinner_tick: usize,
     zoom_pct: u16,
     scroll_pct: u8,
     status_notice: Option<(String, Instant)>,
     last_search: String,
     last_yank: Option<String>,
-    pending_clip_open: Option<(bool /* new_tab */, Instant)>,
+    pending_clip_open: Option<(bool, Instant)>,
+    pending_attaches: HashMap<u64, String>,
+    initial_url: String,
+    initial_navigated: bool,
+    user_agent: Option<String>,
     ui_dirty: bool,
     quit: bool,
 }
@@ -54,10 +59,8 @@ impl AppState {
             mode: Mode::Normal,
             overlay: Overlay::None,
             keymap: NormalKeymap::default(),
+            tabs: TabManager::new(),
             show_top_bar,
-            title: String::new(),
-            url: initial_url.to_string(),
-            loading: true,
             spinner_tick: 0,
             zoom_pct: 100,
             scroll_pct: 0,
@@ -65,6 +68,10 @@ impl AppState {
             last_search: String::new(),
             last_yank: None,
             pending_clip_open: None,
+            pending_attaches: HashMap::new(),
+            initial_url: initial_url.to_string(),
+            initial_navigated: false,
+            user_agent: None,
             ui_dirty: true,
             quit: false,
         }
@@ -84,8 +91,22 @@ impl AppState {
     }
 
     fn viewport_rows(&self, total_rows: u16) -> u16 {
-        let chrome_rows = 1 + self.row_offset();
-        total_rows.saturating_sub(chrome_rows).max(1)
+        total_rows.saturating_sub(1 + self.row_offset()).max(1)
+    }
+
+    fn active_url(&self) -> &str {
+        self.tabs
+            .active()
+            .map(|t| t.url.as_str())
+            .unwrap_or(&self.initial_url)
+    }
+
+    fn active_title(&self) -> &str {
+        self.tabs.active().map(|t| t.title.as_str()).unwrap_or("")
+    }
+
+    fn active_loading(&self) -> bool {
+        self.tabs.active().map(|t| t.loading).unwrap_or(true)
     }
 }
 
@@ -127,10 +148,12 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let mut state = AppState::new(!args.no_top_bar, &args.url);
 
     let version_id = chrome.send("Browser.getVersion", json!({}), None)?;
+    chrome.send(
+        "Target.setDiscoverTargets",
+        json!({ "discover": true }),
+        None,
+    )?;
     let get_targets_id = chrome.send("Target.getTargets", json!({}), None)?;
-    let mut attach_id: Option<u64> = None;
-    let mut session_id: Option<String> = None;
-    let mut user_agent: Option<String> = None;
 
     let mut last_activity = Instant::now();
     let mut last_ack = Instant::now() - Duration::from_secs(1);
@@ -169,20 +192,30 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         TermEvent::ClipboardRead(text) => {
                             if let Some((new_tab, _)) = state.pending_clip_open.take() {
                                 let url = keymap::normalize_url(&text);
-                                navigate_url(&mut chrome, session_id.as_deref(), &url, new_tab);
-                                state.url = url;
+                                navigate_url(
+                                    &mut chrome,
+                                    state.tabs.active_session_id(),
+                                    &url,
+                                    new_tab,
+                                );
+                                if !new_tab {
+                                    if let Some(t) = state.tabs.active_mut() {
+                                        t.url = url;
+                                        t.loading = true;
+                                    }
+                                }
                                 state.ui_dirty = true;
                             }
                         }
                         TermEvent::Paste(text) => {
-                            handle_paste(&mut state, &mut chrome, session_id.as_deref(), &text);
+                            handle_paste(&mut state, &mut chrome, &text);
                         }
                         TermEvent::Mouse(m) => match m.kind {
                             MouseKind::Move => last_mouse_move = Some(m),
                             MouseKind::WheelUp => wheel_delta -= 120,
                             MouseKind::WheelDown => wheel_delta += 120,
                             _ => {
-                                if let Some(sid) = session_id.as_deref() {
+                                if let Some(sid) = state.tabs.active_session_id() {
                                     dispatch_mouse(
                                         &mut chrome,
                                         sid,
@@ -198,7 +231,6 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                 &mut state,
                                 &key,
                                 &mut chrome,
-                                session_id.as_deref(),
                                 term_size,
                                 args.scale,
                                 &mut window_tracker,
@@ -218,127 +250,19 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 AppEvent::WriterIdle => {}
                 AppEvent::Cdp(msg) => {
                     chrome.disarm_watchdog();
-                    if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
-                        if id == version_id {
-                            if let Some(ua) =
-                                msg.pointer("/result/userAgent").and_then(|v| v.as_str())
-                            {
-                                user_agent = Some(ua.to_string());
-                                if let Some(sid) = session_id.as_deref() {
-                                    let _ = chrome.apply_user_agent_override(sid, ua);
-                                }
-                            }
-                        } else if id == get_targets_id {
-                            if let Some(tid) = first_page_target(&msg) {
-                                attach_id = Some(chrome.send(
-                                    "Target.attachToTarget",
-                                    json!({ "targetId": tid, "flatten": true }),
-                                    None,
-                                )?);
-                            } else {
-                                attach_id = Some(chrome.send(
-                                    "Target.createTarget",
-                                    json!({ "url": args.url }),
-                                    None,
-                                )?);
-                            }
-                        } else if Some(id) == attach_id {
-                            if let Some(sid) =
-                                msg.pointer("/result/sessionId").and_then(|v| v.as_str())
-                            {
-                                session_id = Some(sid.to_string());
-                                start_page_session(
-                                    &mut chrome,
-                                    sid,
-                                    term_size,
-                                    state.viewport_rows(term_size.rows),
-                                    args.scale,
-                                    &args.url,
-                                    user_agent.as_deref(),
-                                    &mut window_tracker,
-                                )?;
-                            } else if let Some(tid) =
-                                msg.pointer("/result/targetId").and_then(|v| v.as_str())
-                            {
-                                attach_id = Some(chrome.send(
-                                    "Target.attachToTarget",
-                                    json!({ "targetId": tid, "flatten": true }),
-                                    None,
-                                )?);
-                            }
-                        }
-                    } else if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
-                        match method {
-                            "Page.screencastFrame" => {
-                                if let Some(frame_id) =
-                                    msg.pointer("/params/sessionId").and_then(|v| v.as_i64())
-                                {
-                                    chrome.ack_queue.push_back(frame_id);
-                                }
-                                if let Some(data_b64) =
-                                    msg.pointer("/params/data").and_then(|v| v.as_str())
-                                {
-                                    newest_frame = Some(data_b64.to_string());
-                                }
-                            }
-                            "Page.frameNavigated" => {
-                                if msg.pointer("/params/frame/parentId").is_none() {
-                                    if let Some(u) =
-                                        msg.pointer("/params/frame/url").and_then(|v| v.as_str())
-                                    {
-                                        state.url = u.to_string();
-                                        state.ui_dirty = true;
-                                    }
-                                }
-                            }
-                            "Page.loadEventFired" => {
-                                state.loading = false;
-                                state.ui_dirty = true;
-                                if let Some(sid) = session_id.as_deref() {
-                                    let _ = chrome.send(
-                                        "Runtime.evaluate",
-                                        json!({ "expression": "document.title", "returnByValue": true }),
-                                        Some(sid),
-                                    );
-                                }
-                            }
-                            "Runtime.bindingCalled" => {
-                                let name = msg
-                                    .pointer("/params/name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                let payload = msg
-                                    .pointer("/params/payload")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                if name == "__chrominal_copy" && !payload.is_empty() {
-                                    emit_osc52(&mut extra_out, payload);
-                                    state.last_yank = Some(payload.to_string());
-                                    state.set_notice("Copied");
-                                } else if name == "__chrominal_focus" && state.mode != Mode::Browser
-                                {
-                                    let editable = payload == "1";
-                                    if editable && state.mode == Mode::Normal {
-                                        state.mode = Mode::Insert;
-                                        state.ui_dirty = true;
-                                    } else if !editable && state.mode == Mode::Insert {
-                                        state.mode = Mode::Normal;
-                                        state.ui_dirty = true;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    // Capture document.title from Runtime.evaluate replies.
-                    if let Some(title) =
-                        msg.pointer("/result/result/value").and_then(|v| v.as_str())
-                    {
-                        if !title.is_empty() && title != state.title {
-                            state.title = title.to_string();
-                            state.ui_dirty = true;
-                        }
-                    }
+                    handle_cdp_message(
+                        &mut state,
+                        &msg,
+                        version_id,
+                        get_targets_id,
+                        &mut chrome,
+                        term_size,
+                        args.scale,
+                        &mut window_tracker,
+                        &mut layers,
+                        &mut newest_frame,
+                        &mut extra_out,
+                    )?;
                 }
             }
         }
@@ -347,8 +271,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             break;
         }
 
-        // Apply coalesced mouse move / wheel.
-        if let Some(sid) = session_id.as_deref() {
+        if let Some(sid) = state.tabs.active_session_id() {
             if let Some(m) = last_mouse_move {
                 dispatch_mouse(&mut chrome, sid, &m, term_size, state.row_offset());
             }
@@ -367,14 +290,17 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             }
         }
 
-        // Pending clipboard open timeout -> fallback to last in-process yank.
         if let Some((new_tab, deadline)) = state.pending_clip_open {
             if Instant::now() >= deadline {
                 state.pending_clip_open = None;
                 if let Some(yanked) = state.last_yank.clone() {
                     let url = keymap::normalize_url(&yanked);
-                    navigate_url(&mut chrome, session_id.as_deref(), &url, new_tab);
-                    state.url = url;
+                    navigate_url(&mut chrome, state.tabs.active_session_id(), &url, new_tab);
+                    if !new_tab {
+                        if let Some(t) = state.tabs.active_mut() {
+                            t.url = url;
+                        }
+                    }
                     state.ui_dirty = true;
                 } else {
                     state.set_notice("Clipboard unavailable");
@@ -382,7 +308,6 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             }
         }
 
-        // Expire transient status notice.
         if let Some((_, until)) = &state.status_notice {
             if Instant::now() >= *until {
                 state.status_notice = None;
@@ -390,14 +315,12 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             }
         }
 
-        // Loading spinner tick.
-        if state.loading && last_spinner.elapsed() >= Duration::from_millis(120) {
+        if state.active_loading() && last_spinner.elapsed() >= Duration::from_millis(120) {
             last_spinner = Instant::now();
             state.spinner_tick = state.spinner_tick.wrapping_add(1);
             state.ui_dirty = true;
         }
 
-        // Build atomic frame: Kitty graphics first, then ratatui UI diff.
         let mut frame_buf = extra_out;
         let row_offset = state.row_offset();
         let vp_rows = state.viewport_rows(term_size.rows);
@@ -410,11 +333,17 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 vp_rows,
                 force_whole,
                 &mut layers,
+                &mut state.tabs,
                 &mut temp_dir,
                 &mut frame_buf,
             );
         } else {
             layers.maybe_idle_flatten(row_offset, &mut temp_dir, &mut frame_buf);
+        }
+
+        if let Overlay::Picker(ref mut picker) = state.overlay {
+            let area = Rect::new(0, 0, term_size.cols, term_size.rows);
+            picker.update_preview(area, &mut temp_dir, &mut frame_buf);
         }
 
         if state.ui_dirty {
@@ -427,8 +356,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             writer.submit(frame_buf);
         }
 
-        // Adaptive ack pacing.
-        if let Some(sid) = session_id.as_deref() {
+        if let Some(sid) = state.tabs.active_session_id() {
             let ack_interval = if !focused {
                 Duration::from_millis(500)
             } else if last_activity.elapsed() <= Duration::from_millis(500) {
@@ -442,7 +370,6 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             }
         }
 
-        // Resize polling.
         if tty::take_resized() || last_resize_poll.elapsed() >= Duration::from_millis(100) {
             last_resize_poll = Instant::now();
             if let Ok(new_size) = TermSize::query() {
@@ -461,7 +388,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                     if !out.is_empty() {
                         writer.submit(out);
                     }
-                    if let Some(sid) = session_id.as_deref() {
+                    if let Some(sid) = state.tabs.active_session_id() {
                         let _ = resize_viewport(
                             &mut chrome,
                             sid,
@@ -480,6 +407,314 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     writer.shutdown();
     drop(raw_tty);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_cdp_message(
+    state: &mut AppState,
+    msg: &Value,
+    version_id: u64,
+    get_targets_id: u64,
+    chrome: &mut ChromeProcess,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    newest_frame: &mut Option<String>,
+    extra_out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+        if id == version_id {
+            if let Some(ua) = msg.pointer("/result/userAgent").and_then(|v| v.as_str()) {
+                state.user_agent = Some(ua.to_string());
+                if let Some(sid) = state.tabs.active_session_id() {
+                    let _ = chrome.apply_user_agent_override(sid, ua);
+                }
+            }
+            return Ok(());
+        }
+        if id == get_targets_id {
+            if let Some(infos) = msg
+                .pointer("/result/targetInfos")
+                .and_then(|v| v.as_array())
+            {
+                let mut found = false;
+                for info in infos {
+                    if info.get("type").and_then(|v| v.as_str()) == Some("page") {
+                        if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
+                            let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                            let title = info.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                            state.tabs.add_tab(
+                                tid.to_string(),
+                                url.to_string(),
+                                title.to_string(),
+                                None,
+                                !found,
+                            );
+                            attach_target(state, chrome, tid)?;
+                            found = true;
+                        }
+                    }
+                }
+                if !found {
+                    let url = state.initial_url.clone();
+                    chrome.send("Target.createTarget", json!({ "url": url }), None)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(tid) = state.pending_attaches.remove(&id) {
+            if let Some(sid) = msg.pointer("/result/sessionId").and_then(|v| v.as_str()) {
+                state.tabs.set_session(&tid, sid.to_string());
+                chrome.send("Page.enable", json!({}), Some(sid))?;
+                chrome.install_page_hooks(sid)?;
+                if let Some(ref ua) = state.user_agent {
+                    let _ = chrome.apply_user_agent_override(sid, ua);
+                }
+                let is_active = state
+                    .tabs
+                    .active()
+                    .map(|t| t.target_id == tid)
+                    .unwrap_or(false);
+                if is_active {
+                    let vp_rows = state.viewport_rows(term_size.rows);
+                    resize_viewport(chrome, sid, term_size, vp_rows, scale, wt)?;
+                    if !state.initial_navigated {
+                        state.initial_navigated = true;
+                        let url = state.initial_url.clone();
+                        if let Some(t) = state.tabs.active_mut() {
+                            t.url = url.clone();
+                        }
+                        chrome.send("Page.navigate", json!({ "url": url }), Some(sid))?;
+                    }
+                }
+                state.ui_dirty = true;
+            }
+            return Ok(());
+        }
+        // Capture document.title from Runtime.evaluate replies.
+        if let Some(title) = msg.pointer("/result/result/value").and_then(|v| v.as_str()) {
+            if let Some(sid) = msg.get("sessionId").and_then(|v| v.as_str()) {
+                if let Some(idx) = state.tabs.find_by_session(sid) {
+                    if !title.is_empty() && state.tabs.tabs[idx].title != title {
+                        state.tabs.tabs[idx].title = title.to_string();
+                        state.ui_dirty = true;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
+        return Ok(());
+    };
+    let msg_sid = msg.get("sessionId").and_then(|v| v.as_str());
+
+    match method {
+        "Target.targetCreated" => {
+            if let Some(info) = msg.pointer("/params/targetInfo") {
+                if info.get("type").and_then(|v| v.as_str()) == Some("page") {
+                    if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
+                        if state.tabs.find_by_target(tid).is_none() {
+                            let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                            let title = info.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                            let opener = info
+                                .get("openerId")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            // Stop previous active tab's screencast before switching.
+                            if let Some(old_sid) = state.tabs.active_session_id() {
+                                let _ =
+                                    chrome.send("Page.stopScreencast", json!({}), Some(old_sid));
+                            }
+                            state.tabs.add_tab(
+                                tid.to_string(),
+                                url.to_string(),
+                                title.to_string(),
+                                opener,
+                                true,
+                            );
+                            layers.reset(extra_out);
+                            attach_target(state, chrome, tid)?;
+                            state.ui_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        "Target.targetDestroyed" => {
+            if let Some(tid) = msg.pointer("/params/targetId").and_then(|v| v.as_str()) {
+                if let Some(idx) = state.tabs.find_by_target(tid) {
+                    let was_active = idx == state.tabs.active_idx;
+                    state.tabs.remove_tab(idx);
+                    if state.tabs.is_empty() {
+                        state.quit = true;
+                    } else if was_active {
+                        activate_current_tab_screencast(
+                            state, chrome, term_size, scale, wt, layers, extra_out,
+                        );
+                    }
+                    state.ui_dirty = true;
+                }
+            }
+        }
+        "Page.screencastFrame" => {
+            if msg_sid == state.tabs.active_session_id() {
+                if let Some(frame_id) = msg.pointer("/params/sessionId").and_then(|v| v.as_i64()) {
+                    chrome.ack_queue.push_back(frame_id);
+                }
+                if let Some(data_b64) = msg.pointer("/params/data").and_then(|v| v.as_str()) {
+                    *newest_frame = Some(data_b64.to_string());
+                }
+            } else if let Some(sid) = msg_sid {
+                // Always ack stale frames from background tabs so Chrome doesn't stall.
+                if let Some(frame_id) = msg.pointer("/params/sessionId").and_then(|v| v.as_i64()) {
+                    let _ = chrome.send(
+                        "Page.screencastFrameAck",
+                        json!({ "sessionId": frame_id }),
+                        Some(sid),
+                    );
+                }
+            }
+        }
+        "Page.frameNavigated" => {
+            if msg.pointer("/params/frame/parentId").is_none() {
+                if let (Some(sid), Some(u)) = (
+                    msg_sid,
+                    msg.pointer("/params/frame/url").and_then(|v| v.as_str()),
+                ) {
+                    if let Some(idx) = state.tabs.find_by_session(sid) {
+                        state.tabs.tabs[idx].url = u.to_string();
+                        state.ui_dirty = true;
+                    }
+                }
+            }
+        }
+        "Page.loadEventFired" => {
+            if let Some(sid) = msg_sid {
+                if let Some(idx) = state.tabs.find_by_session(sid) {
+                    state.tabs.tabs[idx].loading = false;
+                    state.ui_dirty = true;
+                }
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "document.title", "returnByValue": true }),
+                    Some(sid),
+                );
+            }
+        }
+        "Runtime.bindingCalled" => {
+            let name = msg
+                .pointer("/params/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let payload = msg
+                .pointer("/params/payload")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if name == "__chrominal_copy" && !payload.is_empty() {
+                emit_osc52(extra_out, payload);
+                state.last_yank = Some(payload.to_string());
+                state.set_notice("Copied");
+            } else if name == "__chrominal_focus" && state.mode != Mode::Browser {
+                let editable = payload == "1";
+                if editable && state.mode == Mode::Normal {
+                    state.mode = Mode::Insert;
+                    state.ui_dirty = true;
+                } else if !editable && state.mode == Mode::Insert {
+                    state.mode = Mode::Normal;
+                    state.ui_dirty = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn attach_target(
+    state: &mut AppState,
+    chrome: &mut ChromeProcess,
+    target_id: &str,
+) -> Result<(), String> {
+    let id = chrome.send(
+        "Target.attachToTarget",
+        json!({ "targetId": target_id, "flatten": true }),
+        None,
+    )?;
+    state.pending_attaches.insert(id, target_id.to_string());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_to_tab(
+    state: &mut AppState,
+    new_idx: usize,
+    chrome: &mut ChromeProcess,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    if new_idx >= state.tabs.len() || new_idx == state.tabs.active_idx {
+        return;
+    }
+    if let Some(old_sid) = state.tabs.active_session_id() {
+        let _ = chrome.send("Page.stopScreencast", json!({}), Some(old_sid));
+    }
+    state.tabs.activate(new_idx);
+    activate_current_tab_screencast(state, chrome, term_size, scale, wt, layers, extra_out);
+}
+
+fn activate_current_tab_screencast(
+    state: &mut AppState,
+    chrome: &mut ChromeProcess,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    layers.reset(extra_out);
+    chrome.ack_queue.clear();
+    if let Some(tab) = state.tabs.active() {
+        let _ = chrome.send(
+            "Target.activateTarget",
+            json!({ "targetId": tab.target_id }),
+            None,
+        );
+        if let Some(sid) = tab.session_id.as_deref() {
+            let vp_rows = state.viewport_rows(term_size.rows);
+            let _ = resize_viewport(chrome, sid, term_size, vp_rows, scale, wt);
+        }
+    }
+    state.ui_dirty = true;
+}
+
+fn open_tab_picker(state: &mut AppState) {
+    let mru = state.tabs.mru_order();
+    let items: Vec<PickerItem<String>> = mru
+        .into_iter()
+        .map(|i| {
+            let t = &state.tabs.tabs[i];
+            let title = if t.title.is_empty() {
+                t.url.clone()
+            } else {
+                t.title.clone()
+            };
+            PickerItem {
+                id: t.target_id.clone(),
+                title,
+                subtitle: t.url.clone(),
+                active_marker: i == state.tabs.active_idx,
+                thumbnail: t.thumbnail.clone(),
+            }
+        })
+        .collect();
+    state.overlay = Overlay::Picker(PickerState::new("Tabs", items));
+    state.ui_dirty = true;
 }
 
 fn spawn_cdp_reader(mut cdp_reader: std::fs::File, tx: mpsc::Sender<AppEvent>) {
@@ -544,19 +779,22 @@ fn handle_key(
     state: &mut AppState,
     key: &KeyEvent,
     chrome: &mut ChromeProcess,
-    session_id: Option<&str>,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
     layers: &mut Layers,
     extra_out: &mut Vec<u8>,
 ) {
-    // Active prompt overlay intercepts all keys.
-    if let Overlay::Prompt(_) = state.overlay {
-        handle_prompt_key(
-            state, key, chrome, session_id, term_size, scale, wt, layers, extra_out,
-        );
-        return;
+    match state.overlay {
+        Overlay::Prompt(_) => {
+            handle_prompt_key(state, key, chrome, term_size, scale, wt, layers, extra_out);
+            return;
+        }
+        Overlay::Picker(_) => {
+            handle_picker_key(state, key, chrome, term_size, scale, wt, layers, extra_out);
+            return;
+        }
+        Overlay::None => {}
     }
 
     match state.mode {
@@ -568,7 +806,7 @@ fn handle_key(
                 state.ui_dirty = true;
                 return;
             }
-            if let Some(sid) = session_id {
+            if let Some(sid) = state.tabs.active_session_id() {
                 let _ = chrome.dispatch_key_event(sid, key);
             }
         }
@@ -576,7 +814,7 @@ fn handle_key(
             if key.code == KeyCode::Esc && !key.mods.shift && !key.mods.ctrl {
                 state.mode = Mode::Normal;
                 state.ui_dirty = true;
-                if let Some(sid) = session_id {
+                if let Some(sid) = state.tabs.active_session_id() {
                     let _ = chrome.send(
                         "Runtime.evaluate",
                         json!({ "expression": "document.activeElement && document.activeElement.blur()" }),
@@ -585,15 +823,98 @@ fn handle_key(
                 }
                 return;
             }
-            if let Some(sid) = session_id {
+            if let Some(sid) = state.tabs.active_session_id() {
                 let _ = chrome.dispatch_key_event(sid, key);
             }
         }
         Mode::Normal | Mode::Visual | Mode::Hints => {
             let action = state.keymap.handle_key(key);
             state.ui_dirty = true;
-            dispatch_action(state, action, chrome, session_id, term_size, extra_out);
+            dispatch_action(
+                state, action, chrome, term_size, scale, wt, layers, extra_out,
+            );
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_picker_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeProcess,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    state.ui_dirty = true;
+    match (&key.code, key.mods.ctrl) {
+        (KeyCode::Esc, _) => {
+            if let Overlay::Picker(ref mut p) = state.overlay {
+                p.cleanup_previews(extra_out);
+            }
+            state.overlay = Overlay::None;
+        }
+        (KeyCode::Enter, _) => {
+            let target_id = if let Overlay::Picker(ref mut p) = state.overlay {
+                let id = p.selected_item().map(|i| i.id.clone());
+                p.cleanup_previews(extra_out);
+                id
+            } else {
+                None
+            };
+            state.overlay = Overlay::None;
+            if let Some(tid) = target_id {
+                if let Some(idx) = state.tabs.find_by_target(&tid) {
+                    switch_to_tab(state, idx, chrome, term_size, scale, wt, layers, extra_out);
+                }
+            }
+        }
+        (KeyCode::Down, _) | (KeyCode::Char('n'), true) | (KeyCode::Char('j'), true) => {
+            if let Overlay::Picker(ref mut p) = state.overlay {
+                p.move_down();
+            }
+        }
+        (KeyCode::Up, _) | (KeyCode::Char('p'), true) | (KeyCode::Char('k'), true) => {
+            if let Overlay::Picker(ref mut p) = state.overlay {
+                p.move_up();
+            }
+        }
+        (KeyCode::Char('d'), true) | (KeyCode::Char('x'), true) => {
+            let removed_id = if let Overlay::Picker(ref mut p) = state.overlay {
+                p.cleanup_previews(extra_out);
+                p.remove_selected().map(|i| i.id)
+            } else {
+                None
+            };
+            if let Some(tid) = removed_id {
+                let _ = chrome.send("Target.closeTarget", json!({ "targetId": tid }), None);
+                if let Some(idx) = state.tabs.find_by_target(&tid) {
+                    let was_active = idx == state.tabs.active_idx;
+                    state.tabs.remove_tab(idx);
+                    if state.tabs.is_empty() {
+                        state.overlay = Overlay::None;
+                        state.quit = true;
+                    } else if was_active {
+                        activate_current_tab_screencast(
+                            state, chrome, term_size, scale, wt, layers, extra_out,
+                        );
+                    }
+                }
+            }
+        }
+        (KeyCode::Backspace, _) => {
+            if let Overlay::Picker(ref mut p) = state.overlay {
+                p.backspace();
+            }
+        }
+        (KeyCode::Char(ch), false) if !key.mods.alt => {
+            if let Overlay::Picker(ref mut p) = state.overlay {
+                p.push_char(*ch);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -602,7 +923,6 @@ fn handle_prompt_key(
     state: &mut AppState,
     key: &KeyEvent,
     chrome: &mut ChromeProcess,
-    session_id: Option<&str>,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -615,15 +935,13 @@ fn handle_prompt_key(
     state.ui_dirty = true;
 
     match (&key.code, key.mods.ctrl) {
-        (KeyCode::Esc, _) => {
-            state.overlay = Overlay::None;
-        }
+        (KeyCode::Esc, _) => state.overlay = Overlay::None,
         (KeyCode::Enter, _) => {
             let kind = prompt.kind;
             let text = prompt.text.clone();
             state.overlay = Overlay::None;
             submit_prompt(
-                state, kind, &text, chrome, session_id, term_size, scale, wt, layers, extra_out,
+                state, kind, &text, chrome, term_size, scale, wt, layers, extra_out,
             );
         }
         (KeyCode::Backspace, _) => prompt.backspace(),
@@ -648,29 +966,35 @@ fn submit_prompt(
     kind: PromptKind,
     text: &str,
     chrome: &mut ChromeProcess,
-    session_id: Option<&str>,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
     layers: &mut Layers,
     extra_out: &mut Vec<u8>,
 ) {
+    let sid = state.tabs.active_session_id().map(str::to_string);
     match kind {
         PromptKind::OpenCurrent => {
             let url = keymap::normalize_url(text);
-            navigate_url(chrome, session_id, &url, false);
-            state.url = url;
-            state.loading = true;
+            navigate_url(chrome, sid.as_deref(), &url, false);
+            if let Some(t) = state.tabs.active_mut() {
+                t.url = url;
+                t.loading = true;
+            }
         }
         PromptKind::OpenNewTab => {
             let url = keymap::normalize_url(text);
-            navigate_url(chrome, session_id, &url, true);
+            navigate_url(chrome, sid.as_deref(), &url, true);
         }
         PromptKind::FindForward | PromptKind::FindBackward => {
             if !text.is_empty() {
                 state.last_search = text.to_string();
-                let backward = kind == PromptKind::FindBackward;
-                run_window_find(chrome, session_id, text, backward);
+                run_window_find(
+                    chrome,
+                    sid.as_deref(),
+                    text,
+                    kind == PromptKind::FindBackward,
+                );
             }
         }
         PromptKind::Command => {
@@ -681,9 +1005,11 @@ fn submit_prompt(
                 "q" | "quit" => state.quit = true,
                 "open" | "o" if !arg.is_empty() => {
                     let url = keymap::normalize_url(arg);
-                    navigate_url(chrome, session_id, &url, false);
-                    state.url = url;
-                    state.loading = true;
+                    navigate_url(chrome, sid.as_deref(), &url, false);
+                    if let Some(t) = state.tabs.active_mut() {
+                        t.url = url;
+                        t.loading = true;
+                    }
                 }
                 "tabnew" | "t" => {
                     let url = if arg.is_empty() {
@@ -691,20 +1017,20 @@ fn submit_prompt(
                     } else {
                         keymap::normalize_url(arg)
                     };
-                    navigate_url(chrome, session_id, &url, true);
+                    navigate_url(chrome, sid.as_deref(), &url, true);
                 }
                 "reload" | "r" => {
-                    if let Some(sid) = session_id {
-                        let _ = chrome.send("Page.reload", json!({}), Some(sid));
+                    if let Some(ref s) = sid {
+                        let _ = chrome.send("Page.reload", json!({}), Some(s));
                     }
                 }
                 "topbar" => {
                     state.show_top_bar = !state.show_top_bar;
                     layers.reset(extra_out);
-                    if let Some(sid) = session_id {
+                    if let Some(ref s) = sid {
                         let _ = resize_viewport(
                             chrome,
-                            sid,
+                            s,
                             term_size,
                             state.viewport_rows(term_size.rows),
                             scale,
@@ -712,7 +1038,7 @@ fn submit_prompt(
                         );
                     }
                 }
-                "help" => state.set_notice("Keys: hjkl o/O / ? :q i Ctrl-] yy"),
+                "help" => state.set_notice("Keys: hjkl o/O t x gt/gT b / ? :q i Ctrl-] yy"),
                 "" => {}
                 other => state.set_notice(format!("Unknown command: :{other}")),
             }
@@ -720,95 +1046,150 @@ fn submit_prompt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_action(
     state: &mut AppState,
     action: Action,
     chrome: &mut ChromeProcess,
-    session_id: Option<&str>,
     term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
     extra_out: &mut Vec<u8>,
 ) {
+    let sid = state.tabs.active_session_id().map(str::to_string);
     match action {
         Action::None | Action::ForwardKeyToChrome(_) => {}
         Action::Quit => state.quit = true,
         Action::Scroll { dx, dy } => {
-            if let Some(sid) = session_id {
+            if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Runtime.evaluate",
                     json!({ "expression": format!("window.scrollBy({dx}, {dy})") }),
-                    Some(sid),
+                    Some(s),
                 );
             }
         }
         Action::ScrollHalfPage { down } => {
-            if let Some(sid) = session_id {
+            if let Some(ref s) = sid {
                 let half = (term_size.height_px as i32 / 2).max(100);
                 let dy = if down { half } else { -half };
                 let _ = chrome.send(
                     "Runtime.evaluate",
                     json!({ "expression": format!("window.scrollBy(0, {dy})") }),
-                    Some(sid),
+                    Some(s),
                 );
             }
         }
         Action::ScrollTop => {
-            if let Some(sid) = session_id {
+            if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Runtime.evaluate",
                     json!({ "expression": "window.scrollTo(0, 0)" }),
-                    Some(sid),
+                    Some(s),
                 );
             }
         }
         Action::ScrollBottom => {
-            if let Some(sid) = session_id {
+            if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Runtime.evaluate",
                     json!({ "expression": "window.scrollTo(0, document.documentElement.scrollHeight)" }),
-                    Some(sid),
+                    Some(s),
                 );
             }
         }
         Action::HistoryBack => {
-            if let Some(sid) = session_id {
+            if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Runtime.evaluate",
                     json!({ "expression": "history.back()" }),
-                    Some(sid),
+                    Some(s),
                 );
             }
         }
         Action::HistoryForward => {
-            if let Some(sid) = session_id {
+            if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Runtime.evaluate",
                     json!({ "expression": "history.forward()" }),
-                    Some(sid),
+                    Some(s),
                 );
             }
         }
         Action::Reload { bypass_cache } => {
-            if let Some(sid) = session_id {
+            if let Some(ref s) = sid {
                 let _ = chrome.send(
                     "Page.reload",
                     json!({ "ignoreCache": bypass_cache }),
-                    Some(sid),
+                    Some(s),
                 );
-                state.loading = true;
+                if let Some(t) = state.tabs.active_mut() {
+                    t.loading = true;
+                }
             }
         }
         Action::OpenPrompt(kind) => {
             state.overlay = Overlay::Prompt(PromptState::new(kind, ""));
         }
+        Action::NewTabPrompt => {
+            state.overlay = Overlay::Prompt(PromptState::new(PromptKind::OpenNewTab, ""));
+        }
+        Action::CloseTab => {
+            if let Some(tab) = state.tabs.active() {
+                let tid = tab.target_id.clone();
+                let _ = chrome.send("Target.closeTarget", json!({ "targetId": tid }), None);
+                state.tabs.remove_tab(state.tabs.active_idx);
+                if state.tabs.is_empty() {
+                    state.quit = true;
+                } else {
+                    activate_current_tab_screencast(
+                        state, chrome, term_size, scale, wt, layers, extra_out,
+                    );
+                }
+            } else {
+                state.quit = true;
+            }
+        }
+        Action::NextTab => {
+            if state.tabs.len() > 1 {
+                let next = (state.tabs.active_idx + 1) % state.tabs.len();
+                switch_to_tab(state, next, chrome, term_size, scale, wt, layers, extra_out);
+            }
+        }
+        Action::PrevTab => {
+            if state.tabs.len() > 1 {
+                let prev = if state.tabs.active_idx == 0 {
+                    state.tabs.len() - 1
+                } else {
+                    state.tabs.active_idx - 1
+                };
+                switch_to_tab(state, prev, chrome, term_size, scale, wt, layers, extra_out);
+            }
+        }
+        Action::LastTab => {
+            if let Some(old_sid) = state.tabs.active_session_id() {
+                let _ = chrome.send("Page.stopScreencast", json!({}), Some(old_sid));
+            }
+            let prev_idx = state.tabs.active_idx;
+            state.tabs.activate_last_used();
+            if state.tabs.active_idx != prev_idx {
+                activate_current_tab_screencast(
+                    state, chrome, term_size, scale, wt, layers, extra_out,
+                );
+            }
+        }
+        Action::OpenTabPicker => open_tab_picker(state),
         Action::FindNext { backward } => {
             if !state.last_search.is_empty() {
                 let q = state.last_search.clone();
-                run_window_find(chrome, session_id, &q, backward);
+                run_window_find(chrome, sid.as_deref(), &q, backward);
             }
         }
         Action::YankUrl => {
-            emit_osc52(extra_out, &state.url);
-            state.last_yank = Some(state.url.clone());
+            let url = state.active_url().to_string();
+            emit_osc52(extra_out, &url);
+            state.last_yank = Some(url);
             state.set_notice("Copied URL");
         }
         Action::OpenClipboard { new_tab } => {
@@ -822,19 +1203,14 @@ fn dispatch_action(
     }
 }
 
-fn handle_paste(
-    state: &mut AppState,
-    chrome: &mut ChromeProcess,
-    session_id: Option<&str>,
-    text: &str,
-) {
+fn handle_paste(state: &mut AppState, chrome: &mut ChromeProcess, text: &str) {
     if let Overlay::Prompt(ref mut prompt) = state.overlay {
         prompt.insert_str(text);
         state.ui_dirty = true;
         return;
     }
     if matches!(state.mode, Mode::Insert | Mode::Browser) {
-        if let Some(sid) = session_id {
+        if let Some(sid) = state.tabs.active_session_id() {
             let _ = chrome.send("Input.insertText", json!({ "text": text }), Some(sid));
         }
     }
@@ -906,7 +1282,7 @@ fn mouse_button(b: u8) -> &'static str {
 fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
     let prompt_ref = match &state.overlay {
         Overlay::Prompt(p) => Some(p),
-        Overlay::None => None,
+        _ => None,
     };
     let right_info = if let Some((ref msg, _)) = state.status_notice {
         msg.clone()
@@ -932,19 +1308,16 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
                 frame,
                 chunks[0],
                 &TopBarInfo {
-                    title: &state.title,
-                    url: &state.url,
-                    loading: state.loading,
+                    title: state.active_title(),
+                    url: state.active_url(),
+                    loading: state.active_loading(),
                     spinner_tick: state.spinner_tick,
                     zoom_pct: state.zoom_pct,
-                    tab_index: 0,
-                    tab_count: 1,
+                    tab_index: state.tabs.active_idx,
+                    tab_count: state.tabs.len(),
                 },
             );
         }
-
-        // Leave chunks[1] untouched (Color::Reset) so Kitty page pixels show through.
-        let _: Rect = chunks[1];
 
         bars::render_bottom_bar(
             frame,
@@ -956,6 +1329,10 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
                 right_info: &right_info,
             },
         );
+
+        if let Overlay::Picker(ref picker) = state.overlay {
+            picker.render(frame, area);
+        }
     });
 }
 
@@ -967,13 +1344,35 @@ fn render_page_frame(
     vp_rows: u16,
     force_whole: bool,
     layers: &mut Layers,
+    tabs: &mut TabManager,
     temp_dir: &mut Option<TempFrameDir>,
     out: &mut Vec<u8>,
 ) {
     let Ok(png_bytes) = base64::decode(data_b64) else {
         return;
     };
-    if force_whole {
+    if let Ok((w, h, rgba)) = graphics::decode_png_rgba(&png_bytes) {
+        let rgb = graphics::rgba_to_rgb(&rgba);
+        let (cw, cropped) =
+            WindowTracker::crop_rgb_if_clamped(&rgb, w, h, term_size.width_px as u32);
+        tabs.update_active_thumbnail(&cropped, cw, h);
+        if force_whole {
+            out.extend_from_slice(&graphics::encode_whole_png_frame(
+                &png_bytes,
+                1,
+                1,
+                0,
+                row_offset,
+                term_size.cols,
+                vp_rows,
+            ));
+        } else {
+            let (cell_w, cell_h) = term_size.cell_px();
+            layers.update(
+                &cropped, cw, h, cell_w, cell_h, row_offset, false, temp_dir, out,
+            );
+        }
+    } else if force_whole {
         out.extend_from_slice(&graphics::encode_whole_png_frame(
             &png_bytes,
             1,
@@ -983,46 +1382,7 @@ fn render_page_frame(
             term_size.cols,
             vp_rows,
         ));
-        return;
     }
-    let Ok((w, h, rgba)) = graphics::decode_png_rgba(&png_bytes) else {
-        return;
-    };
-    let rgb = graphics::rgba_to_rgb(&rgba);
-    let (cw, cropped) = WindowTracker::crop_rgb_if_clamped(&rgb, w, h, term_size.width_px as u32);
-    let (cell_w, cell_h) = term_size.cell_px();
-    layers.update(
-        &cropped, cw, h, cell_w, cell_h, row_offset, false, temp_dir, out,
-    );
-}
-
-fn first_page_target(msg: &Value) -> Option<&str> {
-    msg.pointer("/result/targetInfos")?
-        .as_array()?
-        .iter()
-        .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-        .and_then(|t| t.get("targetId").and_then(|v| v.as_str()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn start_page_session(
-    chrome: &mut ChromeProcess,
-    sid: &str,
-    term_size: TermSize,
-    vp_rows: u16,
-    scale: f64,
-    url: &str,
-    user_agent: Option<&str>,
-    wt: &mut WindowTracker,
-) -> Result<(), String> {
-    chrome.send("Page.enable", json!({}), Some(sid))?;
-    chrome.install_page_hooks(sid)?;
-    if let Some(ua) = user_agent {
-        let _ = chrome.apply_user_agent_override(sid, ua);
-    }
-    resize_viewport(chrome, sid, term_size, vp_rows, scale, wt)?;
-    chrome.send("Page.navigate", json!({ "url": url }), Some(sid))?;
-    Ok(())
 }
 
 fn resize_viewport(

@@ -1,3 +1,4 @@
+use crate::ui::picker::PickerState;
 use crate::ui::prompt::PromptState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,8 +11,8 @@ pub enum Mode {
     Hints,
 }
 
-#[derive(Debug, Clone)]
 pub enum Overlay {
     None,
     Prompt(PromptState),
+    Picker(PickerState<String>),
 }

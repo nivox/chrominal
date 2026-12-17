@@ -1,5 +1,7 @@
 pub mod backend;
 pub mod bars;
+pub mod fuzzy;
+pub mod picker;
 pub mod prompt;
 
 /// Strips/replaces C0, C1, ESC, and DEL control characters from untrusted page strings.

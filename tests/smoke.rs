@@ -240,3 +240,79 @@ fn real_m3_bars_navigate_search_insert() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(processes_matching(&marker).is_empty());
 }
+
+#[test]
+fn fake_m4_tabs_and_picker() {
+    let fake = fake_chrome_bin();
+    let fake_str = fake.to_str().unwrap();
+    let mut sess = PtySession::spawn(
+        &["--chrome", fake_str, "https://first.test"],
+        110,
+        34,
+        8,
+        16,
+        TermConfig::default(),
+    );
+
+    assert!(sess.wait_for_image(Duration::from_secs(10)));
+    assert!(sess.wait_for_text("[1/1]", Duration::from_secs(5)));
+
+    // Open a second tab via :tabnew
+    sess.send_str(":tabnew https://second.test\r");
+    assert!(sess.wait_for_text("[2/2]", Duration::from_secs(5)));
+
+    // Open Telescope tab picker via b (2-pane at 110x34).
+    sess.send_str("b");
+    assert!(sess.wait_for_text("Tabs (2/2)", Duration::from_secs(5)));
+    assert!(sess.wait_for_text("Preview", Duration::from_secs(5)));
+    sess.dump_if_configured("m4_picker_2pane");
+
+    // Close picker via Esc.
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for(
+        |vt| !vt.to_text().contains("Tabs (2/2)"),
+        Duration::from_secs(5)
+    ));
+
+    // Close current tab via x -> back to [1/1].
+    sess.send_str("x");
+    assert!(sess.wait_for_text("[1/1]", Duration::from_secs(5)));
+
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn real_m4_tabs_popup_picker() {
+    if std::env::var("CHROMINAL_SMOKE").is_err() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let url = format!("{}/", server.base_url);
+    let mut sess = PtySession::spawn(&[&url], 110, 34, 8, 16, TermConfig::default());
+    let marker = sess.profile_marker.clone();
+
+    assert!(sess.wait_for_image(Duration::from_secs(20)));
+    assert!(sess.wait_for_text("[1/1]", Duration::from_secs(10)));
+
+    // Open a second tab to /second
+    sess.send_str(&format!(":tabnew {}/second\r", server.base_url));
+    assert!(sess.wait_for_text("[2/2]", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(500));
+
+    // Open Telescope picker
+    sess.send_str("b");
+    assert!(sess.wait_for_text("Tabs (2/2)", Duration::from_secs(5)));
+    assert!(sess.wait_for_text("Preview", Duration::from_secs(5)));
+    sess.dump_if_configured("m4_real_picker");
+
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for(
+        |vt| !vt.to_text().contains("Tabs (2/2)"),
+        Duration::from_secs(5)
+    ));
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(10)).success());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(processes_matching(&marker).is_empty());
+}

@@ -14,7 +14,8 @@ fn main() {
     let mut width = 800u32;
     let mut height = 480u32;
     let mut frame_seq = 1i64;
-    let mut screencast_active = false;
+    let mut next_tab_num = 2u32;
+    let mut screencast_sid: Option<String> = None;
     let mut current_url = String::from("about:blank");
 
     loop {
@@ -76,11 +77,71 @@ fn main() {
                     }
                 }
                 "Target.attachToTarget" => {
+                    let tid = msg
+                        .pointer("/params/targetId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("T1");
+                    let new_sid = format!("S_{tid}");
                     if let Some(id) = id {
                         send(
                             &mut writer,
-                            &json!({ "id": id, "result": { "sessionId": "S1" } }),
+                            &json!({ "id": id, "result": { "sessionId": new_sid } }),
                         );
+                    }
+                }
+                "Target.createTarget" => {
+                    let url = msg
+                        .pointer("/params/url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("about:blank")
+                        .to_string();
+                    let tid = format!("T{next_tab_num}");
+                    next_tab_num += 1;
+                    if let Some(id) = id {
+                        send(
+                            &mut writer,
+                            &json!({ "id": id, "result": { "targetId": tid } }),
+                        );
+                    }
+                    send(
+                        &mut writer,
+                        &json!({
+                            "method": "Target.targetCreated",
+                            "params": {
+                                "targetInfo": {
+                                    "targetId": tid,
+                                    "type": "page",
+                                    "title": format!("Tab {tid}"),
+                                    "url": url,
+                                    "openerId": "T1"
+                                }
+                            }
+                        }),
+                    );
+                }
+                "Target.closeTarget" => {
+                    let tid = msg
+                        .pointer("/params/targetId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if let Some(id) = id {
+                        send(
+                            &mut writer,
+                            &json!({ "id": id, "result": { "success": true } }),
+                        );
+                    }
+                    send(
+                        &mut writer,
+                        &json!({
+                            "method": "Target.targetDestroyed",
+                            "params": { "targetId": tid }
+                        }),
+                    );
+                }
+                "Page.stopScreencast" => {
+                    screencast_sid = None;
+                    if let Some(id) = id {
+                        send(&mut writer, &reply(id, sid, json!({})));
                     }
                 }
                 "Emulation.setDeviceMetricsOverride" => {
@@ -101,17 +162,18 @@ fn main() {
                     if let Some(id) = id {
                         send(&mut writer, &reply(id, sid, json!({ "frameId": "F1" })));
                     }
-                    if screencast_active {
-                        emit_frame(&mut writer, sid.unwrap_or("S1"), frame_seq, width, height);
+                    if let Some(ref active_sid) = screencast_sid {
+                        emit_frame(&mut writer, active_sid, frame_seq, width, height);
                         frame_seq += 1;
                     }
                 }
                 "Page.startScreencast" => {
-                    screencast_active = true;
+                    let active_sid = sid.unwrap_or("S_T1").to_string();
+                    screencast_sid = Some(active_sid.clone());
                     if let Some(id) = id {
                         send(&mut writer, &reply(id, sid, json!({})));
                     }
-                    emit_frame(&mut writer, sid.unwrap_or("S1"), frame_seq, width, height);
+                    emit_frame(&mut writer, &active_sid, frame_seq, width, height);
                     frame_seq += 1;
                 }
                 "Page.screencastFrameAck" => {

@@ -53,8 +53,8 @@ impl Layers {
     }
 
     pub fn reset(&mut self, out: &mut Vec<u8>) {
-        if !self.live_images.is_empty() {
-            graphics::encode_delete_all(out);
+        for img in self.live_images.drain(..) {
+            graphics::encode_delete_image(out, img.id);
         }
         self.width = 0;
         self.height = 0;
@@ -62,7 +62,6 @@ impl Layers {
         self.base_image_id = None;
         self.next_z = PAGE_BASE_Z;
         self.placements_count = 0;
-        self.live_images.clear();
         self.total_bytes = 0;
         self.has_deltas = false;
     }
@@ -218,11 +217,10 @@ impl Layers {
         temp_dir: &mut Option<TempFrameDir>,
         out: &mut Vec<u8>,
     ) {
-        if !self.live_images.is_empty() {
-            graphics::encode_delete_all(out);
-            self.live_images.clear();
-            self.total_bytes = 0;
+        for img in self.live_images.drain(..) {
+            graphics::encode_delete_image(out, img.id);
         }
+        self.total_bytes = 0;
         self.next_z = PAGE_BASE_Z;
         let id = self.alloc_image_id();
         let z = self.alloc_z();

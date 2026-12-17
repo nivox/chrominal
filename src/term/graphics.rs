@@ -318,6 +318,7 @@ pub fn encode_delete_image(out: &mut Vec<u8>, image_id: u32) {
     out.extend_from_slice(format!("\x1b_Ga=d,d=I,i={image_id},q=2;\x1b\\").as_bytes());
 }
 
+#[allow(dead_code)]
 pub fn encode_delete_all(out: &mut Vec<u8>) {
     out.extend_from_slice(b"\x1b_Ga=d,d=A,q=2;\x1b\\");
 }
