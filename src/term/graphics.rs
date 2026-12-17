@@ -22,6 +22,35 @@ pub enum TransferMode {
     InlineZlib,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ImageSpec {
+    pub width: u32,
+    pub height: u32,
+    pub image_id: u32,
+    pub placement_id: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlaceRect {
+    pub col: u16,
+    pub row: u16,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub z: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CellRect {
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct TerminalCaps {
@@ -166,7 +195,7 @@ pub fn probe_terminal_caps() -> Result<(TerminalCaps, Option<TempFrameDir>), Str
     }
 
     let text = String::from_utf8_lossy(&buf);
-    if !text.contains("\x1b_Gi=31;OK") {
+    if !kitty_reply_ok(&text, 31) {
         if let Some(mux) = tty::active_multiplexer() {
             return Err(format!(
                 "terminal did not respond to Kitty graphics probe (running inside {mux}; \
@@ -179,7 +208,7 @@ pub fn probe_terminal_caps() -> Result<(TerminalCaps, Option<TempFrameDir>), Str
         );
     }
 
-    let local_fs = text.contains("\x1b_Gi=32;OK");
+    let local_fs = kitty_reply_ok(&text, 32);
     let transfer = if local_fs && temp_dir.is_some() {
         TransferMode::LocalTempFile
     } else {
@@ -222,51 +251,73 @@ fn has_da1_reply(buf: &[u8]) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub fn kitty_reply_ok(text: &str, id: u32) -> bool {
+    let prefix = format!("\x1b_Gi={id}");
+    let mut rest = text;
+    while let Some(pos) = rest.find(&prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let next_ch = after.as_bytes().first().copied();
+        if matches!(next_ch, Some(b';') | Some(b',')) {
+            if let Some(end) = after.find("\x1b\\") {
+                if after[..end].ends_with(";OK") {
+                    return true;
+                }
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
 pub fn encode_whole_png_frame(
     png_bytes: &[u8],
     image_id: u32,
     placement_id: u32,
-    col: u16,
-    row: u16,
-    cols: u16,
-    rows: u16,
+    rect: CellRect,
 ) -> Vec<u8> {
     let b64 = base64::encode(png_bytes);
     let mut out = Vec::with_capacity(b64.len() + 256);
-    out.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+    out.extend_from_slice(format!("\x1b[{};{}H", rect.row + 1, rect.col + 1).as_bytes());
     write_chunked_apc(
         &mut out,
         &format!(
-            "a=T,f=100,t=d,i={image_id},p={placement_id},c={cols},r={rows},q=2,C=1,z={PAGE_BASE_Z}"
+            "a=T,f=100,t=d,i={image_id},p={placement_id},c={},r={},q=2,C=1,z={PAGE_BASE_Z}",
+            rect.cols, rect.rows
         ),
         b64.as_bytes(),
     );
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+pub fn encode_png_upload_and_place(
+    out: &mut Vec<u8>,
+    png_bytes: &[u8],
+    spec: ImageSpec,
+    place: PlaceRect,
+) {
+    let b64 = base64::encode(png_bytes);
+    out.extend_from_slice(format!("\x1b[{};{}H", place.row + 1, place.col + 1).as_bytes());
+    let header = format!(
+        "a=T,f=100,t=d,i={},p={},q=2,C=1,z={}",
+        spec.image_id, spec.placement_id, place.z
+    );
+    write_chunked_apc(out, &header, b64.as_bytes());
+}
+
 pub fn encode_rgb_upload_and_place(
     out: &mut Vec<u8>,
     rgb: &[u8],
-    width: u32,
-    height: u32,
-    image_id: u32,
-    placement_id: u32,
-    col: u16,
-    row: u16,
-    offset_x: u32,
-    offset_y: u32,
-    z: i32,
+    spec: ImageSpec,
+    place: PlaceRect,
     temp_dir: &mut Option<TempFrameDir>,
 ) {
-    out.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+    out.extend_from_slice(format!("\x1b[{};{}H", place.row + 1, place.col + 1).as_bytes());
     let mut xy = String::new();
-    if offset_x > 0 {
-        xy.push_str(&format!(",X={offset_x}"));
+    if place.offset_x > 0 {
+        xy.push_str(&format!(",X={}", place.offset_x));
     }
-    if offset_y > 0 {
-        xy.push_str(&format!(",Y={offset_y}"));
+    if place.offset_y > 0 {
+        xy.push_str(&format!(",Y={}", place.offset_y));
     }
 
     if let Some(dir) = temp_dir.as_mut() {
@@ -274,7 +325,8 @@ pub fn encode_rgb_upload_and_place(
             let b64 = base64::encode(path.as_os_str().as_bytes());
             out.extend_from_slice(
                 format!(
-                    "\x1b_Ga=T,f=24,t=t,s={width},v={height},i={image_id},p={placement_id},q=2,C=1,z={z}{xy};{b64}\x1b\\"
+                    "\x1b_Ga=T,f=24,t=t,s={},v={},i={},p={},q=2,C=1,z={}{xy};{b64}\x1b\\",
+                    spec.width, spec.height, spec.image_id, spec.placement_id, place.z
                 )
                 .as_bytes(),
             );
@@ -285,30 +337,18 @@ pub fn encode_rgb_upload_and_place(
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(rgb, 3);
     let b64 = base64::encode(&compressed);
     let header = format!(
-        "a=T,f=24,t=d,o=z,s={width},v={height},i={image_id},p={placement_id},q=2,C=1,z={z}{xy}"
+        "a=T,f=24,t=d,o=z,s={},v={},i={},p={},q=2,C=1,z={}{xy}",
+        spec.width, spec.height, spec.image_id, spec.placement_id, place.z
     );
     write_chunked_apc(out, &header, b64.as_bytes());
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn encode_placement(
-    out: &mut Vec<u8>,
-    image_id: u32,
-    placement_id: u32,
-    col: u16,
-    row: u16,
-    src_x: u32,
-    src_y: u32,
-    src_w: u32,
-    src_h: u32,
-    offset_x: u32,
-    offset_y: u32,
-    z: i32,
-) {
-    out.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+pub fn encode_placement(out: &mut Vec<u8>, image_id: u32, placement_id: u32, place: PlaceRect) {
+    out.extend_from_slice(format!("\x1b[{};{}H", place.row + 1, place.col + 1).as_bytes());
     out.extend_from_slice(
         format!(
-            "\x1b_Ga=p,i={image_id},p={placement_id},x={src_x},y={src_y},w={src_w},h={src_h},X={offset_x},Y={offset_y},q=2,C=1,z={z};\x1b\\"
+            "\x1b_Ga=p,i={image_id},p={placement_id},x={},y={},w={},h={},X={},Y={},q=2,C=1,z={};\x1b\\",
+            place.src_x, place.src_y, place.src_w, place.src_h, place.offset_x, place.offset_y, place.z
         )
         .as_bytes(),
     );
@@ -344,7 +384,7 @@ fn write_chunked_apc(out: &mut Vec<u8>, header: &str, payload: &[u8]) {
     }
 }
 
-pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+pub fn decode_png_rgb(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
@@ -355,40 +395,35 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> 
         .next_frame(&mut buf)
         .map_err(|e| format!("PNG frame decode error: {e}"))?;
     let raw = &buf[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => raw.to_vec(),
+    let rgb = match info.color_type {
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for px in raw.as_chunks::<3>().0 {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            buf.truncate(info.buffer_size());
+            buf
+        }
+        png::ColorType::Rgba => {
+            let mut out = Vec::with_capacity((info.width * info.height * 3) as usize);
+            for px in raw.as_chunks::<4>().0 {
+                out.extend_from_slice(&px[..3]);
             }
             out
         }
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            let mut out = Vec::with_capacity((info.width * info.height * 3) as usize);
             for &g in raw {
-                out.extend_from_slice(&[g, g, g, 255]);
+                out.extend_from_slice(&[g, g, g]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            let mut out = Vec::with_capacity((info.width * info.height * 3) as usize);
             for px in raw.as_chunks::<2>().0 {
-                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                out.extend_from_slice(&[px[0], px[0], px[0]]);
             }
             out
         }
         other => return Err(format!("unsupported PNG color type: {other:?}")),
     };
-    Ok((info.width, info.height, rgba))
-}
-
-pub fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&px[..3]);
-    }
-    rgb
+    Ok((info.width, info.height, rgb))
 }
 
 #[cfg(test)]

@@ -13,23 +13,25 @@ pub fn encode_frame(msg: &Value) -> Result<Vec<u8>, String> {
 #[derive(Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    scan_pos: usize,
 }
 
 impl FrameDecoder {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Result<Value, String>> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == 0) {
-            let raw: Vec<u8> = self.buf.drain(..=pos).collect();
-            let payload = &raw[..raw.len() - 1];
-            if payload.is_empty() {
-                continue;
+        while let Some(rel) = self.buf[self.scan_pos..].iter().position(|&b| b == 0) {
+            let pos = self.scan_pos + rel;
+            if pos > 0 {
+                match serde_json::from_slice::<Value>(&self.buf[..pos]) {
+                    Ok(v) => out.push(Ok(v)),
+                    Err(e) => out.push(Err(format!("CDP decode error: {e}"))),
+                }
             }
-            match serde_json::from_slice::<Value>(payload) {
-                Ok(v) => out.push(Ok(v)),
-                Err(e) => out.push(Err(format!("CDP decode error: {e}"))),
-            }
+            self.buf.drain(..=pos);
+            self.scan_pos = 0;
         }
+        self.scan_pos = self.buf.len();
         out
     }
 }

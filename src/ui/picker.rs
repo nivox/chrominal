@@ -168,15 +168,23 @@ impl<T: Clone> PickerState<T> {
             graphics::encode_rgb_upload_and_place(
                 out,
                 &thumb.rgb,
-                thumb.width,
-                thumb.height,
-                img_id,
-                1,
-                preview_box.x,
-                preview_box.y,
-                0,
-                0,
-                PREVIEW_Z,
+                graphics::ImageSpec {
+                    width: thumb.width,
+                    height: thumb.height,
+                    image_id: img_id,
+                    placement_id: 1,
+                },
+                graphics::PlaceRect {
+                    col: preview_box.x,
+                    row: preview_box.y,
+                    src_x: 0,
+                    src_y: 0,
+                    src_w: thumb.width,
+                    src_h: thumb.height,
+                    offset_x: 0,
+                    offset_y: 0,
+                    z: PREVIEW_Z,
+                },
                 temp_dir,
             );
             self.uploaded_previews.insert(orig_idx, img_id);

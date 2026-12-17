@@ -17,9 +17,9 @@ use crate::input::mode::{Mode, Overlay};
 use crate::profile;
 use crate::tabs::TabManager;
 use crate::term::cursor::VisualCursor;
-use crate::term::graphics::{self, TempFrameDir};
+use crate::term::graphics::{self, CellRect, TempFrameDir};
 use crate::term::input::{InputParser, KeyCode, KeyEvent, MouseEvent, MouseKind, TermEvent};
-use crate::term::layers::Layers;
+use crate::term::layers::{FrameView, Layers};
 use crate::term::size::TermSize;
 use crate::term::tty::{self, RawTty, WriterThread};
 use crate::ui::backend::AnsiBackend;
@@ -165,6 +165,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let mut raw_tty = RawTty::enter()?;
     let (caps, mut temp_dir) = graphics::probe_terminal_caps()?;
     let mut term_size = TermSize::query()?;
+    let cached_cell_px = term_size.cell_px();
     raw_tty
         .enter_alt_screen()
         .map_err(|e| format!("failed to enter alt screen: {e}"))?;
@@ -205,6 +206,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let mut last_ack = Instant::now() - Duration::from_secs(1);
     let mut last_resize_poll = Instant::now();
     let mut last_spinner = Instant::now();
+    let mut last_scroll_y: Option<i32> = None;
     let mut focused = true;
 
     loop {
@@ -224,7 +226,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        let mut newest_frame: Option<String> = None;
+        let mut newest_frame: Option<(String, Option<i32>)> = None;
         let mut extra_out = Vec::new();
         let mut last_mouse_move: Option<MouseEvent> = None;
         let mut wheel_delta: i32 = 0;
@@ -380,15 +382,24 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         let row_offset = state.row_offset();
         let vp_rows = state.viewport_rows(term_size.rows);
 
-        if let Some(data_b64) = newest_frame {
+        if let Some((data_b64, scroll_y)) = newest_frame {
+            let scroll_dy_hint = match (last_scroll_y, scroll_y) {
+                (Some(prev), Some(curr)) if curr != prev => {
+                    Some(((curr - prev) as f64 * args.scale).round() as i32)
+                }
+                _ => None,
+            };
+            if scroll_y.is_some() {
+                last_scroll_y = scroll_y;
+            }
             render_page_frame(
                 &data_b64,
                 term_size,
                 row_offset,
                 vp_rows,
                 force_whole || state.zoom_pct != 100,
+                scroll_dy_hint,
                 &mut layers,
-                &mut state.tabs,
                 &mut temp_dir,
                 &mut frame_buf,
             );
@@ -420,14 +431,18 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 Duration::from_millis(100)
             };
             if !chrome.ack_queue.is_empty() && last_ack.elapsed() >= ack_interval {
-                let _ = chrome.ack_next_screencast(sid);
+                if ack_interval == Duration::ZERO {
+                    while let Ok(true) = chrome.ack_next_screencast(sid) {}
+                } else {
+                    let _ = chrome.ack_next_screencast(sid);
+                }
                 last_ack = Instant::now();
             }
         }
 
         if tty::take_resized() || last_resize_poll.elapsed() >= Duration::from_millis(100) {
             last_resize_poll = Instant::now();
-            if let Ok(new_size) = TermSize::query() {
+            if let Ok(new_size) = TermSize::poll_ioctl(cached_cell_px) {
                 if new_size != term_size {
                     term_size = new_size;
                     terminal.backend_mut().resize(
@@ -475,7 +490,7 @@ fn handle_cdp_message(
     scale: f64,
     wt: &mut WindowTracker,
     layers: &mut Layers,
-    newest_frame: &mut Option<String>,
+    newest_frame: &mut Option<(String, Option<i32>)>,
     extra_out: &mut Vec<u8>,
 ) -> Result<(), String> {
     if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
@@ -644,6 +659,9 @@ fn handle_cdp_message(
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string);
                             // Stop previous active tab's screencast before switching.
+                            if let Some((rgb, w, h)) = layers.prev_frame() {
+                                state.tabs.update_active_thumbnail(rgb, w, h);
+                            }
                             if let Some(old_sid) = state.tabs.active_session_id() {
                                 let _ =
                                     chrome.send("Page.stopScreencast", json!({}), Some(old_sid));
@@ -722,7 +740,11 @@ fn handle_cdp_message(
                     }
                 }
                 if let Some(data_b64) = msg.pointer("/params/data").and_then(|v| v.as_str()) {
-                    *newest_frame = Some(data_b64.to_string());
+                    let sy = msg
+                        .pointer("/params/metadata/scrollOffsetY")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v.round() as i32);
+                    *newest_frame = Some((data_b64.to_string(), sy));
                 }
             } else if let Some(sid) = msg_sid {
                 // Always ack stale frames from background tabs so Chrome doesn't stall.
@@ -846,6 +868,9 @@ fn switch_to_tab(
 ) {
     if new_idx >= state.tabs.len() || new_idx == state.tabs.active_idx {
         return;
+    }
+    if let Some((rgb, w, h)) = layers.prev_frame() {
+        state.tabs.update_active_thumbnail(rgb, w, h);
     }
     if let Some(old_sid) = state.tabs.active_session_id() {
         let _ = chrome.send("Page.stopScreencast", json!({}), Some(old_sid));
@@ -1625,7 +1650,12 @@ fn dispatch_action(
                 );
             }
         }
-        Action::OpenTabPicker => open_tab_picker(state),
+        Action::OpenTabPicker => {
+            if let Some((rgb, w, h)) = layers.prev_frame() {
+                state.tabs.update_active_thumbnail(rgb, w, h);
+            }
+            open_tab_picker(state);
+        }
         Action::FindNext { backward } => {
             if !state.last_search.is_empty() {
                 let q = state.last_search.clone();
@@ -1850,45 +1880,47 @@ fn render_page_frame(
     row_offset: u16,
     vp_rows: u16,
     force_whole: bool,
+    scroll_dy_hint: Option<i32>,
     layers: &mut Layers,
-    tabs: &mut TabManager,
     temp_dir: &mut Option<TempFrameDir>,
     out: &mut Vec<u8>,
 ) {
     let Ok(png_bytes) = base64::decode(data_b64) else {
         return;
     };
-    if let Ok((w, h, rgba)) = graphics::decode_png_rgba(&png_bytes) {
-        let rgb = graphics::rgba_to_rgb(&rgba);
-        let (cw, cropped) =
-            WindowTracker::crop_rgb_if_clamped(&rgb, w, h, term_size.width_px as u32);
-        tabs.update_active_thumbnail(&cropped, cw, h);
-        if force_whole {
-            out.extend_from_slice(&graphics::encode_whole_png_frame(
-                &png_bytes,
-                1,
-                1,
-                0,
-                row_offset,
-                term_size.cols,
-                vp_rows,
-            ));
-        } else {
-            let (cell_w, cell_h) = term_size.cell_px();
-            layers.update(
-                &cropped, cw, h, cell_w, cell_h, row_offset, false, temp_dir, out,
-            );
-        }
-    } else if force_whole {
+    if force_whole {
         out.extend_from_slice(&graphics::encode_whole_png_frame(
             &png_bytes,
             1,
             1,
-            0,
-            row_offset,
-            term_size.cols,
-            vp_rows,
+            CellRect {
+                col: 0,
+                row: row_offset,
+                cols: term_size.cols,
+                rows: vp_rows,
+            },
         ));
+        return;
+    }
+    if let Ok((w, h, rgb)) = graphics::decode_png_rgb(&png_bytes) {
+        let (cw, cropped) =
+            WindowTracker::crop_rgb_if_clamped(rgb, w, h, term_size.width_px as u32);
+        let (cell_w, cell_h) = term_size.cell_px();
+        layers.update(
+            &FrameView {
+                rgb: &cropped,
+                png_bytes: Some(&png_bytes),
+                w: cw,
+                h,
+                cell_w,
+                cell_h,
+                row_offset,
+                force_whole: false,
+                scroll_dy_hint,
+            },
+            temp_dir,
+            out,
+        );
     }
 }
 

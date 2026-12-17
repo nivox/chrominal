@@ -516,22 +516,22 @@ impl WindowTracker {
     }
 
     pub fn crop_rgb_if_clamped(
-        rgb: &[u8],
+        mut rgb: Vec<u8>,
         frame_w: u32,
         frame_h: u32,
         target_w: u32,
     ) -> (u32, Vec<u8>) {
         if frame_w <= target_w || target_w == 0 {
-            return (frame_w, rgb.to_vec());
+            return (frame_w, rgb);
         }
-        let mut out = Vec::with_capacity((target_w * frame_h * 3) as usize);
         let src_stride = (frame_w * 3) as usize;
         let dst_stride = (target_w * 3) as usize;
         for y in 0..frame_h as usize {
-            let off = y * src_stride;
-            out.extend_from_slice(&rgb[off..off + dst_stride]);
+            let src_off = y * src_stride;
+            rgb.copy_within(src_off..src_off + dst_stride, y * dst_stride);
         }
-        (target_w, out)
+        rgb.truncate(dst_stride * frame_h as usize);
+        (target_w, rgb)
     }
 }
 
@@ -579,7 +579,7 @@ mod tests {
 
         // Crop 500px wide frame down to 400px
         let rgb = vec![42u8; 500 * 10 * 3];
-        let (cw, cropped) = WindowTracker::crop_rgb_if_clamped(&rgb, 500, 10, 400);
+        let (cw, cropped) = WindowTracker::crop_rgb_if_clamped(rgb, 500, 10, 400);
         assert_eq!(cw, 400);
         assert_eq!(cropped.len(), 400 * 10 * 3);
     }

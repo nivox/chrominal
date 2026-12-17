@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::term::graphics::{self, TempFrameDir, PAGE_BASE_Z};
+use crate::term::graphics::{self, ImageSpec, PlaceRect, TempFrameDir, PAGE_BASE_Z};
 
 const MAX_PLACEMENTS: usize = 96;
 const MAX_TERMINAL_BYTES: usize = 200 * 1024 * 1024;
@@ -14,6 +13,18 @@ struct LiveImage {
     y_offset: i32,
 }
 
+#[derive(Debug, Clone)]
+struct PlacedRect {
+    image_id: u32,
+    placement_id: u32,
+    x: u32,
+    y: i32,
+    w: u32,
+    h: u32,
+    src_x: u32,
+    src_y: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrollRegion {
     pub x: u32,
@@ -21,14 +32,26 @@ pub struct ScrollRegion {
     pub dy: i32,
 }
 
+pub struct FrameView<'a> {
+    pub rgb: &'a [u8],
+    pub png_bytes: Option<&'a [u8]>,
+    pub w: u32,
+    pub h: u32,
+    pub cell_w: u16,
+    pub cell_h: u16,
+    pub row_offset: u16,
+    pub force_whole: bool,
+    pub scroll_dy_hint: Option<i32>,
+}
+
 pub struct Layers {
     pub width: u32,
     pub height: u32,
     prev_rgb: Vec<u8>,
-    base_image_id: Option<u32>,
+    placed: Vec<PlacedRect>,
     next_image_id: u32,
+    next_placement_id: u32,
     next_z: i32,
-    placements_count: usize,
     live_images: Vec<LiveImage>,
     total_bytes: usize,
     last_update: Instant,
@@ -41,14 +64,22 @@ impl Layers {
             width: 0,
             height: 0,
             prev_rgb: Vec::new(),
-            base_image_id: None,
+            placed: Vec::new(),
             next_image_id: 10,
+            next_placement_id: 2,
             next_z: PAGE_BASE_Z,
-            placements_count: 0,
             live_images: Vec::new(),
             total_bytes: 0,
             last_update: Instant::now(),
             has_deltas: false,
+        }
+    }
+
+    pub fn prev_frame(&self) -> Option<(&[u8], u32, u32)> {
+        if self.width > 0 && self.height > 0 && !self.prev_rgb.is_empty() {
+            Some((&self.prev_rgb, self.width, self.height))
+        } else {
+            None
         }
     }
 
@@ -59,134 +90,52 @@ impl Layers {
         self.width = 0;
         self.height = 0;
         self.prev_rgb.clear();
-        self.base_image_id = None;
+        self.placed.clear();
         self.next_z = PAGE_BASE_Z;
-        self.placements_count = 0;
         self.total_bytes = 0;
         self.has_deltas = false;
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
-        rgb: &[u8],
-        w: u32,
-        h: u32,
-        cell_w: u16,
-        cell_h: u16,
-        row_offset: u16,
-        force_whole: bool,
+        view: &FrameView<'_>,
         temp_dir: &mut Option<TempFrameDir>,
         out: &mut Vec<u8>,
     ) {
         self.last_update = Instant::now();
 
-        if force_whole
-            || self.base_image_id.is_none()
-            || self.width != w
-            || self.height != h
-            || self.prev_rgb.len() != rgb.len()
-        {
-            self.emit_whole(rgb, w, h, row_offset, temp_dir, out);
+        let size_changed = self.placed.is_empty()
+            || self.width != view.w
+            || self.height != view.h
+            || self.prev_rgb.len() != view.rgb.len();
+        if view.force_whole || size_changed {
+            self.emit_whole(view, temp_dir, out);
             return;
         }
 
-        if self.prev_rgb == rgb {
+        if self.prev_rgb == view.rgb {
             return;
         }
 
-        // Detect column-wise vertical scroll shifts.
-        let regions = detect_scroll_regions(&self.prev_rgb, rgb, w, h, cell_w.max(1) as u32);
-        let has_scroll = regions.iter().any(|r| r.dy != 0);
-
-        if has_scroll && !self.has_deltas {
-            if let Some(base_id) = self.base_image_id {
-                let mut shifted_prev = self.prev_rgb.clone();
-                let mut pid = 2u32;
-                let mut re_placed = false;
-                for reg in &regions {
-                    if reg.dy == 0 {
-                        continue;
-                    }
-                    let dy = reg.dy;
-                    let overlap_h = (h as i32 - dy.abs()).max(0) as u32;
-                    if overlap_h < h / 4 {
-                        continue;
-                    }
-                    let (src_y, dst_y) = if dy > 0 {
-                        (dy as u32, 0u32)
-                    } else {
-                        (0u32, (-dy) as u32)
-                    };
-                    let col = (reg.x / cell_w.max(1) as u32) as u16;
-                    let ox = reg.x % cell_w.max(1) as u32;
-                    let row = row_offset + (dst_y / cell_h.max(1) as u32) as u16;
-                    let oy = dst_y % cell_h.max(1) as u32;
-                    let z = self.alloc_z();
-                    graphics::encode_placement(
-                        out, base_id, pid, col, row, reg.x, src_y, reg.w, overlap_h, ox, oy, z,
-                    );
-                    pid += 1;
-                    self.placements_count += 1;
-                    re_placed = true;
-
-                    // Update expected screen buffer for this shifted region.
-                    for y in 0..overlap_h {
-                        let sy = src_y + y;
-                        let dy_row = dst_y + y;
-                        let s0 = ((sy * w + reg.x) * 3) as usize;
-                        let d0 = ((dy_row * w + reg.x) * 3) as usize;
-                        let len = (reg.w * 3) as usize;
-                        shifted_prev[d0..d0 + len].copy_from_slice(&self.prev_rgb[s0..s0 + len]);
-                    }
-                }
-                if re_placed {
-                    self.prev_rgb = shifted_prev;
-                    // Retain up to 2 pages off-screen; evict older images beyond 2*h.
-                    let retention = (h as i32) * 2;
-                    for img in &mut self.live_images {
-                        img.y_offset += regions.iter().map(|r| r.dy).max().unwrap_or(0);
-                    }
-                    self.evict_out_of_retention(retention, out);
-                }
-            }
+        let regions = self.find_scroll_regions(view);
+        if regions.iter().any(|r| r.dy != 0) {
+            self.apply_scroll_regions(view, &regions, out);
         }
 
-        // Compute changed horizontal strips.
-        let (changed_px, strips) = find_changed_strips(&self.prev_rgb, rgb, w, h);
-        let total_px = (w as usize) * (h as usize);
-        if total_px > 0 && changed_px * 2 > total_px {
-            self.emit_whole(rgb, w, h, row_offset, temp_dir, out);
-            return;
-        }
-
-        if self.placements_count + strips.len() > MAX_PLACEMENTS
+        let (changed_px, strips) = find_changed_strips(&self.prev_rgb, view.rgb, view.w, view.h);
+        let total_px = (view.w as usize) * (view.h as usize);
+        let over_half = total_px > 0 && changed_px * 2 > total_px;
+        let over_limits = self.placed.len() + strips.len() > MAX_PLACEMENTS
             || self.total_bytes >= MAX_TERMINAL_BYTES
-            || self.next_z + (strips.len() as i32) >= MAX_Z
-        {
-            self.emit_whole(rgb, w, h, row_offset, temp_dir, out);
+            || self.next_z + (strips.len() as i32) >= MAX_Z;
+        if over_half || over_limits {
+            self.emit_whole(view, temp_dir, out);
             return;
         }
 
-        for (y0, y1) in strips {
-            let strip_h = y1 - y0;
-            let start = (y0 * w * 3) as usize;
-            let end = (y1 * w * 3) as usize;
-            let strip_rgb = &rgb[start..end];
-            let id = self.alloc_image_id();
-            let z = self.alloc_z();
-            let row = row_offset + (y0 / cell_h.max(1) as u32) as u16;
-            let oy = y0 % cell_h.max(1) as u32;
-            graphics::encode_rgb_upload_and_place(
-                out, strip_rgb, w, strip_h, id, 1, 0, row, 0, oy, z, temp_dir,
-            );
-            self.record_image(id, strip_rgb.len(), 0);
-            self.placements_count += 1;
-            self.has_deltas = true;
-        }
-
+        self.emit_delta_strips(view, &strips, temp_dir, out);
         self.prev_rgb.clear();
-        self.prev_rgb.extend_from_slice(rgb);
+        self.prev_rgb.extend_from_slice(view.rgb);
     }
 
     pub fn maybe_idle_flatten(
@@ -200,46 +149,240 @@ impl Layers {
             && self.last_update.elapsed().as_millis() >= 1000
         {
             let snapshot = self.prev_rgb.clone();
-            let w = self.width;
-            let h = self.height;
-            self.emit_whole(&snapshot, w, h, row_offset, temp_dir, out);
+            let view = FrameView {
+                rgb: &snapshot,
+                png_bytes: None,
+                w: self.width,
+                h: self.height,
+                cell_w: 8,
+                cell_h: 16,
+                row_offset,
+                force_whole: true,
+                scroll_dy_hint: None,
+            };
+            self.emit_whole(&view, temp_dir, out);
             return true;
         }
         false
     }
 
+    fn find_scroll_regions(&self, view: &FrameView<'_>) -> Vec<ScrollRegion> {
+        let col_w = view.cell_w.max(1) as u32;
+        if let Some(dy) = view.scroll_dy_hint {
+            if dy != 0 && dy.unsigned_abs() < view.h {
+                let hinted =
+                    verify_scroll_hint(&self.prev_rgb, view.rgb, view.w, view.h, col_w, dy);
+                if hinted.iter().any(|r| r.dy != 0) {
+                    return hinted;
+                }
+            }
+        }
+        detect_scroll_regions(&self.prev_rgb, view.rgb, view.w, view.h, col_w)
+    }
+
+    fn apply_scroll_regions(
+        &mut self,
+        view: &FrameView<'_>,
+        regions: &[ScrollRegion],
+        out: &mut Vec<u8>,
+    ) {
+        // Fast path: uniform vertical scroll across the whole viewport.
+        let single_dy = if regions.len() == 1 && regions[0].dy != 0 {
+            Some(regions[0].dy)
+        } else {
+            None
+        };
+
+        let Some(dy) = single_dy else {
+            return;
+        };
+        let overlap_h = (view.h as i32 - dy.abs()).max(0) as u32;
+        if overlap_h < view.h / 4 {
+            return;
+        }
+
+        let cw = view.cell_w.max(1) as u32;
+        let ch = view.cell_h.max(1) as u32;
+        let old_placed = std::mem::take(&mut self.placed);
+        let mut next_placed = Vec::with_capacity(old_placed.len());
+
+        for mut p in old_placed {
+            p.y -= dy;
+            let vis_top = p.y.max(0);
+            let vis_bot = (p.y + p.h as i32).min(view.h as i32);
+            if vis_bot <= vis_top {
+                continue;
+            }
+            let clip_top = (vis_top - p.y) as u32;
+            let vis_h = (vis_bot - vis_top) as u32;
+            let src_y = p.src_y + clip_top;
+            let dst_y = vis_top as u32;
+            let z = self.alloc_z();
+            graphics::encode_placement(
+                out,
+                p.image_id,
+                p.placement_id,
+                PlaceRect {
+                    col: (p.x / cw) as u16,
+                    row: view.row_offset + (dst_y / ch) as u16,
+                    src_x: p.src_x,
+                    src_y,
+                    src_w: p.w,
+                    src_h: vis_h,
+                    offset_x: p.x % cw,
+                    offset_y: dst_y % ch,
+                    z,
+                },
+            );
+            p.y = vis_top;
+            p.src_y = src_y;
+            p.h = vis_h;
+            next_placed.push(p);
+        }
+        self.placed = next_placed;
+
+        // Shift expected screen buffer in place.
+        let row_bytes = (view.w * 3) as usize;
+        let shift_rows = dy.unsigned_abs() as usize;
+        if dy > 0 {
+            self.prev_rgb.copy_within(shift_rows * row_bytes.., 0);
+        } else {
+            let keep = (view.h as usize - shift_rows) * row_bytes;
+            self.prev_rgb.copy_within(0..keep, shift_rows * row_bytes);
+        }
+
+        let retention = (view.h as i32) * 2;
+        for img in &mut self.live_images {
+            img.y_offset += dy;
+        }
+        self.evict_out_of_retention(retention, out);
+    }
+
+    fn emit_delta_strips(
+        &mut self,
+        view: &FrameView<'_>,
+        strips: &[(u32, u32)],
+        temp_dir: &mut Option<TempFrameDir>,
+        out: &mut Vec<u8>,
+    ) {
+        let ch = view.cell_h.max(1) as u32;
+        for &(y0, y1) in strips {
+            let strip_h = y1 - y0;
+            let start = (y0 * view.w * 3) as usize;
+            let end = (y1 * view.w * 3) as usize;
+            let strip_rgb = &view.rgb[start..end];
+            let id = self.alloc_image_id();
+            let pid = self.alloc_placement_id();
+            let z = self.alloc_z();
+            graphics::encode_rgb_upload_and_place(
+                out,
+                strip_rgb,
+                ImageSpec {
+                    width: view.w,
+                    height: strip_h,
+                    image_id: id,
+                    placement_id: pid,
+                },
+                PlaceRect {
+                    col: 0,
+                    row: view.row_offset + (y0 / ch) as u16,
+                    src_x: 0,
+                    src_y: 0,
+                    src_w: view.w,
+                    src_h: strip_h,
+                    offset_x: 0,
+                    offset_y: y0 % ch,
+                    z,
+                },
+                temp_dir,
+            );
+            self.record_image(id, strip_rgb.len(), 0);
+            self.placed.push(PlacedRect {
+                image_id: id,
+                placement_id: pid,
+                x: 0,
+                y: y0 as i32,
+                w: view.w,
+                h: strip_h,
+                src_x: 0,
+                src_y: 0,
+            });
+            self.has_deltas = true;
+        }
+    }
+
     fn emit_whole(
         &mut self,
-        rgb: &[u8],
-        w: u32,
-        h: u32,
-        row_offset: u16,
+        view: &FrameView<'_>,
         temp_dir: &mut Option<TempFrameDir>,
         out: &mut Vec<u8>,
     ) {
         for img in self.live_images.drain(..) {
             graphics::encode_delete_image(out, img.id);
         }
+        self.placed.clear();
         self.total_bytes = 0;
         self.next_z = PAGE_BASE_Z;
         let id = self.alloc_image_id();
+        let pid = self.alloc_placement_id();
         let z = self.alloc_z();
-        graphics::encode_rgb_upload_and_place(
-            out, rgb, w, h, id, 1, 0, row_offset, 0, 0, z, temp_dir,
-        );
-        self.record_image(id, rgb.len(), 0);
-        self.base_image_id = Some(id);
-        self.placements_count = 1;
-        self.width = w;
-        self.height = h;
+        let spec = ImageSpec {
+            width: view.w,
+            height: view.h,
+            image_id: id,
+            placement_id: pid,
+        };
+        let place = PlaceRect {
+            col: 0,
+            row: view.row_offset,
+            src_x: 0,
+            src_y: 0,
+            src_w: view.w,
+            src_h: view.h,
+            offset_x: 0,
+            offset_y: 0,
+            z,
+        };
+
+        // On SSH (no local temp_dir), pass through Chrome's already-compressed PNG
+        // instead of re-compressing 6-10 MB of raw RGB with miniz_oxide.
+        if temp_dir.is_none() {
+            if let Some(png) = view.png_bytes {
+                graphics::encode_png_upload_and_place(out, png, spec, place);
+            } else {
+                graphics::encode_rgb_upload_and_place(out, view.rgb, spec, place, temp_dir);
+            }
+        } else {
+            graphics::encode_rgb_upload_and_place(out, view.rgb, spec, place, temp_dir);
+        }
+
+        self.record_image(id, view.rgb.len(), 0);
+        self.placed.push(PlacedRect {
+            image_id: id,
+            placement_id: pid,
+            x: 0,
+            y: 0,
+            w: view.w,
+            h: view.h,
+            src_x: 0,
+            src_y: 0,
+        });
+        self.width = view.w;
+        self.height = view.h;
         self.prev_rgb.clear();
-        self.prev_rgb.extend_from_slice(rgb);
+        self.prev_rgb.extend_from_slice(view.rgb);
         self.has_deltas = false;
     }
 
     fn alloc_image_id(&mut self) -> u32 {
         let id = self.next_image_id;
         self.next_image_id = self.next_image_id.wrapping_add(1).max(10);
+        id
+    }
+
+    fn alloc_placement_id(&mut self) -> u32 {
+        let id = self.next_placement_id;
+        self.next_placement_id = self.next_placement_id.wrapping_add(1).max(2);
         id
     }
 
@@ -259,10 +402,10 @@ impl Layers {
     }
 
     fn evict_out_of_retention(&mut self, max_offset: i32, out: &mut Vec<u8>) {
-        let base_id = self.base_image_id;
         let mut kept = Vec::with_capacity(self.live_images.len());
         for img in self.live_images.drain(..) {
-            if Some(img.id) != base_id && img.y_offset.abs() > max_offset {
+            let still_placed = self.placed.iter().any(|p| p.image_id == img.id);
+            if !still_placed && img.y_offset.abs() > max_offset {
                 graphics::encode_delete_image(out, img.id);
                 self.total_bytes = self.total_bytes.saturating_sub(img.bytes);
             } else {
@@ -271,6 +414,54 @@ impl Layers {
         }
         self.live_images = kept;
     }
+}
+
+fn verify_scroll_hint(
+    prev: &[u8],
+    curr: &[u8],
+    w: u32,
+    h: u32,
+    col_w: u32,
+    dy: i32,
+) -> Vec<ScrollRegion> {
+    let overlap = (h as i32 - dy.abs()).max(0) as u32;
+    if overlap < 16 {
+        return Vec::new();
+    }
+    let (src_y0, dst_y0) = if dy > 0 {
+        (dy as u32, 0u32)
+    } else {
+        (0u32, (-dy) as u32)
+    };
+    let step = (overlap / 24).max(1);
+    let num_cols = w.div_ceil(col_w);
+    let col_step = (num_cols / 16).max(1);
+
+    let mut shifts = Vec::with_capacity(num_cols as usize);
+    for ci in 0..num_cols {
+        let matched = if ci % col_step == 0 {
+            let x0 = ci * col_w;
+            let cw = col_w.min(w - x0);
+            let mut hits = 0u32;
+            let mut total = 0u32;
+            let mut y = 0;
+            while y < overlap {
+                let s0 = (((src_y0 + y) * w + x0) * 3) as usize;
+                let d0 = (((dst_y0 + y) * w + x0) * 3) as usize;
+                let len = (cw * 3) as usize;
+                if prev[s0..s0 + len] == curr[d0..d0 + len] {
+                    hits += 1;
+                }
+                total += 1;
+                y += step;
+            }
+            total > 0 && hits * 4 >= total * 3
+        } else {
+            shifts.last().copied().unwrap_or(0) == dy
+        };
+        shifts.push(if matched { dy } else { 0 });
+    }
+    merge_column_shifts(&shifts, w, col_w)
 }
 
 pub fn detect_scroll_regions(
@@ -284,22 +475,25 @@ pub fn detect_scroll_regions(
         return Vec::new();
     }
     let num_cols = w.div_ceil(col_w);
+    let col_step = (num_cols / 16).max(4);
     let mut shifts = Vec::with_capacity(num_cols as usize);
 
     for ci in 0..num_cols {
-        let x0 = ci * col_w;
-        let cw = col_w.min(w - x0);
-        // Sample 1 in 4 columns to keep detection fast; interpolate with neighbor.
-        let dy = if ci % 4 == 0 {
+        let dy = if ci % col_step == 0 {
+            let x0 = ci * col_w;
+            let cw = col_w.min(w - x0);
             detect_column_shift(prev, curr, w, h, x0, cw)
         } else {
             shifts.last().copied().unwrap_or(0)
         };
         shifts.push(dy);
     }
+    merge_column_shifts(&shifts, w, col_w)
+}
 
+fn merge_column_shifts(shifts: &[i32], w: u32, col_w: u32) -> Vec<ScrollRegion> {
     let mut regions: Vec<ScrollRegion> = Vec::new();
-    for (ci, dy) in shifts.into_iter().enumerate() {
+    for (ci, &dy) in shifts.iter().enumerate() {
         let x0 = (ci as u32) * col_w;
         let cw = col_w.min(w - x0);
         if let Some(last) = regions.last_mut() {
@@ -314,28 +508,53 @@ pub fn detect_scroll_regions(
 }
 
 fn detect_column_shift(prev: &[u8], curr: &[u8], w: u32, h: u32, x0: u32, cw: u32) -> i32 {
-    let mut prev_hashes: HashMap<u64, Option<u32>> = HashMap::with_capacity(h as usize);
-    for y in 0..h {
-        let hash = hash_row_slice(prev, w, y, x0, cw);
-        prev_hashes
-            .entry(hash)
-            .and_modify(|v| *v = None)
-            .or_insert(Some(y));
+    let mut prev_hashes: Vec<(u64, u32)> = (0..h)
+        .map(|y| (hash_row_slice(prev, w, y, x0, cw), y))
+        .collect();
+    prev_hashes.sort_unstable_by_key(|&(hash, _)| hash);
+
+    // Keep only unique hashes in prev.
+    let mut unique: Vec<(u64, u32)> = Vec::with_capacity(h as usize);
+    let mut i = 0;
+    while i < prev_hashes.len() {
+        let mut j = i + 1;
+        while j < prev_hashes.len() && prev_hashes[j].0 == prev_hashes[i].0 {
+            j += 1;
+        }
+        if j == i + 1 {
+            unique.push(prev_hashes[i]);
+        }
+        i = j;
     }
 
-    let mut votes: HashMap<i32, u32> = HashMap::new();
+    let mut deltas: Vec<i32> = Vec::new();
     for y in 0..h {
         let hash = hash_row_slice(curr, w, y, x0, cw);
-        if let Some(Some(old_y)) = prev_hashes.get(&hash) {
-            let dy = (*old_y as i32) - (y as i32);
-            *votes.entry(dy).or_insert(0) += 1;
+        if let Ok(idx) = unique.binary_search_by_key(&hash, |&(h, _)| h) {
+            deltas.push(unique[idx].1 as i32 - y as i32);
         }
     }
+    if deltas.is_empty() {
+        return 0;
+    }
+    deltas.sort_unstable();
 
-    let (best_dy, best_votes) = votes
-        .into_iter()
-        .max_by_key(|&(_, count)| count)
-        .unwrap_or((0, 0));
+    let mut best_dy = 0i32;
+    let mut best_votes = 0u32;
+    let mut k = 0;
+    while k < deltas.len() {
+        let mut m = k + 1;
+        while m < deltas.len() && deltas[m] == deltas[k] {
+            m += 1;
+        }
+        let votes = (m - k) as u32;
+        if votes > best_votes {
+            best_votes = votes;
+            best_dy = deltas[k];
+        }
+        k = m;
+    }
+
     if best_votes >= (h / 6).max(4) {
         best_dy
     } else {
@@ -347,9 +566,18 @@ fn hash_row_slice(rgb: &[u8], w: u32, y: u32, x0: u32, cw: u32) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let start = ((y * w + x0) * 3) as usize;
     let end = start + (cw * 3) as usize;
-    for &b in &rgb[start..end] {
-        h ^= b as u64;
+    let slice = &rgb[start..end];
+    let mut i = 0;
+    while i + 8 <= slice.len() {
+        let word = u64::from_ne_bytes(slice[i..i + 8].try_into().unwrap());
+        h ^= word;
         h = h.wrapping_mul(0x100000001b3);
+        i += 8;
+    }
+    while i < slice.len() {
+        h ^= slice[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 1;
     }
     h
 }
@@ -362,9 +590,7 @@ fn find_changed_strips(prev: &[u8], curr: &[u8], w: u32, h: u32) -> (usize, Vec<
 
     for y in 0..h {
         let off = (y as usize) * row_bytes;
-        let a = &prev[off..off + row_bytes];
-        let b = &curr[off..off + row_bytes];
-        if a != b {
+        if prev[off..off + row_bytes] != curr[off..off + row_bytes] {
             changed_px += w as usize;
             if in_strip.is_none() {
                 in_strip = Some(y);
@@ -389,12 +615,10 @@ mod tests {
             for x in 0..w {
                 let idx = ((y * w + x) * 3) as usize;
                 if x < sidebar_w {
-                    // Fixed sidebar
                     rgb[idx] = 20;
                     rgb[idx + 1] = ((y * 7) % 250) as u8;
                     rgb[idx + 2] = 180;
                 } else {
-                    // Scrolling body with unique rows
                     let wy = y + scroll_y;
                     rgb[idx] = ((wy * 13) % 251) as u8;
                     rgb[idx + 1] = ((wy * 29 + x) % 251) as u8;
@@ -425,21 +649,93 @@ mod tests {
         let mut out = Vec::new();
         let mut temp = None;
 
-        layers.update(&f1, w, h, 8, 16, 0, false, &mut temp, &mut out);
+        let v1 = FrameView {
+            rgb: &f1,
+            png_bytes: None,
+            w,
+            h,
+            cell_w: 8,
+            cell_h: 16,
+            row_offset: 0,
+            force_whole: false,
+            scroll_dy_hint: None,
+        };
+        layers.update(&v1, &mut temp, &mut out);
         assert!(!out.is_empty());
 
         out.clear();
-        layers.update(&f1, w, h, 8, 16, 0, false, &mut temp, &mut out);
+        layers.update(&v1, &mut temp, &mut out);
         assert!(out.is_empty(), "identical frame should emit no bytes");
 
         let mut f2 = f1.clone();
-        // Change 2 rows
         for b in &mut f2[0..(w * 2 * 3) as usize] {
             *b = 255;
         }
-        layers.update(&f2, w, h, 8, 16, 0, false, &mut temp, &mut out);
+        let v2 = FrameView { rgb: &f2, ..v1 };
+        layers.update(&v2, &mut temp, &mut out);
         let s = String::from_utf8_lossy(&out);
         assert!(s.contains("v=2,"), "expected 2-row delta strip, got {s}");
+    }
+
+    #[test]
+    fn consecutive_scrolls_use_deltas_and_stay_fast() {
+        let w = 640;
+        let h = 480;
+        let mut layers = Layers::new();
+        let mut temp = None;
+        let mut out = Vec::new();
+
+        let f0 = make_pattern_frame(w, h, 0, 0);
+        layers.update(
+            &FrameView {
+                rgb: &f0,
+                png_bytes: None,
+                w,
+                h,
+                cell_w: 8,
+                cell_h: 16,
+                row_offset: 1,
+                force_whole: false,
+                scroll_dy_hint: None,
+            },
+            &mut temp,
+            &mut out,
+        );
+
+        let start = Instant::now();
+        for step in 1..=10u32 {
+            let f = make_pattern_frame(w, h, step * 40, 0);
+            out.clear();
+            layers.update(
+                &FrameView {
+                    rgb: &f,
+                    png_bytes: None,
+                    w,
+                    h,
+                    cell_w: 8,
+                    cell_h: 16,
+                    row_offset: 1,
+                    force_whole: false,
+                    scroll_dy_hint: Some(40),
+                },
+                &mut temp,
+                &mut out,
+            );
+            let s = String::from_utf8_lossy(&out);
+            assert!(
+                s.contains("a=p,"),
+                "step {step} should re-place shifted image instead of whole-frame upload"
+            );
+            assert!(
+                s.contains("v=40,"),
+                "step {step} should upload only 40px delta strip"
+            );
+        }
+        assert!(
+            start.elapsed().as_millis() < 500,
+            "10 scrolls took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -450,14 +746,42 @@ mod tests {
         let mut temp = None;
         let mut out = Vec::new();
         let base = make_pattern_frame(w, h, 0, 0);
-        layers.update(&base, w, h, 8, 16, 0, false, &mut temp, &mut out);
+        layers.update(
+            &FrameView {
+                rgb: &base,
+                png_bytes: None,
+                w,
+                h,
+                cell_w: 8,
+                cell_h: 16,
+                row_offset: 0,
+                force_whole: false,
+                scroll_dy_hint: None,
+            },
+            &mut temp,
+            &mut out,
+        );
 
         let mut cur = base;
         for step in 0..100u8 {
             cur[0] = step;
             out.clear();
-            layers.update(&cur, w, h, 8, 16, 0, false, &mut temp, &mut out);
+            layers.update(
+                &FrameView {
+                    rgb: &cur,
+                    png_bytes: None,
+                    w,
+                    h,
+                    cell_w: 8,
+                    cell_h: 16,
+                    row_offset: 0,
+                    force_whole: false,
+                    scroll_dy_hint: None,
+                },
+                &mut temp,
+                &mut out,
+            );
         }
-        assert!(layers.placements_count <= MAX_PLACEMENTS);
+        assert!(layers.placed.len() <= MAX_PLACEMENTS);
     }
 }
