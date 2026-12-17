@@ -107,29 +107,7 @@ impl InputParser {
             let state = std::mem::replace(&mut self.state, State::Ground);
             match state {
                 State::Ground => self.handle_ground(b, &mut out),
-                State::Esc => match b {
-                    b'[' => self.state = State::Csi(Vec::new()),
-                    b']' => self.state = State::Osc(Vec::new()),
-                    b'_' => self.state = State::Apc(Vec::new()),
-                    b'P' => self.state = State::Dcs(Vec::new()),
-                    0x1b => {
-                        out.push(TermEvent::Key(KeyEvent {
-                            code: KeyCode::Esc,
-                            mods: Modifiers::default(),
-                        }));
-                        self.state = State::Esc;
-                    }
-                    b if (0x20..0x7f).contains(&b) => {
-                        out.push(TermEvent::Key(KeyEvent {
-                            code: KeyCode::Char(b as char),
-                            mods: Modifiers {
-                                alt: true,
-                                ..Default::default()
-                            },
-                        }));
-                    }
-                    _ => {}
-                },
+                State::Esc => self.handle_esc(b, &mut out),
                 State::Csi(mut buf) => {
                     if (0x40..=0x7e).contains(&b) {
                         self.handle_csi(&buf, b, &mut out);
@@ -204,6 +182,32 @@ impl InputParser {
             }
         }
         out
+    }
+
+    fn handle_esc(&mut self, b: u8, out: &mut Vec<TermEvent>) {
+        match b {
+            b'[' => self.state = State::Csi(Vec::new()),
+            b']' => self.state = State::Osc(Vec::new()),
+            b'_' => self.state = State::Apc(Vec::new()),
+            b'P' => self.state = State::Dcs(Vec::new()),
+            0x1b => {
+                out.push(TermEvent::Key(KeyEvent {
+                    code: KeyCode::Esc,
+                    mods: Modifiers::default(),
+                }));
+                self.state = State::Esc;
+            }
+            b if (0x20..0x7f).contains(&b) => {
+                out.push(TermEvent::Key(KeyEvent {
+                    code: KeyCode::Char(b as char),
+                    mods: Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                }));
+            }
+            _ => {}
+        }
     }
 
     fn handle_ground(&mut self, b: u8, out: &mut Vec<TermEvent>) {

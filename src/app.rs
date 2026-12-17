@@ -580,17 +580,15 @@ fn handle_cdp_message(
                     }
                     EvalKind::Hints { new_tab, yank } => {
                         let (cw, ch) = term_size.cell_px();
-                        if let Some(sess) = HintSession::from_json(
-                            val_str,
-                            new_tab,
-                            yank,
-                            cw,
-                            ch,
-                            state.row_offset(),
-                            term_size.cols,
-                            term_size.rows,
+                        let grid = hints::GridMetrics {
+                            cell_w: cw,
+                            cell_h: ch,
+                            row_offset: state.row_offset(),
+                            cols: term_size.cols,
+                            rows: term_size.rows,
                             scale,
-                        ) {
+                        };
+                        if let Some(sess) = HintSession::from_json(val_str, new_tab, yank, grid) {
                             state.hints = Some(sess);
                             state.mode = Mode::Hints;
                             state.ui_dirty = true;

@@ -19,3 +19,8 @@ This file records non-trivial judgement calls made during implementation that we
 10. **PTY Writer Coalescing (`src/term/tty.rs`):** `WriterThread::submit` appends pending frames while the queued buffer is under 512 KB (only dropping/overwriting when truly backed up) so incremental `ratatui` UI diffs are never silently lost while a large page frame is flushing.
 11. **Reserved Kitty Image IDs:** Page layers allocate IDs starting at `10`, Telescope picker thumbnails use `900_000+`, and the Visual cursor sprite uses `950_000`; `Layers::reset` / `emit_whole` delete only their own tracked image IDs rather than `a=d,d=A` so page repaints never disturb `z = -1` overlays.
 12. **Zoom Levels (`src/app.rs`):** Discrete zoom levels `[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]` divide CSS viewport dimensions by `scale * (zoom_pct / 100.0)` and force whole-frame rendering whenever `zoom_pct != 100`.
+
+## Performance & Qlty Refinements
+
+13. **Optimized Dev Dependencies (`Cargo.toml`):** Added `[profile.dev.package."*"] opt-level = 2` so `png`, `miniz_oxide`, `flate2`, `fdeflate`, and `serde_json` run at near-release speed during `cargo run` while keeping `chrominal`'s own incremental compile fast.
+14. **Lazy Thumbnails & SSH PNG Pass-Through:** Tab thumbnails are generated lazily from `Layers::prev_frame()` only when opening the Telescope picker or switching tabs, and whole-frame emissions over SSH pass through Chrome's already-compressed PNG (`f=100`) instead of re-compressing raw RGB with `miniz_oxide`.

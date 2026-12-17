@@ -67,6 +67,16 @@ pub struct HintTarget {
     pub row: u16,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct GridMetrics {
+    pub cell_w: u16,
+    pub cell_h: u16,
+    pub row_offset: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub scale: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HintSession {
     pub targets: Vec<HintTarget>,
@@ -78,18 +88,7 @@ pub struct HintSession {
 }
 
 impl HintSession {
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_json(
-        raw: &str,
-        new_tab: bool,
-        yank: bool,
-        cell_w: u16,
-        cell_h: u16,
-        row_offset: u16,
-        cols: u16,
-        rows: u16,
-        scale: f64,
-    ) -> Option<Self> {
+    pub fn from_json(raw: &str, new_tab: bool, yank: bool, grid: GridMetrics) -> Option<Self> {
         let val: Value = serde_json::from_str(raw).ok()?;
         let scroll_x = val.get("scrollX").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         let scroll_y = val.get("scrollY").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -119,7 +118,7 @@ impl HintSession {
                 row: 0,
             });
         }
-        assign_cells(&mut targets, cell_w, cell_h, row_offset, cols, rows, scale);
+        assign_cells(&mut targets, grid);
         Some(Self {
             targets,
             typed: String::new(),
@@ -184,27 +183,19 @@ pub fn generate_labels(count: usize) -> Vec<String> {
     labels
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn assign_cells(
-    targets: &mut [HintTarget],
-    cell_w: u16,
-    cell_h: u16,
-    row_offset: u16,
-    cols: u16,
-    rows: u16,
-    scale: f64,
-) {
-    let cw = cell_w.max(1) as f64;
-    let ch = cell_h.max(1) as f64;
-    let max_row = rows.saturating_sub(2).max(row_offset);
+pub fn assign_cells(targets: &mut [HintTarget], grid: GridMetrics) {
+    let cw = grid.cell_w.max(1) as f64;
+    let ch = grid.cell_h.max(1) as f64;
+    let max_row = grid.rows.saturating_sub(2).max(grid.row_offset);
     let mut occupied: HashSet<(u16, u16)> = HashSet::new();
 
     for t in targets.iter_mut() {
         let label_w = t.label.len() as u16;
-        let max_col = cols.saturating_sub(label_w);
-        let mut col = (((t.left as f64) * scale / cw).floor().max(0.0) as u16).min(max_col);
-        let mut row =
-            (row_offset + ((t.top as f64) * scale / ch).floor().max(0.0) as u16).min(max_row);
+        let max_col = grid.cols.saturating_sub(label_w);
+        let mut col = (((t.left as f64) * grid.scale / cw).floor().max(0.0) as u16).min(max_col);
+        let mut row = (grid.row_offset
+            + ((t.top as f64) * grid.scale / ch).floor().max(0.0) as u16)
+            .min(max_row);
 
         // Nudge collisions by 1 cell horizontally/vertically.
         let mut attempts = 0;
@@ -310,7 +301,17 @@ mod tests {
                 row: 0,
             },
         ];
-        assign_cells(&mut targets, 8, 16, 1, 80, 24, 1.0);
+        assign_cells(
+            &mut targets,
+            GridMetrics {
+                cell_w: 8,
+                cell_h: 16,
+                row_offset: 1,
+                cols: 80,
+                rows: 24,
+                scale: 1.0,
+            },
+        );
         assert_ne!(
             (targets[0].col, targets[0].row),
             (targets[1].col, targets[1].row)

@@ -135,45 +135,9 @@ impl WriterThread {
         let state = Arc::new((Mutex::new(WriterState::default()), Condvar::new()));
         let bg = Arc::clone(&state);
         let handle = thread::spawn(move || {
-            let (lock, cvar) = &*bg;
-            loop {
-                let payload = {
-                    let mut guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    while guard.pending.is_none() && !guard.shutdown {
-                        guard = match cvar.wait(guard) {
-                            Ok(g) => g,
-                            Err(_) => return,
-                        };
-                    }
-                    if let Some(buf) = guard.pending.take() {
-                        guard.busy = true;
-                        buf
-                    } else {
-                        return;
-                    }
-                };
-
-                {
-                    let mut out = io::stdout().lock();
-                    let _ = out.write_all(b"\x1b[?2026h");
-                    let _ = out.write_all(&payload);
-                    let _ = out.write_all(b"\x1b[?2026l");
-                    let _ = out.flush();
-                }
-
-                let notify_idle = {
-                    let mut guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    guard.busy = false;
-                    cvar.notify_all();
-                    guard.pending.is_none()
-                };
-                if notify_idle {
+            while let Some(payload) = wait_next_payload(&bg) {
+                write_sync_frame(&payload);
+                if mark_writer_idle(&bg) {
                     if let Some(cb) = &on_idle {
                         cb();
                     }
@@ -221,4 +185,33 @@ impl WriterThread {
             }
         }
     }
+}
+
+fn wait_next_payload(bg: &(Mutex<WriterState>, Condvar)) -> Option<Vec<u8>> {
+    let (lock, cvar) = bg;
+    let mut guard = lock.lock().ok()?;
+    while guard.pending.is_none() && !guard.shutdown {
+        guard = cvar.wait(guard).ok()?;
+    }
+    let buf = guard.pending.take()?;
+    guard.busy = true;
+    Some(buf)
+}
+
+fn write_sync_frame(payload: &[u8]) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(b"\x1b[?2026h");
+    let _ = out.write_all(payload);
+    let _ = out.write_all(b"\x1b[?2026l");
+    let _ = out.flush();
+}
+
+fn mark_writer_idle(bg: &(Mutex<WriterState>, Condvar)) -> bool {
+    let (lock, cvar) = bg;
+    let Ok(mut guard) = lock.lock() else {
+        return false;
+    };
+    guard.busy = false;
+    cvar.notify_all();
+    guard.pending.is_none()
 }
