@@ -23,6 +23,7 @@ struct PlacedRect {
     h: u32,
     src_x: u32,
     src_y: u32,
+    z: i32,
     is_lossy: bool,
 }
 
@@ -326,7 +327,9 @@ impl Layers {
                 } else {
                     self.alloc_placement_id()
                 };
-                let z = self.alloc_z();
+                // Preserve the original z-plane so split/shifted older placements
+                // never jump above newer untouched sidebar or overlay deltas.
+                let z = p.z;
                 graphics::encode_placement(
                     out,
                     p.image_id,
@@ -354,6 +357,7 @@ impl Layers {
                     h: vis_h,
                     src_x: piece_src_x,
                     src_y,
+                    z,
                     is_lossy: p.is_lossy,
                 });
             }
@@ -472,6 +476,7 @@ impl Layers {
                 h: rect.h,
                 src_x: 0,
                 src_y: 0,
+                z,
                 is_lossy,
             });
             self.has_deltas = true;
@@ -580,6 +585,7 @@ impl Layers {
             h: view.h,
             src_x: 0,
             src_y: 0,
+            z,
             is_lossy: view.diff_tolerance > 0,
         });
         self.width = view.w;
@@ -1723,5 +1729,73 @@ mod tests {
         );
         assert_eq!(stats.mode, "scroll_delta");
         assert!(String::from_utf8_lossy(&out).contains("a=p,"));
+    }
+
+    #[test]
+    fn horizontal_split_preserves_z_order_below_sidebar_delta() {
+        let w = 160;
+        let h = 120;
+        let sidebar_w = 40;
+        let f1 = make_pattern_frame(w, h, 0, sidebar_w);
+        // Frame 2: update a small badge inside the left sidebar.
+        let mut f2 = f1.clone();
+        for y in 10..30 {
+            for x in 5..25 {
+                let off = ((y * w + x) * 3) as usize;
+                f2[off] = 250;
+                f2[off + 1] = 10;
+                f2[off + 2] = 10;
+            }
+        }
+        // Frame 3: scroll the main body down while keeping the updated sidebar badge.
+        let mut f3 = make_pattern_frame(w, h, 24, sidebar_w);
+        for y in 10..30 {
+            for x in 5..25 {
+                let off = ((y * w + x) * 3) as usize;
+                f3[off] = 250;
+                f3[off + 1] = 10;
+                f3[off + 2] = 10;
+            }
+        }
+
+        let mut layers = Layers::new();
+        let mut tx = LocalTransfer::Inline;
+        let mut out = Vec::new();
+        let base_view = |rgb| FrameView {
+            rgb,
+            png_bytes: None,
+            w,
+            h,
+            cell_w: 8,
+            cell_h: 16,
+            row_offset: 1,
+            force_whole: false,
+            detect_scroll: true,
+            diff_tolerance: 0,
+            target_cells: None,
+            scroll_dy_hint: None,
+        };
+        layers.update(&base_view(&f1), &mut tx, &mut out);
+        layers.update(&base_view(&f2), &mut tx, &mut out);
+        let sidebar_z = layers
+            .placed
+            .iter()
+            .find(|p| p.x < sidebar_w && p.w < sidebar_w)
+            .expect("sidebar delta placement")
+            .z;
+
+        let mut v3 = base_view(&f3);
+        v3.scroll_dy_hint = Some(24);
+        let stats = layers.update(&v3, &mut tx, &mut out);
+        assert_eq!(stats.mode, "scroll_delta");
+
+        // The split left piece of the base image must keep its lower z-index
+        // so it never paints stale pixels over the newer sidebar delta.
+        let base_left = layers
+            .placed
+            .iter()
+            .find(|p| p.x == 0 && p.w == sidebar_w && p.h == h)
+            .expect("split left base piece");
+        assert!(base_left.z < sidebar_z);
     }
 }
