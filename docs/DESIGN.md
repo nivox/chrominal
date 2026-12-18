@@ -44,7 +44,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
                        ┌──────────────────────────┐
            ┌──────────►│          NORMAL          │◄──────────┐
            │           └─┬──────┬──────┬───────┬──┘           │
-           │ Esc         │v     │f/F   │i or   │b             │ Shift+Esc
+           │ Esc         │v     │f/F   │i or   │b             │ Esc
            │             ▼      ▼      │focus  ▼              │ (or Ctrl-])
       ┌────┴─────┐  ┌────────┐ ┌─────┐ │  ┌─────────┐         │
       │  INSERT  │◄─┤ VISUAL │ │HINTS│ │  │ BROWSER │─────────┘
@@ -62,7 +62,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 ### Why `Insert` and `Browser` Are Separate
 * **`Insert` mode** is for typing into `<input>`, `<textarea>`, and `contenteditable` fields. Plain `Esc` returns to `Normal` and blurs the active element. It can be entered manually (`i`) or automatically when clicking/hinting an editable element (and exits to `Normal` when the element blurs).
-* **`Browser` (Passthrough) mode** forwards **every** key — including `Esc`, `Ctrl-*`, and `j`/`k` — straight to Chrome so keyboard-heavy web apps (Gmail, GitHub, Figma, Jira, in-page modals) behave natively. Only a single unambiguous escape hatch (`Shift+Esc` under Kitty keyboard protocol, or `Ctrl-]` in legacy terminals) returns to `Normal`.
+* **`Browser` (Passthrough) mode** forwards **every** key — including `Ctrl-*` and `j`/`k` — straight to Chrome so keyboard-heavy web apps (Gmail, GitHub, Figma, Jira, in-page modals) behave natively. Pressing `Esc` (or `Ctrl-]`) returns to `Normal`.
 
 ---
 
@@ -72,22 +72,23 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | Keys | Action |
 | :--- | :--- |
 | `j` / `k` / `h` / `l` | Scroll down / up / left / right (supports counts, e.g. `5j`) |
-| `d` / `u` or `Ctrl-d` / `Ctrl-u` | Scroll half-page down / up |
+| `Ctrl-d` / `Ctrl-u` (or `u`) | Scroll half-page down / up |
 | `gg` / `G` | Scroll to top / bottom |
 | `H` / `L` | History back / forward |
 | `r` / `R` | Reload / hard reload (bypass cache) |
 | `o` / `O` | Open URL or search in current tab / new tab |
 | `/` / `?` | Live **Find in Page** picker (`/` — works in main page, HTML reader overlay, and text reader with per-paragraph match counts and highlighted preview) / backward find prompt (`?`) |
 | `n` / `N` | Next / previous find match (scoped to active view) |
-| `f` / `F` / `yf` | Semantic Hints: click in current tab / open in new tab / yank link URL (main-content links get 1-char home-row keys) |
+| `f` / `F` | Incremental **Link Jump**: highlights clickable elements with visible text; type word-start prefix to narrow, and conflict-free 1-char hint labels appear as soon as enough non-successor keys remain (unique match activates immediately; `f` current tab, `F` new tab) |
+| `d` / `D` / `yf` | All **Semantic Hints**: click in current tab (`d`) / open in new tab (`D`) / yank link URL (`yf`) (main-content links get 1-char home-row keys) |
 | `gi` | Focus visible input / search box (immediately enters Insert if 1 input, or shows input-only hints) |
 | `gl` | Open Telescope **Fuzzy Link Picker** (all page links & buttons; `Enter` clicks, `Ctrl-T` opens in new tab) |
 | `gO` | Open Telescope **Outline Picker** (headings `h1`–`h4` and ARIA landmarks) |
 | `]h` / `[h` | Jump to next / previous heading (`h1`–`h4`) |
 | `gr` / `gR` | Toggle **Reader Mode** in-page HTML overlay (`gr`) / open native `ratatui` **Text Reader** (`gR`; `Tab` switches views with synchronized viewport, `Ctrl-G` opens in `$EDITOR`) |
-| `v` / `V` | Enter **Visual** (cursor) mode at mouse pointer (`v`) or via 2-char **Text-Jump** (`V`) |
-| `c` / `C` | Enter **Caret** (text) mode at active selection/mouse (`c`) or via 2-char **Text-Jump** (`C`) |
-| `i` | Enter **Insert** mode |
+| `v` / `V` | Enter **Visual** (cursor) mode via incremental word-start **Jump** (`v`) or directly at mouse pointer (`V`) |
+| `c` / `C` | Enter **Caret** (text) mode via incremental word-start **Jump** (`c`) or directly at active selection/mouse (`C`) |
+| `i` | Enter **Insert** mode (only when an editable input is focused; use `gi` to focus an input, or `b` for Browser mode) |
 | `b` | Enter **Browser** (passthrough) mode |
 | `T` | Open Telescope-style **Tab Switcher** |
 | `t` | Open new tab (focuses `o` prompt) |
@@ -123,6 +124,10 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `^` / `0` / `$` | Move caret to start / end of visual line |
 | `{` / `}` | Move caret to start / end of paragraph (supports counts) |
 | `s` | Toggle text selection (motions extend selection instead of moving) |
+| `Enter` / `Space` | Left-click at caret (returns to Normal by default; see `--after-click`) |
+| `m` | Middle-click at caret (open link in new tab) |
+| `R` | Right-click at caret |
+| `i` | Left-click at caret and enter **Insert** mode |
 | `y` | Copy active selection via OSC 52 |
 | `v` | Switch to **Visual** mode at the current caret position |
 | `Esc` | Exit selection keeping the selection (or hide caret and return to **Normal** mode) |
@@ -135,8 +140,8 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `Esc` | Cancel hints and return to **Normal** mode |
 
 ### Insert & Browser Modes
-* **Insert:** All text and editing keys go to Chrome; `Esc` blurs the focused element and returns to `Normal`. Bracketed paste forwards via `Input.insertText`.
-* **Browser:** Entered with `b`; all keys (including `Esc`) go to Chrome; `Shift+Esc` (or `Ctrl-]`) returns to `Normal`.
+* **Insert:** Activated automatically whenever an editable input field is focused (`gi`, clicking an input in Visual/Caret/Normal mode, or `i` when an input is already focused). All text and editing keys go to Chrome; `Ctrl-G` opens the focused input's current text in `$VISUAL`/`$EDITOR` and replaces the field's content on exit; `Esc` blurs the focused element and returns to `Normal`. Bracketed paste forwards via `Input.insertText`.
+* **Browser:** Entered with `b`; keys go straight to Chrome; `Esc` (or `Ctrl-]`) returns to `Normal`.
 * **Mouse:** Pointer movement, clicks (including double/triple-click tracking), drags, and wheel scrolling are forwarded to Chrome in `Normal`, `Browser`, and `Insert` modes (ignored over modals and in `Visual`/`Hints`). Unhandled right-clicks open a mouse- and keyboard-navigable TUI context menu (links, images, selection, navigation) without interfering with web apps that provide their own `contextmenu` handler.
 
 ### Inline Prompt (`o`, `O`, `/`, `?`, `:`)
@@ -147,8 +152,9 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 ## 5. Visual (Cursor) & Caret (Text) Mode Details
 
-* **Rendering:** In Visual mode, a high-contrast RGBA pointer sprite (and in Caret mode, a vertical bar caret sprite) is scaled by effective DPR at upload time (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the Visual cursor costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
-* **Caret text navigation:** Entering Caret mode (`c`) snaps to the nearest visible text node at the current mouse/cursor position; motions use Blink's `Selection.modify` (supporting counts and auto-scroll) and update the Kitty caret sprite to the focus caret's bounding rect.
+* **Rendering:** In Visual mode, a high-contrast RGBA pointer sprite (and in Caret mode, a terminal-style translucent cyan block cursor sprite with high-contrast border) is scaled by effective DPR at upload time (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the Visual cursor costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
+* **Caret text navigation:** Entering Caret mode (`c` via incremental word-start jump, or `C` directly) snaps to the nearest visible text node; motions use Blink's `Selection.modify` (supporting counts and auto-scroll) and update the Kitty block caret sprite to the focus caret's bounding rect.
+* **Post-click mode (`--after-click`):** Clicking (`Enter`/`Space`/`m`) in Visual or Caret mode returns to `Normal` by default; pass `--after-click stay` (or `CHROMINAL_AFTER_CLICK=stay`) to remain in Visual/Caret mode.
 * **Hover feedback:** Visual mode sends throttled `Input.dispatchMouseEvent(mouseMoved)` (at most every ~50 ms while moving without selection) so CSS `:hover` menus and tooltips respond naturally.
 * **Coordinates:** Bottom bar shows the cursor/caret CSS pixel coordinates `(x, y)` and `SELECT` when selection is active.
 
@@ -213,6 +219,7 @@ chrominal [OPTIONS] [URL]
 | `--format <auto\|png\|jpeg>` | `CHROMINAL_FORMAT` | `auto` | Screencast image format (`auto` switches dynamically between PNG and JPEG) |
 | `--quality <1-100>` | `CHROMINAL_QUALITY` | `85` | JPEG screencast quality |
 | `--max-fps <1-60>` | `CHROMINAL_MAX_FPS` | `30` | Maximum screencast frame rate |
+| `--after-click <normal\|stay>` | `CHROMINAL_AFTER_CLICK` | `normal` | Mode after clicking in Visual/Caret mode (`normal` exits to Normal, `stay` remains in mode) |
 | `--no-autoplay` | — | Off | Require user gesture before media autoplay |
 | `--no-top-bar` | — | Off | Start with the 1-row top bar hidden |
 | `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable layers) |
