@@ -185,7 +185,7 @@ Pressing `T` opens a centered floating overlay (collapsing to a single list pane
 ## 8. Search, URL Prompt, Clipboard & Dialogs
 
 * **Find in page (`/` / `?`):** Uses `window.find` in v1 (selects and scrolls to the match; `n`/`N` steps forward/backward). Upgrading to `CSS.highlights` for all-match highlighting and `3/12` counts is tracked as a post-v1 enhancement.
-* **URL normalization (`o` / `O`):** Recognizes full URLs (`https://...`, `file://...`), `localhost` / IP / bare hosts with dots (prepends `https://` or `http://` for local), and falls back to a web search query for plain terms.
+* **URL normalization (CLI `[URL]`, `o` / `O`, `:open`, `:tabnew`):** Recognizes full URLs (`https://...`, `file://...`), `localhost` / IP / bare hosts with dots (prepends `https://` or `http://` for local), and falls back to a web search query for plain terms.
 * **Clipboard:** Page copies (`copy`/`cut` or `navigator.clipboard.writeText`) and `yy`/`yf`/`y` emit **OSC 52** so copying works seamlessly over SSH. Pasting uses terminal bracketed paste (`CSI 200 ~ ... CSI 201 ~`) forwarded via `Input.insertText`.
 * **JS dialogs & headless notices:** `alert`, `confirm`, and `prompt` render as a small centered `ratatui` modal (`Enter` accepts, `Esc` dismisses) so Chrome never hangs. Refused passkey prompts and intercepted file choosers display a non-blocking notice in the bottom bar.
 
@@ -196,6 +196,8 @@ Pressing `T` opens a centered floating overlay (collapsing to a single list pane
 ```text
 chrominal [OPTIONS] [URL]
 ```
+
+`[URL]` is normalized using the same rules as `o`/`O` (bare domains default to `https://`, `localhost` to `http://`, omitted defaults to `about:blank`). Running `chrominal` multiple times shares the same profile as independent browser windows.
 
 | Flag | Env var | Default | Description |
 | :--- | :--- | :--- | :--- |

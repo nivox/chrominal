@@ -32,18 +32,18 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
 │ Terminal ├──────────►│ Input Thread ├──┐
 │  (PTY)   │           └──────────────┘  │   mpsc::channel
 │          │                             ▼
-│          │   ANSI +  ┌──────────────┐  ┌─────────────┐   NUL-JSON   ┌────────┐
-│          │◄──Kitty───┤ Writer Thread│◄─┤ Main Thread ├─────────────►│ Chrome │
-└──────────┘   blocks  └──────────────┘  │ (all state) │    (fd 3)    │headless│
-                                         └─────────────┘              │  =new  │
-                                               ▲   mpsc::channel      │        │
-                                               │   ┌──────────────┐   │        │
-                                               └───┤  CDP Reader  │◄──┤ (fd 4) │
-                                                   └──────────────┘   └────────┘
+│          │   ANSI +  ┌──────────────┐  ┌─────────────┐  chrominal.sock  ┌────────────┐  fd 3/4  ┌────────┐
+│          │◄──Kitty───┤ Writer Thread│◄─┤ Main Thread ├─────────────────►│Chrome Host ├─────────►│ Chrome │
+└──────────┘   blocks  └──────────────┘  │ (all state) │   (NUL-JSON)     │ (per-prof) │◄─────────┤headless│
+                                         └─────────────┘                  └────────────┘          │  =new  │
+                                               ▲   mpsc::channel                │                 └────────┘
+                                               │   ┌──────────────┐             │
+                                               └───┤  CDP Reader  │◄────────────┘
+                                                   └──────────────┘
 ```
 
 * **Input thread:** Polls raw stdin (`libc::poll`) and decodes bytes incrementally into structured events (keys, SGR/pixel mouse, bracketed paste, focus, and terminal query replies).
-* **CDP reader thread:** Blocks on Chrome's output pipe (fd 4), reading NUL-terminated JSON frames and forwarding parsed messages to the main channel.
+* **CDP reader thread:** Blocks on the client's `chrominal.sock` Unix stream, reading NUL-terminated JSON frames from the shared per-profile Chrome host and forwarding parsed messages to the main channel.
 * **Main thread:** Owns all mutable state (tabs, mode state machine, `Layers` compositor, `ratatui` buffer, pending CDP request map). Each iteration drains everything queued on the channel and coalesces bursts:
   * Multiple pending screencast frames → keep only the newest.
   * Burst of mouse moves → keep only the last.
@@ -77,6 +77,12 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
 * **Sandbox stays ON:** Never passes `--no-sandbox`.
 * **Startup watchdog (20 s):** A watchdog thread kills Chrome if it does not answer initial CDP handshakes within 20 seconds (catches macOS Keychain or Linux keyring hangs over SSH) and reports actionable guidance. On headless SSH environments where keychain prompts block startup, `--use-mock-keychain` (macOS) or `--password-store=basic` (Linux) can be used, with the documented tradeoff that cookies are stored unencrypted inside the `0700` profile directory.
 * **Clean shutdown & orphan prevention:** Handles `SIGINT`, `SIGTERM`, and `SIGHUP` (dropped SSH sessions). Sends `Browser.close` so cookies/storage flush to disk, waits up to **2 seconds**, then escalates to `SIGTERM` → `SIGKILL`. On Linux, sets `PR_SET_PDEATHSIG(SIGKILL)` in `pre_exec` so an abrupt crash of `chrominal` does not leave orphaned headless Chrome processes.
+
+### Shared Per-Profile Host (`host.rs`)
+* Multiple `chrominal` instances share a single headless Chrome process per profile, behaving like multiple windows of the same browser (shared cookies, storage, and sessions; independent viewports, tabs, and UI state).
+* On startup, `ChromeClient::connect_or_spawn` connects to `<profile>/chrominal.sock` (`0600` inside the `0700` profile directory). If no host is running, it serializes startup election with `chrominal.start.lock` and spawns a detached `--internal-chrome-host` process (`setsid()`, null stdio) that holds `chrominal.lock`, binds `chrominal.sock`, and owns the `ChromeProcess` pipes.
+* **`HostMux` CDP multiplexer:** Rewrites client JSON-RPC request IDs onto Chrome's single pipe, injects `"newWindow": true` on the first `Target.createTarget` for each additional window, isolates `Target.getTargets`, `Target.targetCreated`, `openerId`, and `sessionId` events per client, and intercepts `Browser.close` so one window cannot terminate Chrome for others.
+* When a client disconnects, the host closes only that client's targets; when the last client disconnects, the host serializes teardown with `chrominal.start.lock`, unlinks `chrominal.sock`, cleanly shuts down Chrome, and exits.
 
 ### `TabManager` & CDP Session Multiplexing (`src/tabs.rs`)
 * Enables `Target.setDiscoverTargets(true)` and attaches to each page target with `Target.attachToTarget(..., flatten: true)` so every tab has its own `sessionId` over the single pipe.
@@ -161,7 +167,7 @@ To keep SSH bandwidth and local latency minimal, each decoded PNG/JPEG is compar
 * **External browser boundary:** Zero embedded Chromium/Electron code; security updates come directly from the user's system browser.
 * **No debugging TCP port:** CDP runs strictly over inherited anonymous Unix pipes (`--remote-debugging-pipe`), inaccessible to other local users or processes.
 * **Chrome sandbox preserved:** `--no-sandbox` is never enabled by default.
-* **Isolated profile (`0700`):** Stored under `~/.local/share/chrominal/profile` (or `$XDG_DATA_HOME/chrominal/profile`), with directory ownership verification, a per-profile file lock preventing concurrent collisions, extensions disabled, and password manager/autofill pre-disabled in `Default/Preferences`.
+* **Isolated profile (`0700`) & shared Chrome host:** Stored under `~/.local/share/chrominal/profile` (or `$XDG_DATA_HOME/chrominal/profile`), with directory ownership verification, extensions disabled, and password manager/autofill pre-disabled in `Default/Preferences`. Multiple `chrominal` instances share a single auto-spawned per-profile Chrome host process over a `0600` Unix domain socket (`chrominal.sock`) inside the `0700` profile directory, acting as independent Chrome windows (each with its own tabs and viewport). The host holds `chrominal.lock` and automatically shuts down Chrome and exits when the last window closes.
 * **Private temp frames (`0700`/`0600`):** Local `t=t` frame directory is created with `mkdtemp` (`0700`, refusing symlinks in shared `$TMPDIR`) and per-file `0600` permissions so authenticated page frames cannot be read by other users.
 * **Terminal escape sanitization:** All untrusted page-sourced strings (titles, URLs, dialog messages, link labels) have control characters (`C0`, `C1`, `ESC`, `DEL`) stripped or replaced before being written to the terminal.
 
@@ -176,12 +182,13 @@ src/
 ├── app.rs             # Main thread event loop, coalescing, orchestration
 ├── tabs.rs            # TabManager, MRU, opener links, cached frames/thumbnails
 ├── hints.rs           # DOM clickable query, prefix-free codes, cell mapping
-├── profile.rs         # 0700 profile dir, ownership check, lock file, Preferences
+├── profile.rs         # 0700 profile dir, ownership check, locks, socket path, Preferences
 ├── base64.rs          # Minimal base64 encoder/decoder
 ├── engine/
 │   ├── mod.rs
-│   ├── cdp.rs         # NUL-terminated JSON pipe transport (fds 3 & 4)
-│   └── chrome.rs      # Binary discovery, launch, watchdog, screencast, Window
+│   ├── cdp.rs         # NUL-terminated JSON framing & pipe setup (fds 3 & 4)
+│   ├── chrome.rs      # Binary discovery, launch, watchdog, WindowTracker
+│   └── host.rs        # Shared per-profile Chrome host, Unix socket mux, ChromeClient
 ├── term/
 │   ├── mod.rs
 │   ├── tty.rs         # Raw termios, alternate screen, modes, writer thread
