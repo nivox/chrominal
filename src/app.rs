@@ -133,6 +133,8 @@ enum ActiveFormat {
 }
 
 const SUBSTANTIAL_PX: usize = 16_000;
+const HEAVY_PNG_BYTES: usize = 500_000;
+const BURST_PNG_BYTES: usize = 250_000;
 
 struct ScreencastController {
     pref: ScreencastFormat,
@@ -199,7 +201,11 @@ impl ScreencastController {
             return None;
         }
         if self.active == ActiveFormat::Png && substantial {
-            self.recent_frames.push_back(now);
+            let is_heavy = encoded_len >= HEAVY_PNG_BYTES || decode_total_ms >= 20.0;
+            let is_burst_candidate = encoded_len >= BURST_PNG_BYTES || decode_total_ms >= 15.0;
+            if is_burst_candidate {
+                self.recent_frames.push_back(now);
+            }
             while self
                 .recent_frames
                 .front()
@@ -207,12 +213,12 @@ impl ScreencastController {
             {
                 self.recent_frames.pop_front();
             }
-            if encoded_len >= 350_000 || decode_total_ms >= 30.0 {
+            if is_heavy {
                 self.heavy_streak = self.heavy_streak.saturating_add(1);
             } else {
                 self.heavy_streak = 0;
             }
-            if self.heavy_streak >= 2 || self.recent_frames.len() >= 4 {
+            if self.heavy_streak >= 3 || self.recent_frames.len() >= 4 {
                 self.active = ActiveFormat::Jpeg;
                 self.heavy_streak = 0;
                 self.recent_frames.clear();
@@ -234,12 +240,12 @@ impl ScreencastController {
         let now = Instant::now();
         if self
             .last_downgrade
-            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1200))
         {
             return None;
         }
-        if now.duration_since(self.last_active_change_at) >= Duration::from_millis(800)
-            && now.duration_since(last_scroll_input) >= Duration::from_millis(800)
+        if now.duration_since(self.last_active_change_at) >= Duration::from_millis(350)
+            && now.duration_since(last_scroll_input) >= Duration::from_millis(350)
         {
             self.active = ActiveFormat::Png;
             self.heavy_streak = 0;
@@ -757,11 +763,11 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         state.ready_frame = Some(df);
                     }
                 }
-                AppEvent::Cdp(msg) => {
+                AppEvent::Cdp(mut msg) => {
                     chrome.mark_received();
                     handle_cdp_message(
                         &mut state,
-                        &msg,
+                        &mut msg,
                         version_id,
                         get_targets_id,
                         &mut chrome,
@@ -1116,7 +1122,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 fn handle_cdp_message(
     state: &mut AppState,
-    msg: &Value,
+    msg: &mut Value,
     version_id: u64,
     get_targets_id: u64,
     chrome: &mut ChromeClient,
@@ -1401,14 +1407,13 @@ fn handle_cdp_message(
             }
         }
         "Page.screencastFrame" => {
-            if msg_sid == state.tabs.active_session_id() {
+            let active_sid = msg_sid.map(str::to_string);
+            if active_sid.as_deref() == state.tabs.active_session_id() {
                 state.last_cdp_frame_at = Instant::now();
                 state.pending_load_check = None;
-                let active_sid = msg_sid.unwrap_or("");
+                let active_sid = active_sid.unwrap_or_default();
                 if let Some(frame_id) = msg.pointer("/params/sessionId").and_then(|v| v.as_i64()) {
-                    chrome
-                        .ack_queue
-                        .push_back((active_sid.to_string(), frame_id));
+                    chrome.ack_queue.push_back((active_sid.clone(), frame_id));
                 }
                 if let Some(ref hs) = state.hints {
                     let sx = msg
@@ -1427,37 +1432,45 @@ fn handle_cdp_message(
                         state.ui_dirty = true;
                     }
                 }
-                if let Some(data_b64) = msg.pointer("/params/data").and_then(|v| v.as_str()) {
-                    let sy = msg
-                        .pointer("/params/metadata/scrollOffsetY")
-                        .and_then(|v| v.as_f64())
-                        .map(|v| v.round() as i32);
+                let sy = msg
+                    .pointer("/params/metadata/scrollOffsetY")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v.round() as i32);
+                let frame_id_log = msg.pointer("/params/sessionId").and_then(|v| v.as_i64());
+                let dev_w_log = msg
+                    .pointer("/params/metadata/deviceWidth")
+                    .and_then(|v| v.as_f64());
+                let dev_h_log = msg
+                    .pointer("/params/metadata/deviceHeight")
+                    .and_then(|v| v.as_f64());
+                let data_b64 = msg
+                    .pointer_mut("/params/data")
+                    .and_then(|v| match v.take() {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    });
+                if let Some(data_b64) = data_b64 {
                     if crate::trace::is_enabled() {
                         crate::trace::log(
                             "cdp_frame",
                             json!({
-                                "frame_id": msg.pointer("/params/sessionId").and_then(|v| v.as_i64()),
+                                "frame_id": frame_id_log,
                                 "b64_len": data_b64.len(),
                                 "scroll_y": sy,
-                                "dev_w": msg.pointer("/params/metadata/deviceWidth").and_then(|v| v.as_f64()),
-                                "dev_h": msg.pointer("/params/metadata/deviceHeight").and_then(|v| v.as_f64()),
+                                "dev_w": dev_w_log,
+                                "dev_h": dev_h_log,
                             }),
                         );
                     }
-                    *newest_frame = Some((
-                        state.frame_gen,
-                        active_sid.to_string(),
-                        data_b64.to_string(),
-                        sy,
-                    ));
+                    *newest_frame = Some((state.frame_gen, active_sid, data_b64, sy));
                 }
-            } else if let Some(sid) = msg_sid {
+            } else if let Some(sid) = active_sid {
                 // Always ack stale frames from background tabs so Chrome doesn't stall.
                 if let Some(frame_id) = msg.pointer("/params/sessionId").and_then(|v| v.as_i64()) {
                     let _ = chrome.send(
                         "Page.screencastFrameAck",
                         json!({ "sessionId": frame_id }),
-                        Some(sid),
+                        Some(&sid),
                     );
                 }
             }
@@ -3114,7 +3127,7 @@ fn render_decoded_frame(
                     row_offset,
                     force_whole,
                     detect_scroll,
-                    diff_tolerance: if df.is_jpeg { 4 } else { 0 },
+                    diff_tolerance: if df.is_jpeg { 8 } else { 0 },
                     target_cells,
                     scroll_dy_hint,
                 },
@@ -3153,12 +3166,7 @@ fn ms_f64(d: Duration) -> f64 {
 }
 
 fn jpeg_capture_dims(vp_w: u32, vp_h: u32) -> (u32, u32) {
-    const MAX_JPEG_WIDTH: u32 = 1280;
-    if vp_w <= MAX_JPEG_WIDTH {
-        return (vp_w, vp_h);
-    }
-    let h = ((vp_h as u64 * MAX_JPEG_WIDTH as u64) / vp_w.max(1) as u64).max(200) as u32;
-    (MAX_JPEG_WIDTH, h)
+    (vp_w, vp_h)
 }
 
 fn start_screencast(
@@ -3564,18 +3572,19 @@ mod tests {
         }
         assert_eq!(sc.active, ActiveFormat::Png);
 
-        // One heavy frame does not switch yet.
-        assert_eq!(sc.on_frame(400_000, 10.0, false, 100_000, false), None);
+        // One or two heavy frames do not switch yet.
+        assert_eq!(sc.on_frame(600_000, 10.0, false, 100_000, false), None);
+        assert_eq!(sc.on_frame(600_000, 10.0, false, 100_000, false), None);
         assert_eq!(sc.active, ActiveFormat::Png);
 
-        // Second consecutive heavy frame switches to Jpeg.
+        // Third consecutive heavy frame switches to Jpeg.
         assert_eq!(
-            sc.on_frame(400_000, 10.0, false, 100_000, false),
+            sc.on_frame(600_000, 10.0, false, 100_000, false),
             Some(ActiveFormat::Jpeg)
         );
         assert_eq!(sc.active, ActiveFormat::Jpeg);
 
-        // Idle upgrade blocked during 3s cooldown.
+        // Idle upgrade blocked during 1.2s cooldown.
         let old = Instant::now() - Duration::from_secs(5);
         sc.last_active_change_at = old;
         assert_eq!(sc.maybe_idle_upgrade(old, false), None);
@@ -3591,21 +3600,23 @@ mod tests {
         let mut fixed = ScreencastController::new(ScreencastFormat::Png, 75);
         assert_eq!(fixed.on_frame(900_000, 80.0, false, 100_000, false), None);
         assert_eq!(fixed.on_frame(900_000, 80.0, false, 100_000, false), None);
+        assert_eq!(fixed.on_frame(900_000, 80.0, false, 100_000, false), None);
         assert_eq!(fixed.active, ActiveFormat::Png);
 
         // Heavy streak decays if >2s elapsed between frames.
         let mut decay = ScreencastController::new(ScreencastFormat::Auto, 75);
-        assert_eq!(decay.on_frame(400_000, 10.0, false, 100_000, false), None);
+        assert_eq!(decay.on_frame(600_000, 10.0, false, 100_000, false), None);
+        assert_eq!(decay.on_frame(600_000, 10.0, false, 100_000, false), None);
         decay.last_frame_at = Instant::now() - Duration::from_secs(3);
-        assert_eq!(decay.on_frame(400_000, 10.0, false, 100_000, false), None);
+        assert_eq!(decay.on_frame(600_000, 10.0, false, 100_000, false), None);
         assert_eq!(decay.active, ActiveFormat::Png);
     }
 
     #[test]
-    fn jpeg_capture_dims_keeps_normal_windows_native_and_caps_4k() {
+    fn jpeg_capture_dims_keeps_native_resolution() {
         assert_eq!(jpeg_capture_dims(930, 1050), (930, 1050));
         assert_eq!(jpeg_capture_dims(1280, 720), (1280, 720));
-        assert_eq!(jpeg_capture_dims(3140, 1748), (1280, 712));
+        assert_eq!(jpeg_capture_dims(3140, 1748), (3140, 1748));
     }
 
     #[test]

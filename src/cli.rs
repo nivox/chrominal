@@ -40,7 +40,7 @@ pub fn usage() -> &'static str {
        --chrome <path>       Path or binary name of system Chrome/Chromium (env: CHROMINAL_CHROME)\n\
        --scale <f64>         Fixed device pixel ratio for Chrome screencast (env: CHROMINAL_SCALE)\n\
        --format <auto|png|jpeg>  Screencast image format (default: auto; env: CHROMINAL_FORMAT)\n\
-       --quality <1-100>     JPEG screencast quality (default: 75; env: CHROMINAL_QUALITY)\n\
+       --quality <1-100>     JPEG screencast quality (default: 85; env: CHROMINAL_QUALITY)\n\
        --no-autoplay         Require user gesture before media autoplay\n\
        --no-top-bar          Start with the 1-row top bar hidden\n\
        --whole-frame         Force whole-frame PNG rendering (env: CHROMINAL_TRANSFER=png)\n\
@@ -69,7 +69,7 @@ where
     };
     let mut quality = match env_lookup("CHROMINAL_QUALITY").filter(|s| !s.is_empty()) {
         Some(raw) => parse_quality(&raw)?,
-        None => 75,
+        None => 85,
     };
     let mut no_autoplay = false;
     let mut no_top_bar = false;
