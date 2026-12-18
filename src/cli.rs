@@ -10,12 +10,20 @@ pub enum ScreencastFormat {
     Jpeg,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RenderScale {
+    Auto,
+    Fixed(f64),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliArgs {
     pub chrome: Option<String>,
-    pub scale: f64,
+    pub scale: Option<f64>,
+    pub render_scale: RenderScale,
     pub format: ScreencastFormat,
     pub quality: u8,
+    pub max_fps: u8,
     pub no_autoplay: bool,
     pub no_top_bar: bool,
     pub whole_frame: bool,
@@ -25,8 +33,13 @@ pub struct CliArgs {
     pub show_version: bool,
 }
 
-pub fn default_scale() -> f64 {
-    if cfg!(target_os = "macos") {
+/// Infer default CSS layout scale purely from the terminal's reported cell pixel
+/// dimensions (not the host OS, since the terminal may be on a remote client or
+/// an external 1x monitor).
+///
+/// Typical 1x cells are ~7-11 x 14-23 px; 2x Retina/HiDPI cells are ~14-22 x 28-44 px.
+pub fn resolve_default_scale(cell_w: u16, cell_h: u16) -> f64 {
+    if cell_h >= 26 || cell_w >= 14 {
         2.0
     } else {
         1.0
@@ -37,16 +50,18 @@ pub fn usage() -> &'static str {
     "Usage: chrominal [OPTIONS] [URL]\n\
      \n\
      Options:\n\
-       --chrome <path>       Path or binary name of system Chrome/Chromium (env: CHROMINAL_CHROME)\n\
-       --scale <f64>         Fixed device pixel ratio for Chrome screencast (env: CHROMINAL_SCALE)\n\
+       --chrome <path>           Path or binary name of system Chrome/Chromium (env: CHROMINAL_CHROME)\n\
+       --scale <f64>             CSS layout scale factor (default: auto from terminal DPI; env: CHROMINAL_SCALE)\n\
+       --render-scale <auto|f64> Chrome render DPR (default: auto; e.g. 1.0 to save CPU on HiDPI; env: CHROMINAL_RENDER_SCALE)\n\
        --format <auto|png|jpeg>  Screencast image format (default: auto; env: CHROMINAL_FORMAT)\n\
-       --quality <1-100>     JPEG screencast quality (default: 85; env: CHROMINAL_QUALITY)\n\
-       --no-autoplay         Require user gesture before media autoplay\n\
-       --no-top-bar          Start with the 1-row top bar hidden\n\
-       --whole-frame         Force whole-frame PNG rendering (env: CHROMINAL_TRANSFER=png)\n\
-       --trace <path>        Write JSONL observability trace (env: CHROMINAL_TRACE)\n\
-       -h, --help            Print this help message\n\
-       -V, --version         Print version\n"
+       --quality <1-100>         JPEG screencast quality (default: 85; env: CHROMINAL_QUALITY)\n\
+       --max-fps <1-60>          Maximum screencast frame rate (default: 30; env: CHROMINAL_MAX_FPS)\n\
+       --no-autoplay             Require user gesture before media autoplay\n\
+       --no-top-bar              Start with the 1-row top bar hidden\n\
+       --whole-frame             Force whole-frame PNG rendering (env: CHROMINAL_TRANSFER=png)\n\
+       --trace <path>            Write JSONL observability trace (env: CHROMINAL_TRACE)\n\
+       -h, --help                Print this help message\n\
+       -V, --version             Print version\n"
 }
 
 pub fn parse_env() -> Result<CliArgs, String> {
@@ -60,8 +75,12 @@ where
 {
     let mut chrome = env_lookup("CHROMINAL_CHROME").filter(|s| !s.is_empty());
     let mut scale = match env_lookup("CHROMINAL_SCALE").filter(|s| !s.is_empty()) {
-        Some(raw) => parse_scale(&raw)?,
-        None => default_scale(),
+        Some(raw) => Some(parse_scale(&raw)?),
+        None => None,
+    };
+    let mut render_scale = match env_lookup("CHROMINAL_RENDER_SCALE").filter(|s| !s.is_empty()) {
+        Some(raw) => parse_render_scale(&raw)?,
+        None => RenderScale::Auto,
     };
     let mut format = match env_lookup("CHROMINAL_FORMAT").filter(|s| !s.is_empty()) {
         Some(raw) => parse_format(&raw)?,
@@ -70,6 +89,10 @@ where
     let mut quality = match env_lookup("CHROMINAL_QUALITY").filter(|s| !s.is_empty()) {
         Some(raw) => parse_quality(&raw)?,
         None => 85,
+    };
+    let mut max_fps = match env_lookup("CHROMINAL_MAX_FPS").filter(|s| !s.is_empty()) {
+        Some(raw) => parse_max_fps(&raw)?,
+        None => 30,
     };
     let mut no_autoplay = false;
     let mut no_top_bar = false;
@@ -128,7 +151,21 @@ where
                 let val = args
                     .get(i)
                     .ok_or_else(|| "--scale requires a value".to_string())?;
-                scale = parse_scale(val)?;
+                scale = Some(parse_scale(val)?);
+            }
+            "--render-scale" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "--render-scale requires a value".to_string())?;
+                render_scale = parse_render_scale(val)?;
+            }
+            "--max-fps" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "--max-fps requires a value".to_string())?;
+                max_fps = parse_max_fps(val)?;
             }
             "--trace" => {
                 i += 1;
@@ -141,7 +178,13 @@ where
                 chrome = Some(arg["--chrome=".len()..].to_string());
             }
             _ if arg.starts_with("--scale=") => {
-                scale = parse_scale(&arg["--scale=".len()..])?;
+                scale = Some(parse_scale(&arg["--scale=".len()..])?);
+            }
+            _ if arg.starts_with("--render-scale=") => {
+                render_scale = parse_render_scale(&arg["--render-scale=".len()..])?;
+            }
+            _ if arg.starts_with("--max-fps=") => {
+                max_fps = parse_max_fps(&arg["--max-fps=".len()..])?;
             }
             _ if arg.starts_with("--format=") => {
                 format = parse_format(&arg["--format=".len()..])?;
@@ -168,8 +211,10 @@ where
     Ok(CliArgs {
         chrome,
         scale,
+        render_scale,
         format,
         quality,
+        max_fps,
         no_autoplay,
         no_top_bar,
         whole_frame,
@@ -203,6 +248,31 @@ fn parse_quality(raw: &str) -> Result<u8, String> {
     Ok(val)
 }
 
+fn parse_max_fps(raw: &str) -> Result<u8, String> {
+    let val: u8 = raw
+        .parse()
+        .map_err(|_| format!("invalid --max-fps value: {raw}"))?;
+    if !(1..=60).contains(&val) {
+        return Err(format!("--max-fps must be between 1 and 60: {raw}"));
+    }
+    Ok(val)
+}
+
+fn parse_render_scale(raw: &str) -> Result<RenderScale, String> {
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(RenderScale::Auto);
+    }
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --render-scale value: {raw}"))?;
+    if !val.is_finite() || !(0.25..=4.0).contains(&val) {
+        return Err(format!(
+            "--render-scale must be 'auto' or between 0.25 and 4.0: {raw}"
+        ));
+    }
+    Ok(RenderScale::Fixed(val))
+}
+
 fn parse_scale(raw: &str) -> Result<f64, String> {
     let val: f64 = raw
         .parse()
@@ -231,7 +301,9 @@ mod tests {
     fn defaults_and_env_overrides() {
         let cli = parse(&[], &[]).unwrap();
         assert_eq!(cli.url, DEFAULT_URL);
-        assert_eq!(cli.scale, default_scale());
+        assert_eq!(cli.scale, None);
+        assert_eq!(cli.render_scale, RenderScale::Auto);
+        assert_eq!(cli.max_fps, 30);
         assert!(!cli.no_top_bar);
         assert!(!cli.whole_frame);
         assert!(cli.chrome.is_none());
@@ -241,12 +313,16 @@ mod tests {
             &[
                 ("CHROMINAL_CHROME", "/usr/bin/chromium"),
                 ("CHROMINAL_SCALE", "1.5"),
+                ("CHROMINAL_RENDER_SCALE", "1.0"),
+                ("CHROMINAL_MAX_FPS", "15"),
                 ("CHROMINAL_TRANSFER", "png"),
             ],
         )
         .unwrap();
         assert_eq!(cli.chrome.as_deref(), Some("/usr/bin/chromium"));
-        assert_eq!(cli.scale, 1.5);
+        assert_eq!(cli.scale, Some(1.5));
+        assert_eq!(cli.render_scale, RenderScale::Fixed(1.0));
+        assert_eq!(cli.max_fps, 15);
         assert!(cli.whole_frame);
         assert_eq!(cli.url, "https://example.com");
     }
@@ -258,21 +334,26 @@ mod tests {
                 "--chrome",
                 "/opt/chrome",
                 "--scale=2.5",
+                "--render-scale=1.0",
                 "--format=jpeg",
                 "--quality",
                 "80",
+                "--max-fps",
+                "12",
                 "--no-autoplay",
                 "--no-top-bar",
                 "--whole-frame",
                 "http://localhost:8080",
             ],
-            &[("CHROMINAL_SCALE", "1.0")],
+            &[("CHROMINAL_SCALE", "1.0"), ("CHROMINAL_MAX_FPS", "30")],
         )
         .unwrap();
         assert_eq!(cli.chrome.as_deref(), Some("/opt/chrome"));
-        assert_eq!(cli.scale, 2.5);
+        assert_eq!(cli.scale, Some(2.5));
+        assert_eq!(cli.render_scale, RenderScale::Fixed(1.0));
         assert_eq!(cli.format, ScreencastFormat::Jpeg);
         assert_eq!(cli.quality, 80);
+        assert_eq!(cli.max_fps, 12);
         assert!(cli.no_autoplay);
         assert!(cli.no_top_bar);
         assert!(cli.whole_frame);
@@ -281,10 +362,30 @@ mod tests {
         assert!(parse(&["--scale", "0"], &[]).is_err());
         assert!(parse(&["--scale", "-1"], &[]).is_err());
         assert!(parse(&["--scale", "nan"], &[]).is_err());
+        assert!(parse(&["--render-scale", "0.1"], &[]).is_err());
+        assert!(parse(&["--render-scale", "5.0"], &[]).is_err());
+        assert!(parse(&["--render-scale", "bogus"], &[]).is_err());
+        assert_eq!(
+            parse(&["--render-scale", "auto"], &[])
+                .unwrap()
+                .render_scale,
+            RenderScale::Auto
+        );
+        assert!(parse(&["--max-fps", "0"], &[]).is_err());
+        assert!(parse(&["--max-fps", "61"], &[]).is_err());
         assert!(parse(&["--format", "webp"], &[]).is_err());
         assert!(parse(&["--quality", "0"], &[]).is_err());
         assert!(parse(&["--quality", "101"], &[]).is_err());
         assert!(parse(&["--unknown"], &[]).is_err());
+    }
+
+    #[test]
+    fn resolves_hidpi_scale_from_cell_dimensions() {
+        assert_eq!(resolve_default_scale(17, 37), 2.0);
+        assert_eq!(resolve_default_scale(14, 28), 2.0);
+        assert_eq!(resolve_default_scale(13, 26), 2.0);
+        assert_eq!(resolve_default_scale(9, 19), 1.0);
+        assert_eq!(resolve_default_scale(8, 16), 1.0);
     }
 
     #[test]

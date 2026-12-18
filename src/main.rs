@@ -37,10 +37,19 @@ fn main() {
     }
     trace::init(args.trace.as_deref());
     if trace::is_enabled() {
+        let render_scale_str = match args.render_scale {
+            cli::RenderScale::Auto => "auto".to_string(),
+            cli::RenderScale::Fixed(v) => format!("{v}"),
+        };
         trace::log(
             "startup",
             serde_json::json!({
                 "scale": args.scale,
+                "render_scale": render_scale_str,
+                "format": format!("{:?}", args.format),
+                "quality": args.quality,
+                "max_fps": args.max_fps,
+                "no_autoplay": args.no_autoplay,
                 "whole_frame": args.whole_frame,
                 "url": args.url,
             }),

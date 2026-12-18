@@ -11,7 +11,7 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 
 use crate::base64;
-use crate::cli::{CliArgs, ScreencastFormat};
+use crate::cli::{self, CliArgs, RenderScale, ScreencastFormat};
 use crate::engine::cdp::{self, FrameDecoder};
 use crate::engine::chrome::{self, WindowTracker};
 use crate::engine::host::ChromeClient;
@@ -133,23 +133,42 @@ enum ActiveFormat {
     Jpeg,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreencastAction {
+    RestartScreencast,
+    UpdateMetricsAndScreencast,
+}
+
 const SUBSTANTIAL_PX: usize = 16_000;
 const HEAVY_PNG_BYTES: usize = 500_000;
 const BURST_PNG_BYTES: usize = 250_000;
+const RENDER_TIER_RATIOS: &[f64] = &[1.0, 0.75, 0.5, 0.375];
+const RENDER_TIER_EVERY_NTH: &[u8] = &[1, 1, 2, 3];
 
 struct ScreencastController {
     pref: ScreencastFormat,
     quality: u8,
+    render_scale: RenderScale,
+    max_fps: u8,
     active: ActiveFormat,
+    tier: usize,
     heavy_streak: u8,
+    slow_streak: u8,
+    fast_streak: u8,
     recent_frames: VecDeque<Instant>,
     last_downgrade: Option<Instant>,
+    last_tier_change: Option<Instant>,
     last_frame_at: Instant,
-    last_active_change_at: Instant,
+    last_any_change_at: Instant,
+    last_ack_sent_at: Option<Instant>,
+    last_frame_done_at: Instant,
+    chrome_frame_ms_ewma: f64,
+    cdp_rtt_ms_ewma: f64,
+    last_frame_cost_ms: f64,
 }
 
 impl ScreencastController {
-    fn new(pref: ScreencastFormat, quality: u8) -> Self {
+    fn new(pref: ScreencastFormat, quality: u8, render_scale: RenderScale, max_fps: u8) -> Self {
         let active = match pref {
             ScreencastFormat::Jpeg => ActiveFormat::Jpeg,
             ScreencastFormat::Auto | ScreencastFormat::Png => ActiveFormat::Png,
@@ -158,22 +177,36 @@ impl ScreencastController {
         Self {
             pref,
             quality,
+            render_scale,
+            max_fps: max_fps.clamp(1, 60),
             active,
+            tier: 0,
             heavy_streak: 0,
+            slow_streak: 0,
+            fast_streak: 0,
             recent_frames: VecDeque::new(),
             last_downgrade: None,
+            last_tier_change: None,
             last_frame_at: now,
-            last_active_change_at: now,
+            last_any_change_at: now,
+            last_ack_sent_at: None,
+            last_frame_done_at: now,
+            chrome_frame_ms_ewma: 0.0,
+            cdp_rtt_ms_ewma: 0.0,
+            last_frame_cost_ms: 0.0,
         }
     }
 
     fn clear_streak(&mut self) {
         self.heavy_streak = 0;
+        self.slow_streak = 0;
+        self.fast_streak = 0;
         self.recent_frames.clear();
     }
 
     fn on_reset(&mut self) -> Option<ActiveFormat> {
         self.clear_streak();
+        self.last_ack_sent_at = None;
         if self.pref == ScreencastFormat::Auto && self.active == ActiveFormat::Jpeg {
             self.active = ActiveFormat::Png;
             return Some(ActiveFormat::Png);
@@ -181,36 +214,131 @@ impl ScreencastController {
         None
     }
 
+    fn on_ack_sent(&mut self, now: Instant) {
+        self.last_ack_sent_at = Some(now);
+    }
+
+    fn on_cdp_frame_arrived(&mut self, now: Instant) {
+        if let Some(ack_at) = self.last_ack_sent_at.take() {
+            let ms = now.saturating_duration_since(ack_at).as_secs_f64() * 1000.0;
+            // Ignore long idle gaps where Chrome simply had nothing to paint.
+            if ms <= 1000.0 {
+                self.chrome_frame_ms_ewma = if self.chrome_frame_ms_ewma == 0.0 {
+                    ms
+                } else {
+                    self.chrome_frame_ms_ewma * 0.7 + ms * 0.3
+                };
+            }
+        }
+    }
+
+    fn on_cdp_rtt(&mut self, rtt_ms: f64) {
+        if rtt_ms.is_finite() && (0.0..=5000.0).contains(&rtt_ms) {
+            self.cdp_rtt_ms_ewma = if self.cdp_rtt_ms_ewma == 0.0 {
+                rtt_ms
+            } else {
+                self.cdp_rtt_ms_ewma * 0.7 + rtt_ms * 0.3
+            };
+        }
+    }
+
+    fn every_nth_frame(&self) -> u8 {
+        match self.render_scale {
+            RenderScale::Fixed(_) => 1,
+            RenderScale::Auto => RENDER_TIER_EVERY_NTH.get(self.tier).copied().unwrap_or(1),
+        }
+    }
+
+    fn render_dpr(&self, layout_scale: f64, zoom_pct: u16) -> f64 {
+        let eff_layout = effective_scale(layout_scale, zoom_pct);
+        match self.render_scale {
+            RenderScale::Fixed(fixed) => {
+                (fixed * (zoom_pct as f64 / 100.0)).clamp(0.25, eff_layout.max(fixed))
+            }
+            RenderScale::Auto => {
+                let ratio = RENDER_TIER_RATIOS.get(self.tier).copied().unwrap_or(1.0);
+                // Never drop below 1.0 DPR automatically: sub-1x rendering makes text
+                // blurry on 1x displays; only manual --render-scale can go below 1.0.
+                let floor = eff_layout.min(1.0);
+                (eff_layout * ratio).clamp(floor, eff_layout)
+            }
+        }
+    }
+
+    fn ack_pacing(
+        &self,
+        focused: bool,
+        overlay_open: bool,
+        last_activity: Instant,
+        last_substantial_change: Instant,
+        now: Instant,
+    ) -> (Duration, Duration) {
+        let min_interval = Duration::from_secs_f64(1.0 / (self.max_fps.max(1) as f64));
+        let act_elapsed = now.saturating_duration_since(last_activity);
+        let sub_elapsed = now.saturating_duration_since(last_substantial_change);
+        let target_interval = if !focused {
+            Duration::from_millis(500).max(min_interval)
+        } else if overlay_open {
+            Duration::from_millis(400).max(min_interval)
+        } else if act_elapsed <= Duration::from_millis(500) {
+            min_interval
+        } else if sub_elapsed <= Duration::from_millis(1500) {
+            min_interval.max(Duration::from_millis(66))
+        } else if act_elapsed <= Duration::from_secs(2) {
+            min_interval.max(Duration::from_millis(100))
+        } else {
+            min_interval.max(Duration::from_millis(400))
+        };
+
+        let cost_excess = (self.last_frame_cost_ms - 20.0).max(0.0);
+        let rtt_excess = (self.cdp_rtt_ms_ewma - 60.0).max(0.0);
+        let cooldown_ms = (cost_excess * 1.25 + rtt_excess * 0.5).min(300.0);
+        (target_interval, Duration::from_millis(cooldown_ms as u64))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn on_frame(
         &mut self,
         encoded_len: usize,
         decode_total_ms: f64,
+        layers_ms: f64,
         is_noop: bool,
         changed_px: usize,
         force_whole: bool,
-    ) -> Option<ActiveFormat> {
-        let now = Instant::now();
-        if now.duration_since(self.last_frame_at) > Duration::from_secs(2) {
+        now: Instant,
+    ) -> Option<ScreencastAction> {
+        if now.saturating_duration_since(self.last_frame_at) > Duration::from_secs(2) {
             self.heavy_streak = 0;
+            self.slow_streak = 0;
         }
         self.last_frame_at = now;
+        self.last_frame_done_at = now;
+
+        // Use pure CPU/client pipeline time (plus CDP RTT below) rather than
+        // ack-to-frame wall time, which includes idle time when the page isn't painting.
+        let client_ms = decode_total_ms + layers_ms;
+        self.last_frame_cost_ms = client_ms;
+
         let substantial = !is_noop && changed_px >= SUBSTANTIAL_PX;
-        if substantial {
-            self.last_active_change_at = now;
+        if !is_noop {
+            self.last_any_change_at = now;
         }
-        if self.pref != ScreencastFormat::Auto || force_whole {
+        if force_whole || is_noop {
             return None;
         }
-        if self.active == ActiveFormat::Png && substantial {
-            let is_heavy = encoded_len >= HEAVY_PNG_BYTES || decode_total_ms >= 20.0;
-            let is_burst_candidate = encoded_len >= BURST_PNG_BYTES || decode_total_ms >= 15.0;
+
+        if self.pref == ScreencastFormat::Auto && self.active == ActiveFormat::Png {
+            let is_heavy =
+                encoded_len >= HEAVY_PNG_BYTES || decode_total_ms >= 20.0 || client_ms >= 35.0;
+            let is_burst_candidate =
+                substantial && (encoded_len >= BURST_PNG_BYTES || decode_total_ms >= 15.0);
             if is_burst_candidate {
                 self.recent_frames.push_back(now);
             }
             while self
                 .recent_frames
                 .front()
-                .is_some_and(|t| now.duration_since(*t) > Duration::from_millis(500))
+                .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_millis(500))
             {
                 self.recent_frames.pop_front();
             }
@@ -222,9 +350,47 @@ impl ScreencastController {
             if self.heavy_streak >= 3 || self.recent_frames.len() >= 4 {
                 self.active = ActiveFormat::Jpeg;
                 self.heavy_streak = 0;
+                self.slow_streak = 0;
                 self.recent_frames.clear();
                 self.last_downgrade = Some(now);
-                return Some(ActiveFormat::Jpeg);
+                return Some(ScreencastAction::RestartScreencast);
+            }
+        }
+
+        if self.render_scale == RenderScale::Auto {
+            let format_settled =
+                self.pref != ScreencastFormat::Auto || self.active == ActiveFormat::Jpeg;
+            let tier_cooldown_ok = self
+                .last_tier_change
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500));
+            let is_overloaded = client_ms >= 30.0 || self.cdp_rtt_ms_ewma >= 80.0;
+            let is_very_fast = client_ms <= 12.0 && self.cdp_rtt_ms_ewma <= 30.0;
+            let max_tier = RENDER_TIER_RATIOS.len() - 1;
+
+            if format_settled && tier_cooldown_ok && is_overloaded {
+                self.slow_streak = self.slow_streak.saturating_add(1);
+                self.fast_streak = 0;
+                if self.slow_streak >= 3 && self.tier < max_tier {
+                    self.tier += 1;
+                    self.slow_streak = 0;
+                    self.last_tier_change = Some(now);
+                    return Some(ScreencastAction::UpdateMetricsAndScreencast);
+                }
+            } else if is_very_fast && self.tier > 0 {
+                self.fast_streak = self.fast_streak.saturating_add(1);
+                self.slow_streak = 0;
+                let upgrade_cooldown_ok = self
+                    .last_tier_change
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5));
+                if self.fast_streak >= 5 && upgrade_cooldown_ok {
+                    self.tier -= 1;
+                    self.fast_streak = 0;
+                    self.last_tier_change = Some(now);
+                    return Some(ScreencastAction::UpdateMetricsAndScreencast);
+                }
+            } else {
+                self.slow_streak = 0;
+                self.fast_streak = 0;
             }
         }
         None
@@ -234,19 +400,19 @@ impl ScreencastController {
         &mut self,
         last_scroll_input: Instant,
         force_whole: bool,
+        now: Instant,
     ) -> Option<ActiveFormat> {
         if self.pref != ScreencastFormat::Auto || force_whole || self.active != ActiveFormat::Jpeg {
             return None;
         }
-        let now = Instant::now();
         if self
             .last_downgrade
-            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1200))
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500))
         {
             return None;
         }
-        if now.duration_since(self.last_active_change_at) >= Duration::from_millis(350)
-            && now.duration_since(last_scroll_input) >= Duration::from_millis(350)
+        if now.saturating_duration_since(self.last_any_change_at) >= Duration::from_millis(500)
+            && now.saturating_duration_since(last_scroll_input) >= Duration::from_millis(500)
         {
             self.active = ActiveFormat::Png;
             self.heavy_streak = 0;
@@ -500,6 +666,8 @@ impl AppState {
         initial_url: &str,
         format: ScreencastFormat,
         quality: u8,
+        render_scale: RenderScale,
+        max_fps: u8,
         profile_dir: std::path::PathBuf,
     ) -> Self {
         Self {
@@ -535,7 +703,7 @@ impl AppState {
             caret_selecting: false,
             caret_height: 18,
             caret_count: None,
-            screencast: ScreencastController::new(format, quality),
+            screencast: ScreencastController::new(format, quality, render_scale, max_fps),
             profile_dir,
             open_picker_new_tab: None,
             live_search_active: false,
@@ -594,6 +762,9 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let (caps, mut local_tx) = graphics::probe_terminal_caps()?;
     let mut term_size = TermSize::query()?;
     let cached_cell_px = term_size.cell_px();
+    let mut layout_scale = args
+        .scale
+        .unwrap_or_else(|| cli::resolve_default_scale(cached_cell_px.0, cached_cell_px.1));
     if crate::trace::is_enabled() {
         crate::trace::log(
             "term_size",
@@ -604,6 +775,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 "height_px": term_size.height_px,
                 "cell_w": cached_cell_px.0,
                 "cell_h": cached_cell_px.1,
+                "layout_scale": layout_scale,
             }),
         );
     }
@@ -612,7 +784,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         .map_err(|e| format!("failed to enter alt screen: {e}"))?;
 
     let (mut chrome, cdp_reader) =
-        ChromeClient::connect_or_spawn(&chrome_bin, &profile_dir, args.scale, args.no_autoplay)?;
+        ChromeClient::connect_or_spawn(&chrome_bin, &profile_dir, layout_scale, args.no_autoplay)?;
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
     let input_paused = Arc::new(AtomicBool::new(false));
@@ -646,6 +818,8 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         &args.url,
         args.format,
         args.quality,
+        args.render_scale,
+        args.max_fps,
         profile_dir.clone(),
     );
 
@@ -765,7 +939,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                                 state.row_offset(),
                                                 state.viewport_rows(term_size.rows),
                                                 caps.pixel_mouse,
-                                                args.scale,
+                                                layout_scale,
                                                 state.zoom_pct,
                                                 &mut state.click_tracker,
                                                 &mut state.last_mouse_css,
@@ -779,7 +953,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                             state.row_offset(),
                                             state.viewport_rows(term_size.rows),
                                             caps.pixel_mouse,
-                                            args.scale,
+                                            layout_scale,
                                             state.zoom_pct,
                                             &mut state.click_tracker,
                                             &mut state.last_mouse_css,
@@ -807,7 +981,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                             &key,
                             &mut chrome,
                             term_size,
-                            args.scale,
+                            layout_scale,
                             &mut window_tracker,
                             &mut layers,
                             &mut extra_out,
@@ -839,7 +1013,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         get_targets_id,
                         &mut chrome,
                         term_size,
-                        args.scale,
+                        layout_scale,
                         &mut window_tracker,
                         &mut layers,
                         &mut newest_frame,
@@ -874,7 +1048,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         row_offset,
                         vp_rows,
                         caps.pixel_mouse,
-                        args.scale,
+                        layout_scale,
                         state.zoom_pct,
                         &mut state.click_tracker,
                         &mut state.last_mouse_css,
@@ -885,8 +1059,12 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 let (raw_dx, raw_dy) = std::mem::take(&mut state.pending_scroll);
                 let (_, cell_h) = term_size.cell_px();
                 let vp_height_px = (vp_rows as u32) * (cell_h as u32);
-                let (css_w, css_h) =
-                    zoomed_css_dims(term_size.width_px, vp_height_px, args.scale, state.zoom_pct);
+                let (css_w, css_h) = zoomed_css_dims(
+                    term_size.width_px,
+                    vp_height_px,
+                    layout_scale,
+                    state.zoom_pct,
+                );
                 let max_dx = (css_w as i32 / 3).max(160);
                 let max_dy = (css_h as i32 / 3).max(160);
                 let dx = raw_dx.clamp(-max_dx, max_dx);
@@ -912,7 +1090,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         row_offset,
                         vp_rows,
                         caps.pixel_mouse,
-                        args.scale,
+                        layout_scale,
                         state.zoom_pct,
                     ) {
                         let _ = chrome.send(
@@ -995,10 +1173,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 if df.gen == state.frame_gen
                     && Some(df.session_id.as_str()) == state.tabs.active_session_id()
                 {
-                    let eff_scale = effective_scale(args.scale, state.zoom_pct);
+                    let render_dpr = state.screencast.render_dpr(layout_scale, state.zoom_pct);
                     let scroll_dy_hint = match (state.last_scroll_y, df.scroll_y) {
                         (Some(prev), Some(curr)) if curr != prev => {
-                            Some(((curr - prev) as f64 * eff_scale).round() as i32)
+                            Some(((curr - prev) as f64 * render_dpr).round() as i32)
                         }
                         _ => None,
                     };
@@ -1009,7 +1187,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         || last_scroll_input.elapsed() <= Duration::from_millis(300);
                     let encoded_len = df.encoded_len;
                     let decode_total_ms = df.b64_ms + df.decode_ms;
-                    let (mode, changed_px) = render_decoded_frame(
+                    let (mode, changed_px, layers_ms) = render_decoded_frame(
                         df,
                         term_size,
                         row_offset,
@@ -1024,29 +1202,50 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                     if mode != "noop" && changed_px >= SUBSTANTIAL_PX {
                         last_substantial_change = Instant::now();
                     }
-                    if let Some(new_fmt) = state.screencast.on_frame(
+                    let now = Instant::now();
+                    if let Some(action) = state.screencast.on_frame(
                         encoded_len,
                         decode_total_ms,
+                        layers_ms,
                         mode == "noop",
                         changed_px,
                         effective_force_whole,
+                        now,
                     ) {
                         if let Some(sid) = state.tabs.active_session_id() {
-                            let _ = start_screencast(
-                                &mut chrome,
-                                sid,
-                                term_size,
-                                vp_rows,
-                                new_fmt,
-                                state.screencast.quality,
-                            );
+                            match action {
+                                ScreencastAction::RestartScreencast => {
+                                    let _ = start_screencast(
+                                        &mut chrome,
+                                        sid,
+                                        term_size,
+                                        vp_rows,
+                                        layout_scale,
+                                        state.zoom_pct,
+                                        &state.screencast,
+                                    );
+                                }
+                                ScreencastAction::UpdateMetricsAndScreencast => {
+                                    let _ = resize_viewport_zoomed(
+                                        &mut chrome,
+                                        sid,
+                                        term_size,
+                                        vp_rows,
+                                        layout_scale,
+                                        state.zoom_pct,
+                                        &state.screencast,
+                                        &mut window_tracker,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
             } else if !decoder.is_busy() {
-                if let Some(new_fmt) = state
+                if state
                     .screencast
-                    .maybe_idle_upgrade(last_scroll_input, effective_force_whole)
+                    .maybe_idle_upgrade(last_scroll_input, effective_force_whole, Instant::now())
+                    .is_some()
                 {
                     if let Some(sid) = state.tabs.active_session_id() {
                         let _ = start_screencast(
@@ -1054,8 +1253,9 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                             sid,
                             term_size,
                             vp_rows,
-                            new_fmt,
-                            state.screencast.quality,
+                            layout_scale,
+                            state.zoom_pct,
+                            &state.screencast,
                         );
                     }
                 }
@@ -1134,43 +1334,47 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         sid,
                         term_size,
                         vp_rows,
-                        state.screencast.active,
-                        state.screencast.quality,
+                        layout_scale,
+                        state.zoom_pct,
+                        &state.screencast,
                     );
                 }
             }
         }
 
         if let Some(sid) = state.tabs.active_session_id() {
-            let ack_interval = if !focused {
-                Duration::from_millis(500)
-            } else if last_activity.elapsed() <= Duration::from_millis(500)
-                || last_substantial_change.elapsed() <= Duration::from_millis(1500)
-            {
-                Duration::from_millis(33)
-            } else if last_activity.elapsed() <= Duration::from_secs(2) {
-                Duration::from_millis(100)
-            } else {
-                Duration::from_millis(400)
-            };
+            let now = Instant::now();
+            let overlay_open = !matches!(state.overlay, Overlay::None);
+            let (ack_interval, cooldown) = state.screencast.ack_pacing(
+                focused,
+                overlay_open,
+                last_activity,
+                last_substantial_change,
+                now,
+            );
             if writer.is_idle()
                 && !decoder.is_busy()
                 && state.ready_frame.is_none()
                 && !chrome.ack_queue.is_empty()
-                && last_ack.elapsed() >= ack_interval
+                && now.saturating_duration_since(last_ack) >= ack_interval
+                && now.saturating_duration_since(state.screencast.last_frame_done_at) >= cooldown
             {
                 if let Ok(true) = chrome.ack_one_for_session(sid) {
+                    state.screencast.on_ack_sent(now);
                     if crate::trace::is_enabled() {
                         crate::trace::log(
                             "ack",
                             json!({
                                 "count": 1,
                                 "interval_ms": ack_interval.as_millis() as u64,
+                                "cooldown_ms": cooldown.as_millis() as u64,
+                                "chrome_ms": (state.screencast.chrome_frame_ms_ewma * 100.0).round() / 100.0,
+                                "cdp_rtt_ms": (state.screencast.cdp_rtt_ms_ewma * 100.0).round() / 100.0,
                             }),
                         );
                     }
                 }
-                last_ack = Instant::now();
+                last_ack = now;
             }
         }
 
@@ -1179,6 +1383,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             if let Ok(new_size) = TermSize::poll_ioctl(cached_cell_px) {
                 if new_size != term_size {
                     term_size = new_size;
+                    if args.scale.is_none() {
+                        let (cw, ch) = term_size.cell_px();
+                        layout_scale = cli::resolve_default_scale(cw, ch);
+                    }
                     terminal.backend_mut().resize(
                         term_size.cols,
                         term_size.rows,
@@ -1191,7 +1399,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         &mut state,
                         &mut layers,
                         term_size,
-                        args.scale,
+                        layout_scale,
                         &mut out,
                     );
                     decoder.clear_pending();
@@ -1205,10 +1413,9 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                             sid,
                             term_size,
                             state.viewport_rows(term_size.rows),
-                            args.scale,
+                            layout_scale,
                             state.zoom_pct,
-                            state.screencast.active,
-                            state.screencast.quality,
+                            &state.screencast,
                             &mut window_tracker,
                         );
                     }
@@ -1254,6 +1461,9 @@ fn handle_cdp_message(
     extra_out: &mut Vec<u8>,
 ) -> Result<(), String> {
     if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+        if let Some(rtt_ms) = chrome.take_rtt_ms(id) {
+            state.screencast.on_cdp_rtt(rtt_ms);
+        }
         if id == version_id {
             if let Some(ua) = msg.pointer("/result/userAgent").and_then(|v| v.as_str()) {
                 state.user_agent = Some(ua.to_string());
@@ -1317,8 +1527,7 @@ fn handle_cdp_message(
                         vp_rows,
                         scale,
                         state.zoom_pct,
-                        state.screencast.active,
-                        state.screencast.quality,
+                        &state.screencast,
                         wt,
                     )?;
                     if !state.initial_navigated {
@@ -1725,7 +1934,9 @@ fn handle_cdp_message(
         "Page.screencastFrame" => {
             let active_sid = msg_sid.map(str::to_string);
             if active_sid.as_deref() == state.tabs.active_session_id() {
-                state.last_cdp_frame_at = Instant::now();
+                let now = Instant::now();
+                state.last_cdp_frame_at = now;
+                state.screencast.on_cdp_frame_arrived(now);
                 state.pending_load_check = None;
                 let active_sid = active_sid.unwrap_or_default();
                 if let Some(frame_id) = msg.pointer("/params/sessionId").and_then(|v| v.as_i64()) {
@@ -1999,8 +2210,7 @@ fn activate_current_tab_screencast(
                 vp_rows,
                 scale,
                 state.zoom_pct,
-                state.screencast.active,
-                state.screencast.quality,
+                &state.screencast,
                 wt,
             );
         }
@@ -3499,8 +3709,7 @@ fn submit_prompt(
                             state.viewport_rows(term_size.rows),
                             scale,
                             state.zoom_pct,
-                            state.screencast.active,
-                            state.screencast.quality,
+                            &state.screencast,
                             wt,
                         );
                     }
@@ -4177,7 +4386,7 @@ fn render_decoded_frame(
     layers: &mut Layers,
     local_tx: &mut LocalTransfer,
     out: &mut Vec<u8>,
-) -> (&'static str, usize) {
+) -> (&'static str, usize, f64) {
     let t_lay0 = Instant::now();
     let before_out = out.len();
     let fmt_str = if df.is_jpeg { "jpeg" } else { "png" };
@@ -4217,6 +4426,7 @@ fn render_decoded_frame(
             (
                 "whole_png",
                 (term_size.width_px as usize) * (vp_rows as usize * cell_h as usize),
+                lay_ms,
             )
         }
         DecodedPayload::Rgb {
@@ -4274,7 +4484,7 @@ fn render_decoded_frame(
                     }),
                 );
             }
-            (stats.mode, stats.changed_px)
+            (stats.mode, stats.changed_px, lay_ms)
         }
     }
 }
@@ -4283,8 +4493,10 @@ fn ms_f64(d: Duration) -> f64 {
     (d.as_secs_f64() * 1000.0 * 100.0).round() / 100.0
 }
 
-fn jpeg_capture_dims(vp_w: u32, vp_h: u32) -> (u32, u32) {
-    (vp_w, vp_h)
+fn capture_dims(css_w: u32, css_h: u32, render_dpr: f64, max_w: u32, max_h: u32) -> (u32, u32) {
+    let w = ((css_w as f64) * render_dpr).round().max(1.0) as u32;
+    let h = ((css_h as f64) * render_dpr).round().max(1.0) as u32;
+    (w.min(max_w.max(1)), h.min(max_h.max(1)))
 }
 
 fn start_screencast(
@@ -4292,52 +4504,51 @@ fn start_screencast(
     sid: &str,
     term_size: TermSize,
     vp_rows: u16,
-    fmt: ActiveFormat,
-    quality: u8,
+    layout_scale: f64,
+    zoom_pct: u16,
+    sc: &ScreencastController,
 ) -> Result<(), String> {
     let (_, cell_h) = term_size.cell_px();
     let vp_height_px = (vp_rows as u32) * (cell_h as u32);
+    let (css_w, css_h) = zoomed_css_dims(term_size.width_px, vp_height_px, layout_scale, zoom_pct);
+    let render_dpr = sc.render_dpr(layout_scale, zoom_pct);
+    let (mw, mh) = capture_dims(
+        css_w,
+        css_h,
+        render_dpr,
+        term_size.width_px as u32,
+        vp_height_px,
+    );
+    let every_nth = sc.every_nth_frame();
     // Ack any pending frames before stopping so Chromium cleanly restarts the capturer.
     chrome.flush_and_clear_acks();
     let _ = chrome.send("Page.stopScreencast", json!({}), Some(sid));
-    let (max_w, max_h, params) = match fmt {
-        ActiveFormat::Png => {
-            let mw = term_size.width_px as u32;
-            let mh = vp_height_px;
-            (
-                mw,
-                mh,
-                json!({
-                    "format": "png",
-                    "maxWidth": mw,
-                    "maxHeight": mh,
-                    "everyNthFrame": 1,
-                }),
-            )
-        }
-        ActiveFormat::Jpeg => {
-            let (mw, mh) = jpeg_capture_dims(term_size.width_px as u32, vp_height_px);
-            (
-                mw,
-                mh,
-                json!({
-                    "format": "jpeg",
-                    "quality": quality,
-                    "maxWidth": mw,
-                    "maxHeight": mh,
-                    "everyNthFrame": 1,
-                }),
-            )
-        }
+    let params = match sc.active {
+        ActiveFormat::Png => json!({
+            "format": "png",
+            "maxWidth": mw,
+            "maxHeight": mh,
+            "everyNthFrame": every_nth,
+        }),
+        ActiveFormat::Jpeg => json!({
+            "format": "jpeg",
+            "quality": sc.quality,
+            "maxWidth": mw,
+            "maxHeight": mh,
+            "everyNthFrame": every_nth,
+        }),
     };
     if crate::trace::is_enabled() {
         crate::trace::log(
             "screencast_format",
             json!({
-                "format": match fmt { ActiveFormat::Png => "png", ActiveFormat::Jpeg => "jpeg" },
-                "max_w": max_w,
-                "max_h": max_h,
-                "quality": quality,
+                "format": match sc.active { ActiveFormat::Png => "png", ActiveFormat::Jpeg => "jpeg" },
+                "max_w": mw,
+                "max_h": mh,
+                "quality": sc.quality,
+                "render_dpr": (render_dpr * 100.0).round() / 100.0,
+                "every_nth_frame": every_nth,
+                "tier": sc.tier,
             }),
         );
     }
@@ -4351,28 +4562,27 @@ fn resize_viewport_zoomed(
     sid: &str,
     term_size: TermSize,
     vp_rows: u16,
-    scale: f64,
+    layout_scale: f64,
     zoom_pct: u16,
-    fmt: ActiveFormat,
-    quality: u8,
+    sc: &ScreencastController,
     wt: &mut WindowTracker,
 ) -> Result<(), String> {
     let (_, cell_h) = term_size.cell_px();
     let vp_height_px = (vp_rows as u32) * (cell_h as u32);
-    let eff_scale = effective_scale(scale, zoom_pct);
-    let (css_w, css_h) = zoomed_css_dims(term_size.width_px, vp_height_px, scale, zoom_pct);
+    let (css_w, css_h) = zoomed_css_dims(term_size.width_px, vp_height_px, layout_scale, zoom_pct);
+    let render_dpr = sc.render_dpr(layout_scale, zoom_pct);
     let _ = wt.desired_window_bounds((css_w, css_h));
     chrome.send(
         "Emulation.setDeviceMetricsOverride",
         json!({
             "width": css_w,
             "height": css_h,
-            "deviceScaleFactor": eff_scale,
+            "deviceScaleFactor": render_dpr,
             "mobile": false,
         }),
         Some(sid),
     )?;
-    start_screencast(chrome, sid, term_size, vp_rows, fmt, quality)?;
+    start_screencast(chrome, sid, term_size, vp_rows, layout_scale, zoom_pct, sc)?;
     Ok(())
 }
 
@@ -4773,8 +4983,7 @@ fn apply_zoom(
             state.viewport_rows(term_size.rows),
             scale,
             new_zoom,
-            state.screencast.active,
-            state.screencast.quality,
+            &state.screencast,
             wt,
         );
     }
@@ -4836,60 +5045,264 @@ mod tests {
 
     #[test]
     fn screencast_controller_adapts_with_hysteresis() {
-        let mut sc = ScreencastController::new(ScreencastFormat::Auto, 75);
+        let mut sc = ScreencastController::new(ScreencastFormat::Auto, 75, RenderScale::Auto, 30);
+        let t0 = Instant::now();
         assert_eq!(sc.active, ActiveFormat::Png);
 
-        // Tiny deltas in Png mode never trigger burst downgrade.
-        for _ in 0..6 {
-            assert_eq!(sc.on_frame(50_000, 5.0, false, 500, false), None);
+        // Tiny fast deltas in Png mode never trigger burst downgrade.
+        for i in 0..6 {
+            let now = t0 + Duration::from_millis(i * 40);
+            assert_eq!(sc.on_frame(50_000, 5.0, 2.0, false, 500, false, now), None);
         }
         assert_eq!(sc.active, ActiveFormat::Png);
 
         // One or two heavy frames do not switch yet.
-        assert_eq!(sc.on_frame(600_000, 10.0, false, 100_000, false), None);
-        assert_eq!(sc.on_frame(600_000, 10.0, false, 100_000, false), None);
+        let t1 = t0 + Duration::from_millis(300);
+        assert_eq!(
+            sc.on_frame(600_000, 10.0, 4.0, false, 100_000, false, t1),
+            None
+        );
+        assert_eq!(
+            sc.on_frame(
+                600_000,
+                10.0,
+                4.0,
+                false,
+                100_000,
+                false,
+                t1 + Duration::from_millis(40)
+            ),
+            None
+        );
         assert_eq!(sc.active, ActiveFormat::Png);
 
         // Third consecutive heavy frame switches to Jpeg.
+        let t_down = t1 + Duration::from_millis(80);
         assert_eq!(
-            sc.on_frame(600_000, 10.0, false, 100_000, false),
-            Some(ActiveFormat::Jpeg)
+            sc.on_frame(600_000, 10.0, 4.0, false, 100_000, false, t_down),
+            Some(ScreencastAction::RestartScreencast)
         );
         assert_eq!(sc.active, ActiveFormat::Jpeg);
 
-        // Idle upgrade blocked during 1.2s cooldown.
-        let old = Instant::now() - Duration::from_secs(5);
-        sc.last_active_change_at = old;
-        assert_eq!(sc.maybe_idle_upgrade(old, false), None);
+        // Idle upgrade blocked during 1.5s cooldown.
+        assert_eq!(
+            sc.maybe_idle_upgrade(t0, false, t_down + Duration::from_millis(1000)),
+            None
+        );
 
-        // Tiny CSS-pulse deltas and noops do not block idle upgrade back to Png.
-        sc.last_downgrade = Some(old);
-        assert_eq!(sc.on_frame(60_000, 4.0, false, 500, false), None);
-        assert_eq!(sc.on_frame(60_000, 4.0, true, 0, false), None);
-        assert_eq!(sc.maybe_idle_upgrade(old, false), Some(ActiveFormat::Png));
+        // Active small animation blocks idle upgrade back to Png (prevents N100 PNG trap).
+        let t_anim = t_down + Duration::from_secs(2);
+        assert_eq!(
+            sc.on_frame(60_000, 4.0, 2.0, false, 500, false, t_anim),
+            None
+        );
+        assert_eq!(
+            sc.maybe_idle_upgrade(t0, false, t_anim + Duration::from_millis(200)),
+            None
+        );
+
+        // Once genuinely idle (>=500ms without non-noop changes), upgrades back to Png.
+        assert_eq!(
+            sc.maybe_idle_upgrade(t0, false, t_anim + Duration::from_millis(600)),
+            Some(ActiveFormat::Png)
+        );
         assert_eq!(sc.active, ActiveFormat::Png);
 
-        // Fixed format never switches.
-        let mut fixed = ScreencastController::new(ScreencastFormat::Png, 75);
-        assert_eq!(fixed.on_frame(900_000, 80.0, false, 100_000, false), None);
-        assert_eq!(fixed.on_frame(900_000, 80.0, false, 100_000, false), None);
-        assert_eq!(fixed.on_frame(900_000, 80.0, false, 100_000, false), None);
+        // Small animation with heavy PNGs still downgrades to Jpeg (fixes N100 PNG trap).
+        let t_png = t_anim + Duration::from_secs(1);
+        assert_eq!(
+            sc.on_frame(2_800_000, 45.0, 5.0, false, 500, false, t_png),
+            None
+        );
+        assert_eq!(
+            sc.on_frame(
+                2_800_000,
+                45.0,
+                5.0,
+                false,
+                500,
+                false,
+                t_png + Duration::from_millis(100)
+            ),
+            None
+        );
+        assert_eq!(
+            sc.on_frame(
+                2_800_000,
+                45.0,
+                5.0,
+                false,
+                500,
+                false,
+                t_png + Duration::from_millis(200)
+            ),
+            Some(ScreencastAction::RestartScreencast)
+        );
+        assert_eq!(sc.active, ActiveFormat::Jpeg);
+
+        // Fixed format never switches format.
+        let mut fixed =
+            ScreencastController::new(ScreencastFormat::Png, 75, RenderScale::Fixed(2.0), 30);
+        for i in 0..4 {
+            assert_eq!(
+                fixed.on_frame(
+                    900_000,
+                    80.0,
+                    10.0,
+                    false,
+                    100_000,
+                    false,
+                    t0 + Duration::from_millis(i * 100)
+                ),
+                None
+            );
+        }
         assert_eq!(fixed.active, ActiveFormat::Png);
 
         // Heavy streak decays if >2s elapsed between frames.
-        let mut decay = ScreencastController::new(ScreencastFormat::Auto, 75);
-        assert_eq!(decay.on_frame(600_000, 10.0, false, 100_000, false), None);
-        assert_eq!(decay.on_frame(600_000, 10.0, false, 100_000, false), None);
-        decay.last_frame_at = Instant::now() - Duration::from_secs(3);
-        assert_eq!(decay.on_frame(600_000, 10.0, false, 100_000, false), None);
+        let mut decay =
+            ScreencastController::new(ScreencastFormat::Auto, 75, RenderScale::Auto, 30);
+        assert_eq!(
+            decay.on_frame(600_000, 10.0, 4.0, false, 100_000, false, t0),
+            None
+        );
+        assert_eq!(
+            decay.on_frame(
+                600_000,
+                10.0,
+                4.0,
+                false,
+                100_000,
+                false,
+                t0 + Duration::from_millis(50)
+            ),
+            None
+        );
+        assert_eq!(
+            decay.on_frame(
+                600_000,
+                10.0,
+                4.0,
+                false,
+                100_000,
+                false,
+                t0 + Duration::from_secs(4)
+            ),
+            None
+        );
         assert_eq!(decay.active, ActiveFormat::Png);
     }
 
     #[test]
-    fn jpeg_capture_dims_keeps_native_resolution() {
-        assert_eq!(jpeg_capture_dims(930, 1050), (930, 1050));
-        assert_eq!(jpeg_capture_dims(1280, 720), (1280, 720));
-        assert_eq!(jpeg_capture_dims(3140, 1748), (3140, 1748));
+    fn adaptive_render_dpr_tiers_and_duty_cycle_pacing() {
+        let mut sc = ScreencastController::new(ScreencastFormat::Jpeg, 85, RenderScale::Auto, 30);
+        let t0 = Instant::now();
+        assert_eq!(sc.tier, 0);
+        assert!((sc.render_dpr(2.0, 100) - 2.0).abs() < 1e-6);
+        assert_eq!(sc.every_nth_frame(), 1);
+
+        // Idle gaps (e.g. 300ms between ack and next paint) with fast client_ms
+        // must NOT trigger false overload on fast machines.
+        for i in 0..4 {
+            let ack_t = t0 + Duration::from_millis(i * 400);
+            let frame_t = ack_t + Duration::from_millis(300);
+            sc.on_ack_sent(ack_t);
+            sc.on_cdp_frame_arrived(frame_t);
+            assert_eq!(
+                sc.on_frame(100_000, 6.0, 2.0, false, 50_000, false, frame_t),
+                None
+            );
+        }
+        assert_eq!(sc.tier, 0);
+
+        // 3 consecutive slow frames (client_ms >= 30ms) step down to tier 1 (0.75x = 1.5 DPR).
+        let t_slow = t0 + Duration::from_secs(2);
+        for i in 0..2 {
+            assert_eq!(
+                sc.on_frame(
+                    400_000,
+                    28.0,
+                    10.0,
+                    false,
+                    50_000,
+                    false,
+                    t_slow + Duration::from_millis(i * 100)
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            sc.on_frame(
+                400_000,
+                28.0,
+                10.0,
+                false,
+                50_000,
+                false,
+                t_slow + Duration::from_millis(200)
+            ),
+            Some(ScreencastAction::UpdateMetricsAndScreencast)
+        );
+        assert_eq!(sc.tier, 1);
+        assert!((sc.render_dpr(2.0, 100) - 1.5).abs() < 1e-6);
+        // On a 1x display, auto render DPR never drops below 1.0 (keeps text crisp).
+        assert!((sc.render_dpr(1.0, 100) - 1.0).abs() < 1e-6);
+
+        // After 1.5s cooldown, 3 more slow frames step down to tier 2 (0.5x = 1.0 DPR, everyNthFrame=2).
+        let t1 = t_slow + Duration::from_secs(2);
+        for i in 0..2 {
+            assert_eq!(
+                sc.on_frame(
+                    300_000,
+                    28.0,
+                    10.0,
+                    false,
+                    50_000,
+                    false,
+                    t1 + Duration::from_millis(i * 100)
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            sc.on_frame(
+                300_000,
+                28.0,
+                10.0,
+                false,
+                50_000,
+                false,
+                t1 + Duration::from_millis(200)
+            ),
+            Some(ScreencastAction::UpdateMetricsAndScreencast)
+        );
+        assert_eq!(sc.tier, 2);
+        assert!((sc.render_dpr(2.0, 100) - 1.0).abs() < 1e-6);
+        assert!((sc.render_dpr(1.0, 100) - 1.0).abs() < 1e-6);
+        assert_eq!(sc.every_nth_frame(), 2);
+
+        // Duty-cycle cooldown kicks in after slow frames, and overlay throttles ACKs.
+        let (interval_active, cooldown_slow) = sc.ack_pacing(true, false, t1, t1, t1);
+        assert_eq!(interval_active, Duration::from_secs_f64(1.0 / 30.0));
+        assert!(cooldown_slow >= Duration::from_millis(20));
+
+        let (interval_overlay, _) = sc.ack_pacing(true, true, t1, t1, t1);
+        assert_eq!(interval_overlay, Duration::from_millis(400));
+
+        // Fixed render_scale pins DPR and --max-fps caps active interval.
+        let fixed =
+            ScreencastController::new(ScreencastFormat::Jpeg, 85, RenderScale::Fixed(1.0), 10);
+        assert!((fixed.render_dpr(2.0, 100) - 1.0).abs() < 1e-6);
+        let (interval_10fps, cooldown_fast) = fixed.ack_pacing(true, false, t1, t1, t1);
+        assert_eq!(interval_10fps, Duration::from_millis(100));
+        assert_eq!(cooldown_fast, Duration::ZERO);
+    }
+
+    #[test]
+    fn capture_dims_scales_by_render_dpr() {
+        assert_eq!(capture_dims(1343, 1554, 2.0, 2686, 3108), (2686, 3108));
+        assert_eq!(capture_dims(1343, 1554, 1.0, 2686, 3108), (1343, 1554));
+        assert_eq!(capture_dims(1343, 1554, 1.5, 2686, 3108), (2015, 2331));
     }
 
     #[test]

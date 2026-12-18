@@ -25,6 +25,7 @@ pub struct ChromeClient {
     next_id: u64,
     received_any: bool,
     pub ack_queue: VecDeque<(String, i64)>,
+    pending_rtts: VecDeque<(u64, Instant)>,
 }
 
 impl ChromeClient {
@@ -38,6 +39,7 @@ impl ChromeClient {
                 next_id: 1,
                 received_any: false,
                 ack_queue: VecDeque::new(),
+                pending_rtts: VecDeque::new(),
             },
             reader,
         ))
@@ -137,7 +139,19 @@ impl ChromeClient {
             );
         }
         cdp::write_frame(&mut self.writer, &msg)?;
+        if method != "Page.screencastFrameAck" {
+            if self.pending_rtts.len() >= 32 {
+                self.pending_rtts.pop_front();
+            }
+            self.pending_rtts.push_back((id, Instant::now()));
+        }
         Ok(id)
+    }
+
+    pub fn take_rtt_ms(&mut self, id: u64) -> Option<f64> {
+        let pos = self.pending_rtts.iter().position(|(rid, _)| *rid == id)?;
+        let (_, sent_at) = self.pending_rtts.remove(pos)?;
+        Some(sent_at.elapsed().as_secs_f64() * 1000.0)
     }
 
     pub fn flush_and_clear_acks(&mut self) {
