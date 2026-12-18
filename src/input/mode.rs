@@ -40,6 +40,9 @@ pub enum PickerPayload {
         utf16_start: usize,
         utf16_len: usize,
     },
+    ReaderSearchMatch {
+        line_idx: usize,
+    },
 }
 
 pub enum Overlay {

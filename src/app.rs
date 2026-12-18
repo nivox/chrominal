@@ -650,6 +650,7 @@ enum EvalKind {
     TextJump,
     LiveSearch { gen: u64 },
     Reader { text_mode: bool },
+    ReaderSwitchToText,
     SnapCursor,
     CaretRect,
     YankUnderCursor,
@@ -698,6 +699,7 @@ struct AppState {
     live_search_gen: u64,
     launch_chrome_on_exit: bool,
     reader_overlay_active: bool,
+    suspended_reader: Option<ReaderState>,
     last_reader_article: Option<ExtractedArticle>,
     pending_editor: bool,
     last_cdp_frame_at: Instant,
@@ -758,6 +760,7 @@ impl AppState {
             live_search_gen: 0,
             launch_chrome_on_exit: false,
             reader_overlay_active: false,
+            suspended_reader: None,
             last_reader_article: None,
             pending_editor: false,
             last_cdp_frame_at: Instant::now(),
@@ -1822,24 +1825,20 @@ fn handle_cdp_message(
                                 let items: Vec<PickerItem<PickerPayload>> = matches
                                     .into_iter()
                                     .map(|m| {
-                                        let loc = if m.heading.is_empty() {
-                                            format!("§ Top of page ({}%)", m.pct)
-                                        } else {
-                                            format!("§ {} ({}%)", m.heading, m.pct)
-                                        };
-                                        let preview = format!("{loc}\n\n{}", m.para);
-                                        PickerItem {
-                                            id: PickerPayload::SearchMatch {
+                                        format_search_picker_item(
+                                            PickerPayload::SearchMatch {
                                                 node_idx: m.node_idx,
                                                 utf16_start: m.utf16_start,
                                                 utf16_len: m.utf16_len,
                                             },
-                                            title: format!("{:>3}%  {}", m.pct, m.word),
-                                            subtitle: String::new(),
-                                            active_marker: false,
-                                            thumbnail: None,
-                                            preview_text: Some(preview),
-                                        }
+                                            SearchItemMeta {
+                                                pct: m.pct,
+                                                word: &m.word,
+                                                heading: &m.heading,
+                                                para: &m.para,
+                                                count: m.count,
+                                            },
+                                        )
                                     })
                                     .collect();
                                 p.set_raw_items(items);
@@ -1849,27 +1848,23 @@ fn handle_cdp_message(
                     }
                     EvalKind::Reader { text_mode } => {
                         if let Some(article) = ExtractedArticle::from_json(val_str) {
+                            let pos = article.scroll_pos.clone();
                             state.last_reader_article = Some(article.clone());
                             if text_mode {
                                 if state.reader_overlay_active {
                                     if let Some(sid) = state.tabs.active_session_id() {
                                         let _ = chrome.send(
                                             "Runtime.evaluate",
-                                            json!({ "expression": reader::READER_OVERLAY_REMOVE_JS }),
+                                            json!({ "expression": reader::reader_overlay_remove_js(true) }),
                                             Some(sid),
                                         );
                                     }
                                     state.reader_overlay_active = false;
                                 }
-                                state.overlay = Overlay::Reader(ReaderState::new(article));
+                                state.overlay = Overlay::Reader(ReaderState::new_at(article, pos));
                                 state.ui_dirty = true;
                             } else if let Some(sid) = state.tabs.active_session_id() {
-                                let expr = reader::reader_overlay_mount_js(
-                                    &article.title,
-                                    &article.url,
-                                    &article.byline,
-                                    &article.html,
-                                );
+                                let expr = reader::reader_overlay_mount_js(&article, Some(&pos));
                                 let _ = chrome.send(
                                     "Runtime.evaluate",
                                     json!({ "expression": expr }),
@@ -1882,6 +1877,13 @@ fn handle_cdp_message(
                             }
                         } else {
                             state.set_notice("Could not extract readable article");
+                        }
+                    }
+                    EvalKind::ReaderSwitchToText => {
+                        let pos = reader::ReaderScrollPos::from_json(val_str);
+                        if let Some(art) = state.last_reader_article.clone() {
+                            state.overlay = Overlay::Reader(ReaderState::new_at(art, pos));
+                            state.ui_dirty = true;
                         }
                     }
                     EvalKind::SnapCursor => {
@@ -2253,6 +2255,8 @@ fn switch_to_tab(
     if let Some(old_sid) = state.tabs.active_session_id() {
         let _ = chrome.send("Page.stopScreencast", json!({}), Some(old_sid));
     }
+    state.reader_overlay_active = false;
+    state.last_reader_article = None;
     state.tabs.activate(new_idx);
     activate_current_tab_screencast(state, chrome, term_size, scale, wt, layers, extra_out);
 }
@@ -2544,7 +2548,7 @@ fn handle_key(
                     if let Some(sid) = state.tabs.active_session_id() {
                         let _ = chrome.send(
                             "Runtime.evaluate",
-                            json!({ "expression": reader::READER_OVERLAY_REMOVE_JS }),
+                            json!({ "expression": reader::reader_overlay_remove_js(true) }),
                             Some(sid),
                         );
                     }
@@ -2555,16 +2559,22 @@ fn handle_key(
                 }
                 if key.code == KeyCode::Tab {
                     state.keymap.clear();
-                    if let Some(sid) = state.tabs.active_session_id() {
-                        let _ = chrome.send(
-                            "Runtime.evaluate",
-                            json!({ "expression": reader::READER_OVERLAY_REMOVE_JS }),
-                            Some(sid),
-                        );
-                    }
-                    state.reader_overlay_active = false;
-                    if let Some(art) = state.last_reader_article.clone() {
-                        state.overlay = Overlay::Reader(ReaderState::new(art));
+                    if state.last_reader_article.is_some() {
+                        if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                            if let Ok(eid) = chrome.send(
+                                "Runtime.evaluate",
+                                json!({
+                                    "expression": reader::reader_overlay_remove_js(true),
+                                    "returnByValue": true,
+                                }),
+                                Some(&sid),
+                            ) {
+                                state
+                                    .pending_evals
+                                    .insert(eid, EvalKind::ReaderSwitchToText);
+                            }
+                        }
+                        state.reader_overlay_active = false;
                     } else {
                         trigger_reader(state, chrome, true);
                     }
@@ -2594,44 +2604,19 @@ fn handle_reader_key(
     let page_h = term_size.rows.saturating_sub(2).max(1) as usize;
     let half = (page_h / 2).max(1) as isize;
 
-    let searching = matches!(state.overlay, Overlay::Reader(ref r) if r.searching);
-    if searching {
-        match key.code {
-            KeyCode::Esc => {
-                if let Overlay::Reader(ref mut r) = state.overlay {
-                    r.searching = false;
-                    r.search_query.clear();
-                }
-            }
-            KeyCode::Enter => {
-                let found = if let Overlay::Reader(ref mut r) = state.overlay {
-                    r.searching = false;
-                    r.jump_search(false)
-                } else {
-                    false
-                };
-                if !found {
-                    state.set_notice("Pattern not found");
-                }
-            }
-            KeyCode::Backspace => {
-                if let Overlay::Reader(ref mut r) = state.overlay {
-                    r.search_query.pop();
-                }
-            }
-            KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
-                if let Overlay::Reader(ref mut r) = state.overlay {
-                    r.search_query.push(ch);
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-
     match (&key.code, key.mods.ctrl) {
         (KeyCode::Esc, _) | (KeyCode::Char('q'), false) => {
-            state.overlay = Overlay::None;
+            let pos = match std::mem::replace(&mut state.overlay, Overlay::None) {
+                Overlay::Reader(r) => Some(r.capture_position(page_h)),
+                other => {
+                    state.overlay = other;
+                    None
+                }
+            };
+            if let (Some(pos), Some(sid)) = (pos, state.tabs.active_session_id()) {
+                let expr = reader::sync_page_scroll_js(&pos);
+                let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
+            }
         }
         (KeyCode::Char('j'), false) | (KeyCode::Down, _) => {
             if let Overlay::Reader(ref mut r) = state.overlay {
@@ -2664,21 +2649,28 @@ fn handle_reader_key(
             }
         }
         (KeyCode::Char('/'), false) => {
-            if let Overlay::Reader(ref mut r) = state.overlay {
-                r.searching = true;
-                r.search_query.clear();
+            if let Overlay::Reader(r) = std::mem::replace(&mut state.overlay, Overlay::None) {
+                state.suspended_reader = Some(r);
+                state.live_search_active = true;
+                state.live_search_gen = state.live_search_gen.wrapping_add(1);
+                state.open_picker_new_tab = None;
+                state.overlay = Overlay::Picker(
+                    PickerState::new("Find in Reader", Vec::new())
+                        .with_compact_list()
+                        .with_preview_highlight(),
+                );
             }
         }
         (KeyCode::Char('n'), false) => {
             if let Overlay::Reader(ref mut r) = state.overlay {
-                if !r.jump_search(false) {
+                if !r.jump_search(false, page_h) {
                     state.set_notice("Pattern not found");
                 }
             }
         }
         (KeyCode::Char('N'), false) => {
             if let Overlay::Reader(ref mut r) = state.overlay {
-                if !r.jump_search(true) {
+                if !r.jump_search(true, page_h) {
                     state.set_notice("Pattern not found");
                 }
             }
@@ -2697,16 +2689,18 @@ fn handle_reader_key(
         }
         (KeyCode::Tab, false) => {
             // Switch from ratatui text reader to in-page Readability overlay.
-            let article = match std::mem::replace(&mut state.overlay, Overlay::None) {
-                Overlay::Reader(r) => Some(r.article),
+            let switch = match std::mem::replace(&mut state.overlay, Overlay::None) {
+                Overlay::Reader(r) => {
+                    let pos = r.capture_position(page_h);
+                    Some((r.article, pos))
+                }
                 other => {
                     state.overlay = other;
                     None
                 }
             };
-            if let (Some(art), Some(sid)) = (article, state.tabs.active_session_id()) {
-                let expr =
-                    reader::reader_overlay_mount_js(&art.title, &art.url, &art.byline, &art.html);
+            if let (Some((art, pos)), Some(sid)) = (switch, state.tabs.active_session_id()) {
+                let expr = reader::reader_overlay_mount_js(&art, Some(&pos));
                 let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
                 state.reader_overlay_active = true;
                 state.set_notice("Reader overlay (gr: exit, gR: text reader)");
@@ -3448,7 +3442,11 @@ fn handle_picker_key(
             }
             state.open_picker_new_tab = None;
             state.live_search_active = false;
-            state.overlay = Overlay::None;
+            if let Some(r) = state.suspended_reader.take() {
+                state.overlay = Overlay::Reader(r);
+            } else {
+                state.overlay = Overlay::None;
+            }
         }
         (KeyCode::Tab, false) => {
             if state.open_picker_new_tab.is_some() {
@@ -3540,9 +3538,27 @@ fn handle_picker_key(
                     }
                     state.live_search_active = false;
                 }
+                Some(PickerPayload::ReaderSearchMatch { line_idx }) => {
+                    state.live_search_active = false;
+                    if let Some(mut r) = state.suspended_reader.take() {
+                        let page_h = term_size.rows.saturating_sub(2).max(1) as usize;
+                        r.search_query = raw_query;
+                        r.jump_to_line(line_idx, page_h);
+                        state.overlay = Overlay::Reader(r);
+                    }
+                }
                 Some(PickerPayload::Cookie { .. }) | None => {
                     state.live_search_active = false;
-                    if let Some(new_tab) = open_new_tab {
+                    if let Some(mut r) = state.suspended_reader.take() {
+                        if raw_query.is_empty() {
+                            r.clear_search();
+                        } else {
+                            r.search_query = raw_query;
+                            r.current_match_line = None;
+                            state.set_notice("Pattern not found");
+                        }
+                        state.overlay = Overlay::Reader(r);
+                    } else if let Some(new_tab) = open_new_tab {
                         if !raw_query.is_empty() {
                             open_url_from_picker(state, chrome, &raw_query, new_tab);
                         }
@@ -3867,20 +3883,22 @@ fn dispatch_action(
         }
         Action::ScrollTop => {
             if let Some(ref s) = sid {
-                let _ = chrome.send(
-                    "Runtime.evaluate",
-                    json!({ "expression": "window.scrollTo(0, 0)" }),
-                    Some(s),
-                );
+                let expr = if state.reader_overlay_active {
+                    "(() => { const r = document.getElementById('__chrominal_reader'); if (r) r.scrollTop = 0; else window.scrollTo(0, 0); })()"
+                } else {
+                    "window.scrollTo(0, 0)"
+                };
+                let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(s));
             }
         }
         Action::ScrollBottom => {
             if let Some(ref s) = sid {
-                let _ = chrome.send(
-                    "Runtime.evaluate",
-                    json!({ "expression": "window.scrollTo(0, document.documentElement.scrollHeight)" }),
-                    Some(s),
-                );
+                let expr = if state.reader_overlay_active {
+                    "(() => { const r = document.getElementById('__chrominal_reader'); if (r) r.scrollTop = r.scrollHeight; else window.scrollTo(0, document.documentElement.scrollHeight); })()"
+                } else {
+                    "window.scrollTo(0, document.documentElement.scrollHeight)"
+                };
+                let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(s));
             }
         }
         Action::HistoryBack => {
@@ -4171,6 +4189,43 @@ fn open_url_from_picker(state: &mut AppState, chrome: &mut ChromeClient, raw: &s
     }
 }
 
+struct SearchItemMeta<'a> {
+    pct: u8,
+    word: &'a str,
+    heading: &'a str,
+    para: &'a str,
+    count: usize,
+}
+
+fn format_search_picker_item(
+    id: PickerPayload,
+    meta: SearchItemMeta<'_>,
+) -> PickerItem<PickerPayload> {
+    let section = if meta.heading.is_empty() {
+        "Top of page"
+    } else {
+        meta.heading
+    };
+    let loc = if meta.count > 1 {
+        format!("§ {section} ({}%, {} matches)", meta.pct, meta.count)
+    } else {
+        format!("§ {section} ({}%)", meta.pct)
+    };
+    let title = if meta.count > 1 {
+        format!("{:>3}%  {} (×{})", meta.pct, meta.word, meta.count)
+    } else {
+        format!("{:>3}%  {}", meta.pct, meta.word)
+    };
+    PickerItem {
+        id,
+        title,
+        subtitle: String::new(),
+        active_marker: false,
+        thumbnail: None,
+        preview_text: Some(format!("{loc}\n\n{}", meta.para)),
+    }
+}
+
 fn refresh_live_search_picker(state: &mut AppState, chrome: &mut ChromeClient) {
     if !state.live_search_active {
         return;
@@ -4188,6 +4243,30 @@ fn refresh_live_search_picker(state: &mut AppState, chrome: &mut ChromeClient) {
         _ => return,
     };
     if query.is_empty() {
+        return;
+    }
+    if let Some(ref mut r) = state.suspended_reader {
+        let matches = r.search_matches(&query);
+        let items: Vec<PickerItem<PickerPayload>> = matches
+            .into_iter()
+            .map(|m| {
+                format_search_picker_item(
+                    PickerPayload::ReaderSearchMatch {
+                        line_idx: m.line_idx,
+                    },
+                    SearchItemMeta {
+                        pct: m.pct,
+                        word: &m.word,
+                        heading: &m.heading,
+                        para: &m.para,
+                        count: m.count,
+                    },
+                )
+            })
+            .collect();
+        if let Overlay::Picker(ref mut p) = state.overlay {
+            p.set_raw_items(items);
+        }
         return;
     }
     if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
@@ -4242,8 +4321,7 @@ fn run_window_find(
     backward: bool,
 ) {
     if let Some(sid) = session_id {
-        let escaped = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
-        let expr = format!("window.find({escaped}, false, {backward}, true)");
+        let expr = hints::search_next_js(query, backward);
         let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
     }
 }
@@ -4368,7 +4446,7 @@ fn trigger_reader(state: &mut AppState, chrome: &mut ChromeClient, text_mode: bo
     if !text_mode && state.reader_overlay_active {
         let _ = chrome.send(
             "Runtime.evaluate",
-            json!({ "expression": reader::READER_OVERLAY_REMOVE_JS }),
+            json!({ "expression": reader::reader_overlay_remove_js(true) }),
             Some(&sid),
         );
         state.reader_overlay_active = false;
@@ -4377,7 +4455,7 @@ fn trigger_reader(state: &mut AppState, chrome: &mut ChromeClient, text_mode: bo
     }
     if let Ok(eid) = chrome.send(
         "Runtime.evaluate",
-        json!({ "expression": reader::READER_EXTRACT_JS, "returnByValue": true }),
+        json!({ "expression": reader::reader_extract_js(), "returnByValue": true }),
         Some(&sid),
     ) {
         state
@@ -4391,6 +4469,16 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState) {
         let _ = terminal.draw(|frame| {
             let area = frame.area();
             r.render(frame, area);
+        });
+        return;
+    }
+    if let (Some(ref mut r), Overlay::Picker(ref picker)) =
+        (&mut state.suspended_reader, &state.overlay)
+    {
+        let _ = terminal.draw(|frame| {
+            let area = frame.area();
+            r.render(frame, area);
+            picker.render(frame, area);
         });
         return;
     }

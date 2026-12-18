@@ -100,6 +100,23 @@ fn page_for(path: &str) -> String {
 </body></html>"#
             )
         }
+        "/article" => {
+            let mut body = String::from("<article><h1>Long Sync Article</h1>");
+            for i in 1..=30 {
+                body.push_str(&format!(
+                    "<h2>Section {i} Heading</h2>\
+                     <p>Paragraph number {i} contains unique marker ALPHA_{i}_OMEGA and enough words to wrap across multiple lines in a narrow terminal reader column.</p>"
+                ));
+            }
+            body.push_str("</article>");
+            format!(
+                r#"<!doctype html>
+<html><head><title>Long Sync Article</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif;font-size:18px;line-height:1.6;">
+{body}
+</body></html>"#
+            )
+        }
         "/scroll" => {
             let mut blocks = String::new();
             for i in 0..40 {

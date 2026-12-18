@@ -631,3 +631,69 @@ fn real_multi_instance_shared_profile() {
         "orphan Chrome/host processes remained after all windows closed: {leftovers:?}"
     );
 }
+
+#[test]
+fn real_reader_viewport_sync() {
+    if std::env::var("CHROMINAL_SMOKE").is_err() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let url = format!("{}/article", server.base_url);
+    let mut sess = PtySession::spawn(&[&url], 100, 30, 8, 16, TermConfig::default());
+
+    assert!(sess.wait_for_image(Duration::from_secs(20)));
+    assert!(sess.wait_for_text("NORMAL", Duration::from_secs(10)));
+
+    // Scroll down on main page (~5 half-pages)
+    for _ in 0..5 {
+        sess.send_bytes(&[0x04]); // Ctrl-D
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+
+    // Normal -> HTML Reader (gr)
+    sess.send_str("gr");
+    assert!(sess.wait_for_text("Reader overlay", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(400));
+
+    // HTML Reader -> Text Reader (Tab)
+    sess.send_bytes(b"\t");
+    assert!(sess.wait_for_text("READER", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(300));
+    let txt1 = sess.text();
+    assert!(
+        !txt1.contains("ALPHA_1_OMEGA"),
+        "expected Text Reader to sync past section 1, got:\n{txt1}"
+    );
+
+    // Scroll further down in Text Reader
+    for _ in 0..10 {
+        sess.send_str("j");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let txt2 = sess.text();
+
+    // Text Reader -> HTML Reader (Tab)
+    sess.send_bytes(b"\t");
+    assert!(sess.wait_for_text("Reader overlay", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(400));
+
+    // HTML Reader -> Text Reader (Tab) again — must stay at the scrolled position!
+    sess.send_bytes(b"\t");
+    assert!(sess.wait_for_text("READER", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(300));
+    let txt3 = sess.text();
+    assert_eq!(
+        txt2.lines().nth(1),
+        txt3.lines().nth(1),
+        "expected Text->Reader->Text roundtrip to preserve top visible line:\nbefore:\n{txt2}\nafter:\n{txt3}"
+    );
+
+    // Exit Text Reader -> Normal (q)
+    sess.send_str("q");
+    std::thread::sleep(Duration::from_millis(300));
+
+    sess.send_str(":q\r");
+    let _ = sess.wait_for_exit(Duration::from_secs(10));
+}

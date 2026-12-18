@@ -439,8 +439,11 @@ pub fn search_page_js(query: &str) -> String {
   const q = {escaped};
   if (!q) return '[]';
   const blockSel = 'p,li,dd,dt,blockquote,h1,h2,h3,h4,h5,h6,pre,td,th,figcaption,summary,article,section';
+  const reader = document.getElementById('__chrominal_reader');
+  const root = reader || document.body || document.documentElement;
+  if (!root) return '[]';
   const headings = [];
-  for (const h of document.querySelectorAll('h1,h2,h3,h4')) {{
+  for (const h of root.querySelectorAll('h1,h2,h3,h4')) {{
     const t = (h.innerText || '').replace(/\s+/g, ' ').trim();
     if (t) headings.push({{ el: h, label: h.tagName.toUpperCase() + '  ' + t.slice(0, 90) }});
   }}
@@ -455,15 +458,19 @@ pub fn search_page_js(query: &str) -> String {
     }}
     return best;
   }};
-  const docH = Math.max(
-    1,
-    document.documentElement ? document.documentElement.scrollHeight : 1,
-    document.body ? document.body.scrollHeight : 1
-  );
-  const sy = window.scrollY || 0;
+  const docH = reader
+    ? Math.max(1, reader.scrollHeight)
+    : Math.max(
+        1,
+        document.documentElement ? document.documentElement.scrollHeight : 1,
+        document.body ? document.body.scrollHeight : 1
+      );
+  const sy = reader ? reader.scrollTop : (window.scrollY || 0);
+  const topOffset = reader ? reader.getBoundingClientRect().top : 0;
   const nodes = [];
   const out = [];
-  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  const byBlock = new Map();
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {{
     const raw = node.nodeValue || '';
@@ -482,49 +489,66 @@ pub fn search_page_js(query: &str) -> String {
     if (prect.width < 1 || prect.height < 1) continue;
 
     const block = (parent.closest && parent.closest(blockSel)) || parent;
+    const existing = byBlock.get(block);
+    if (existing) {{
+      let c = 0;
+      while (pos !== -1) {{
+        c++;
+        pos = lower.indexOf(q, pos + q.length);
+      }}
+      existing.count += c;
+      continue;
+    }}
+    if (out.length >= 200) break;
+
     const fullPara = (block.innerText || raw).replace(/\s+/g, ' ').trim();
     const heading = nearestHeading(node);
     const nodeIdx = nodes.length;
     nodes.push(node);
 
-    while (pos !== -1) {{
-      let ws = pos;
-      while (ws > 0 && !/[\s()[\]{{}},;"']/.test(raw[ws - 1])) ws--;
-      let we = pos + q.length;
-      while (we < raw.length && !/[\s()[\]{{}},;"']/.test(raw[we])) we++;
-      const word = (raw.slice(ws, we).trim() || q).slice(0, 60);
+    let ws = pos;
+    while (ws > 0 && !/[\s()[\]{{}},;"']/.test(raw[ws - 1])) ws--;
+    let we = pos + q.length;
+    while (we < raw.length && !/[\s()[\]{{}},;"']/.test(raw[we])) we++;
+    const word = (raw.slice(ws, we).trim() || q).slice(0, 60);
 
-      let pct = Math.min(100, Math.max(0, Math.round(((prect.top + sy) / docH) * 100)));
-      try {{
-        const r = document.createRange();
-        r.setStart(node, pos);
-        r.setEnd(node, Math.min(pos + q.length, raw.length));
-        const b = r.getBoundingClientRect();
-        if (b && (b.width > 0 || b.height > 0)) {{
-          pct = Math.min(100, Math.max(0, Math.round(((b.top + sy) / docH) * 100)));
-        }}
-      }} catch (_) {{}}
-
-      let para = fullPara;
-      if (para.length > 520) {{
-        const idxInPara = para.toLowerCase().indexOf(word.toLowerCase());
-        const start = idxInPara > 140 ? idxInPara - 140 : 0;
-        para = (start > 0 ? '…' : '') + para.slice(start, start + 520) + (start + 520 < para.length ? '…' : '');
+    let pct = Math.min(100, Math.max(0, Math.round((((prect.top - topOffset) + sy) / docH) * 100)));
+    try {{
+      const r = document.createRange();
+      r.setStart(node, pos);
+      r.setEnd(node, Math.min(pos + q.length, raw.length));
+      const b = r.getBoundingClientRect();
+      if (b && (b.width > 0 || b.height > 0)) {{
+        pct = Math.min(100, Math.max(0, Math.round((((b.top - topOffset) + sy) / docH) * 100)));
       }}
+    }} catch (_) {{}}
 
-      out.push({{
-        idx: nodeIdx,
-        utf16Start: pos,
-        utf16Len: q.length,
-        word,
-        pct,
-        heading,
-        para
-      }});
-      if (out.length >= 200) break;
-      pos = lower.indexOf(q, pos + q.length);
+    let para = fullPara;
+    if (para.length > 520) {{
+      const idxInPara = para.toLowerCase().indexOf(word.toLowerCase());
+      const start = idxInPara > 140 ? idxInPara - 140 : 0;
+      para = (start > 0 ? '…' : '') + para.slice(start, start + 520) + (start + 520 < para.length ? '…' : '');
     }}
-    if (out.length >= 200) break;
+
+    let count = 0;
+    let scan = pos;
+    while (scan !== -1) {{
+      count++;
+      scan = lower.indexOf(q, scan + q.length);
+    }}
+
+    const entry = {{
+      idx: nodeIdx,
+      utf16Start: pos,
+      utf16Len: q.length,
+      word,
+      pct,
+      heading,
+      para,
+      count
+    }};
+    byBlock.set(block, entry);
+    out.push(entry);
   }}
   window.__chrominal_search_nodes = nodes;
   return JSON.stringify(out);
@@ -542,6 +566,7 @@ pub struct SearchMatch {
     pub pct: u8,
     pub heading: String,
     pub para: String,
+    pub count: usize,
 }
 
 pub fn parse_search_matches_json(raw: &str) -> Vec<SearchMatch> {
@@ -561,6 +586,7 @@ pub fn parse_search_matches_json(raw: &str) -> Vec<SearchMatch> {
                 .unwrap_or("")
                 .to_string();
             let para = v.get("para")?.as_str()?.to_string();
+            let count = v.get("count").and_then(|n| n.as_u64()).unwrap_or(1).max(1) as usize;
             Some(SearchMatch {
                 node_idx,
                 utf16_start,
@@ -569,6 +595,7 @@ pub fn parse_search_matches_json(raw: &str) -> Vec<SearchMatch> {
                 pct,
                 heading,
                 para,
+                count,
             })
         })
         .collect()
@@ -593,10 +620,105 @@ pub fn search_jump_js(node_idx: usize, utf16_start: usize, utf16_len: usize) -> 
   }}
   const rects = range.getClientRects();
   const r = rects.length > 0 ? rects[0] : range.getBoundingClientRect();
-  if (r && (r.width > 0 || r.height > 0)) {{
+  const reader = document.getElementById('__chrominal_reader');
+  if (reader && reader.contains(node)) {{
+    if (r && (r.width > 0 || r.height > 0)) {{
+      const rr = reader.getBoundingClientRect();
+      reader.scrollBy({{ top: Math.round(r.top - rr.top - rr.height / 2), behavior: 'instant' }});
+    }} else if (node.parentElement) {{
+      node.parentElement.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+    }}
+  }} else if (r && (r.width > 0 || r.height > 0)) {{
     window.scrollBy({{ top: Math.round(r.top - window.innerHeight / 2), behavior: 'instant' }});
   }} else if (node.parentElement) {{
     node.parentElement.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+  }}
+}})()
+"#
+    )
+}
+
+pub fn search_next_js(query: &str, backward: bool) -> String {
+    let escaped_raw = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
+    let escaped_lower =
+        serde_json::to_string(&query.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let dir = if backward { "true" } else { "false" };
+    format!(
+        r#"
+(() => {{
+  const reader = document.getElementById('__chrominal_reader');
+  if (!reader) {{
+    window.find({escaped_raw}, false, {dir}, true);
+    return;
+  }}
+  const q = {escaped_lower};
+  if (!q) return;
+  const matches = [];
+  const walker = document.createTreeWalker(reader, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {{
+    const raw = node.nodeValue || '';
+    if (raw.length < q.length) continue;
+    const parent = node.parentElement;
+    if (!parent) continue;
+    const tag = (parent.tagName || '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+    const lower = raw.toLowerCase();
+    let pos = lower.indexOf(q);
+    while (pos !== -1) {{
+      matches.push({{ node, start: pos, end: pos + q.length }});
+      pos = lower.indexOf(q, pos + q.length);
+    }}
+  }}
+  if (matches.length === 0) return;
+  const sel = window.getSelection();
+  let curRange = null;
+  if (sel && sel.rangeCount > 0) {{
+    const r = sel.getRangeAt(0);
+    if (reader.contains(r.startContainer)) curRange = r;
+  }}
+  const backward = {dir};
+  let targetIdx = backward ? matches.length - 1 : 0;
+  if (curRange) {{
+    if (backward) {{
+      for (let i = matches.length - 1; i >= 0; i--) {{
+        const m = matches[i];
+        const mr = document.createRange();
+        mr.setStart(m.node, m.start);
+        mr.setEnd(m.node, m.end);
+        if (mr.compareBoundaryPoints(Range.START_TO_START, curRange) < 0) {{
+          targetIdx = i;
+          break;
+        }}
+      }}
+    }} else {{
+      for (let i = 0; i < matches.length; i++) {{
+        const m = matches[i];
+        const mr = document.createRange();
+        mr.setStart(m.node, m.start);
+        mr.setEnd(m.node, m.end);
+        if (mr.compareBoundaryPoints(Range.START_TO_START, curRange) > 0) {{
+          targetIdx = i;
+          break;
+        }}
+      }}
+    }}
+  }}
+  const chosen = matches[targetIdx];
+  const range = document.createRange();
+  range.setStart(chosen.node, chosen.start);
+  range.setEnd(chosen.node, chosen.end);
+  if (sel) {{
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }}
+  const rects = range.getClientRects();
+  const r = rects.length > 0 ? rects[0] : range.getBoundingClientRect();
+  if (r && (r.width > 0 || r.height > 0)) {{
+    const rr = reader.getBoundingClientRect();
+    reader.scrollBy({{ top: Math.round(r.top - rr.top - rr.height / 2), behavior: 'instant' }});
+  }} else if (chosen.node.parentElement) {{
+    chosen.node.parentElement.scrollIntoView({{ block: 'center', behavior: 'instant' }});
   }}
 }})()
 "#
@@ -1062,5 +1184,47 @@ mod tests {
             sess.targets[2].visible,
             "filtered target should become visible"
         );
+    }
+
+    #[test]
+    fn parses_search_match_counts_and_scopes_reader_overlay() {
+        let raw = serde_json::json!([
+            {
+                "idx": 0,
+                "utf16Start": 4,
+                "utf16Len": 4,
+                "word": "rust",
+                "pct": 12,
+                "heading": "H2  Intro",
+                "para": "rust and rust again",
+                "count": 2
+            },
+            {
+                "idx": 1,
+                "utf16Start": 0,
+                "utf16Len": 4,
+                "word": "rust",
+                "pct": 55,
+                "heading": "",
+                "para": "rust once"
+            }
+        ])
+        .to_string();
+        let parsed = parse_search_matches_json(&raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].count, 2);
+        assert_eq!(parsed[1].count, 1);
+
+        let page_js = search_page_js("rust");
+        assert!(page_js.contains("__chrominal_reader"));
+        assert!(page_js.contains("byBlock"));
+
+        let jump_js = search_jump_js(0, 4, 4);
+        assert!(jump_js.contains("__chrominal_reader"));
+        assert!(jump_js.contains("reader.scrollBy"));
+
+        let next_js = search_next_js("rust", false);
+        assert!(next_js.contains("__chrominal_reader"));
+        assert!(next_js.contains("reader.scrollBy"));
     }
 }
