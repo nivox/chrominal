@@ -79,9 +79,14 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `o` / `O` | Open URL or search in current tab / new tab |
 | `/` / `?` | Find in page forward / backward |
 | `n` / `N` | Next / previous find match |
-| `f` / `F` / `yf` | Hints: click in current tab / open in new tab / yank link URL |
-| `v` | Enter **Visual** (cursor) mode at the current mouse pointer position |
-| `c` | Enter **Caret** (text navigation) mode at the current mouse pointer position |
+| `f` / `F` / `yf` | Semantic Hints: click in current tab / open in new tab / yank link URL (main-content links get 1-char home-row keys) |
+| `gi` | Focus visible input / search box (immediately enters Insert if 1 input, or shows input-only hints) |
+| `gl` | Open Telescope **Fuzzy Link Picker** (all page links & buttons; `Enter` clicks, `Ctrl-T` opens in new tab) |
+| `gO` | Open Telescope **Outline Picker** (headings `h1`–`h4` and ARIA landmarks) |
+| `]h` / `[h` | Jump to next / previous heading (`h1`–`h4`) |
+| `gr` / `gR` | Toggle **Reader Mode** in-page HTML overlay (`gr`) / open native `ratatui` **Text Reader** (`gR`; `Tab` switches views, `Ctrl-G` opens in `$EDITOR`) |
+| `v` / `V` | Enter **Visual** (cursor) mode at mouse pointer (`v`) or via 2-char **Text-Jump** (`V`) |
+| `c` / `C` | Enter **Caret** (text) mode at active selection/mouse (`c`) or via 2-char **Text-Jump** (`C`) |
 | `i` | Enter **Insert** mode |
 | `b` | Enter **Browser** (passthrough) mode |
 | `T` | Open Telescope-style **Tab Switcher** |
@@ -92,7 +97,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `yy` | Yank current URL to clipboard (OSC 52) |
 | `p` / `P` | Open clipboard URL in current / new tab |
 | `+` / `-` / `0` | Zoom in / out / reset |
-| `:` | Open command prompt (`:q`, `:open`, `:tabnew`, `:reload`, `:topbar`, `:help`) |
+| `:` | Open command prompt (`:q`, `:open`, `:tabnew`, `:reload`, `:reader [text]`, `:topbar`, `:help`) |
 
 ### Visual (Cursor) Mode
 | Keys | Action |
