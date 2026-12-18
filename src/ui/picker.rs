@@ -31,6 +31,7 @@ pub struct PickerState<T> {
     pub filtered: Vec<(usize, Vec<usize>)>,
     pub selected: usize,
     pub show_subtitle_in_list: bool,
+    pub show_preview: bool,
     uploaded_previews: HashMap<usize, u32>,
     next_preview_id: u32,
     last_placed_item: Option<usize>,
@@ -45,6 +46,7 @@ impl<T: Clone> PickerState<T> {
             filtered: Vec::new(),
             selected: 0,
             show_subtitle_in_list: true,
+            show_preview: true,
             uploaded_previews: HashMap::new(),
             next_preview_id: PREVIEW_IMAGE_ID_BASE,
             last_placed_item: None,
@@ -55,6 +57,11 @@ impl<T: Clone> PickerState<T> {
 
     pub fn with_compact_list(mut self) -> Self {
         self.show_subtitle_in_list = false;
+        self
+    }
+
+    pub fn without_preview(mut self) -> Self {
+        self.show_preview = false;
         self
     }
 
@@ -209,7 +216,7 @@ impl<T: Clone> PickerState<T> {
 
         frame.render_widget(Clear, modal);
 
-        let two_pane = area.width >= 90;
+        let two_pane = self.show_preview && area.width >= 90;
         let panes = if two_pane {
             Layout::default()
                 .direction(Direction::Horizontal)

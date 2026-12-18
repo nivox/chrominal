@@ -21,6 +21,7 @@ pub enum PickerPayload {
     Tab(String),
     Link { idx: usize, href: String },
     Outline { idx: usize },
+    Bookmark { url: String, new_tab: bool },
 }
 
 pub enum Overlay {

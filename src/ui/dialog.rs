@@ -139,7 +139,10 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
             "  + / - / 0             Zoom in / out / reset",
             Style::default().bg(bg),
         ),
-        Line::styled("  :q, :topbar, :help    Commands", Style::default().bg(bg)),
+        Line::styled(
+            "  :bm, :chrome, :q      Bookmark, open real Chrome, quit",
+            Style::default().bg(bg),
+        ),
     ];
 
     frame.render_widget(

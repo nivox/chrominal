@@ -1,10 +1,120 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bookmark {
+    pub title: String,
+    pub url: String,
+}
+
+pub fn bookmarks_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("chrominal_bookmarks.json")
+}
+
+pub fn load_bookmarks(profile_dir: &Path) -> Vec<Bookmark> {
+    let path = bookmarks_path(profile_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            let url = v.get("url")?.as_str()?.trim().to_string();
+            if url.is_empty() {
+                return None;
+            }
+            let title = v
+                .get("title")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&url)
+                .to_string();
+            Some(Bookmark { title, url })
+        })
+        .collect()
+}
+
+pub fn save_bookmarks(profile_dir: &Path, bookmarks: &[Bookmark]) -> Result<(), String> {
+    ensure_secure_dir(profile_dir)?;
+    let path = bookmarks_path(profile_dir);
+    let tmp = profile_dir.join(format!("chrominal_bookmarks.{}.tmp", std::process::id()));
+    let arr: Vec<Value> = bookmarks
+        .iter()
+        .map(|b| json!({ "title": b.title, "url": b.url }))
+        .collect();
+    let encoded = serde_json::to_string_pretty(&Value::Array(arr))
+        .map_err(|e| format!("failed to encode bookmarks: {e}"))?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+    f.write_all(encoded.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, &path).map_err(|e| format!("failed to save {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Toggles a bookmark by URL and eagerly persists to disk.
+/// Returns `Ok(true)` if added, `Ok(false)` if removed.
+pub fn toggle_bookmark(profile_dir: &Path, title: &str, url: &str) -> Result<bool, String> {
+    let clean_url = url.trim();
+    if clean_url.is_empty() || clean_url == "about:blank" {
+        return Err("cannot bookmark empty page".to_string());
+    }
+    let clean_title = title.trim();
+    let display_title = if clean_title.is_empty() {
+        clean_url
+    } else {
+        clean_title
+    };
+    let mut bookmarks = load_bookmarks(profile_dir);
+    if let Some(pos) = bookmarks.iter().position(|b| b.url == clean_url) {
+        bookmarks.remove(pos);
+        save_bookmarks(profile_dir, &bookmarks)?;
+        Ok(false)
+    } else {
+        bookmarks.insert(
+            0,
+            Bookmark {
+                title: display_title.to_string(),
+                url: clean_url.to_string(),
+            },
+        );
+        save_bookmarks(profile_dir, &bookmarks)?;
+        Ok(true)
+    }
+}
+
+pub fn remove_bookmark(profile_dir: &Path, url: &str) -> Result<(), String> {
+    let mut bookmarks = load_bookmarks(profile_dir);
+    let before = bookmarks.len();
+    bookmarks.retain(|b| b.url != url);
+    if bookmarks.len() != before {
+        save_bookmarks(profile_dir, &bookmarks)?;
+    }
+    Ok(())
+}
+
+/// Removes Chrome's SQLite History files so browsing history is not retained on disk.
+pub fn cleanup_chrome_history(profile_dir: &Path) {
+    let default_dir = profile_dir.join("Default");
+    for name in ["History", "History-journal", "History-wal", "History-shm"] {
+        let _ = fs::remove_file(default_dir.join(name));
+    }
+}
 
 pub struct ProfileGuard {
     #[allow(dead_code)]
@@ -221,6 +331,35 @@ mod tests {
         assert_eq!(prefs["custom_key"], json!(42));
         assert_eq!(prefs["profile"]["name"], json!("test"));
         assert_eq!(prefs["profile"]["password_manager_enabled"], json!(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmarks_persist_eagerly_and_cleanup_removes_chrome_history() {
+        let dir = temp_dir("bookmarks");
+        ensure_secure_dir(&dir).unwrap();
+        assert!(load_bookmarks(&dir).is_empty());
+
+        assert!(toggle_bookmark(&dir, "Rust", "https://rust-lang.org").unwrap());
+        assert!(toggle_bookmark(&dir, "HN", "https://news.ycombinator.com").unwrap());
+        let loaded = load_bookmarks(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].url, "https://news.ycombinator.com");
+        assert_eq!(loaded[1].url, "https://rust-lang.org");
+
+        // Toggling an existing URL removes it.
+        assert!(!toggle_bookmark(&dir, "Rust", "https://rust-lang.org").unwrap());
+        assert_eq!(load_bookmarks(&dir).len(), 1);
+
+        // Removing Chrome History files works cleanly.
+        let def = dir.join("Default");
+        fs::create_dir_all(&def).unwrap();
+        fs::write(def.join("History"), b"sqlite").unwrap();
+        fs::write(def.join("History-wal"), b"wal").unwrap();
+        cleanup_chrome_history(&dir);
+        assert!(!def.join("History").exists());
+        assert!(!def.join("History-wal").exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

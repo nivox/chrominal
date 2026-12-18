@@ -802,12 +802,14 @@ pub fn run_host_cli(args: &[String]) -> Result<(), String> {
             }
             let _ = fs::remove_file(&sock_path);
             chrome.shutdown();
+            profile::cleanup_chrome_history(&cfg.profile_dir);
             return Ok(());
         }
     }
 
     let _ = fs::remove_file(&sock_path);
     chrome.shutdown();
+    profile::cleanup_chrome_history(&cfg.profile_dir);
     Ok(())
 }
 

@@ -204,6 +204,34 @@ fn is_rosetta_translated() -> bool {
     false
 }
 
+pub fn launch_gui(chrome_bin: &Path, profile_dir: &Path, url: Option<&str>) -> Result<(), String> {
+    let mut cmd = if is_rosetta_translated() {
+        let mut c = Command::new("/usr/bin/arch");
+        c.args(["-arm64", "-x86_64"]).arg(chrome_bin);
+        c
+    } else {
+        Command::new(chrome_bin)
+    };
+    cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check");
+    if let Some(u) = url.filter(|s| !s.is_empty() && *s != "about:blank") {
+        cmd.arg(u);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed to launch Chrome GUI: {e}"))?;
+    Ok(())
+}
+
 pub struct ChromeProcess {
     child: Child,
     writer: File,

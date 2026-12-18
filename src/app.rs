@@ -473,6 +473,9 @@ struct AppState {
     caret_height: i32,
     caret_count: Option<u32>,
     screencast: ScreencastController,
+    profile_dir: std::path::PathBuf,
+    open_picker_new_tab: Option<bool>,
+    launch_chrome_on_exit: bool,
     reader_overlay_active: bool,
     last_reader_article: Option<ExtractedArticle>,
     pending_editor: bool,
@@ -483,7 +486,13 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(show_top_bar: bool, initial_url: &str, format: ScreencastFormat, quality: u8) -> Self {
+    fn new(
+        show_top_bar: bool,
+        initial_url: &str,
+        format: ScreencastFormat,
+        quality: u8,
+        profile_dir: std::path::PathBuf,
+    ) -> Self {
         Self {
             mode: Mode::Normal,
             overlay: Overlay::None,
@@ -517,6 +526,9 @@ impl AppState {
             caret_height: 18,
             caret_count: None,
             screencast: ScreencastController::new(format, quality),
+            profile_dir,
+            open_picker_new_tab: None,
+            launch_chrome_on_exit: false,
             reader_overlay_active: false,
             last_reader_article: None,
             pending_editor: false,
@@ -617,7 +629,13 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let force_whole = args.whole_frame || caps.force_whole_frame;
     let mut layers = Layers::new();
     let mut window_tracker = WindowTracker::new(cfg!(target_os = "macos"));
-    let mut state = AppState::new(!args.no_top_bar, &args.url, args.format, args.quality);
+    let mut state = AppState::new(
+        !args.no_top_bar,
+        &args.url,
+        args.format,
+        args.quality,
+        profile_dir.clone(),
+    );
 
     let version_id = chrome.send("Browser.getVersion", json!({}), None)?;
     chrome.send(
@@ -1192,6 +1210,19 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     writer.shutdown();
     crate::trace::flush();
     drop(raw_tty);
+    if state.launch_chrome_on_exit {
+        let sock = profile::socket_path(&profile_dir);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while sock.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if sock.exists() {
+            eprintln!("chrominal: another chrominal window is still using this profile; close other windows before running :chrome");
+        } else {
+            let url = state.active_url().to_string();
+            chrome::launch_gui(&chrome_bin, &profile_dir, Some(&url))?;
+        }
+    }
     Ok(())
 }
 
@@ -1949,7 +1980,34 @@ fn open_tab_picker(state: &mut AppState) {
             }
         })
         .collect();
+    state.open_picker_new_tab = None;
     state.overlay = Overlay::Picker(PickerState::new("Tabs", items));
+    state.ui_dirty = true;
+}
+
+fn open_bookmark_picker(state: &mut AppState, new_tab: bool) {
+    let bookmarks = profile::load_bookmarks(&state.profile_dir);
+    let items: Vec<PickerItem<PickerPayload>> = bookmarks
+        .into_iter()
+        .map(|b| PickerItem {
+            id: PickerPayload::Bookmark {
+                url: b.url.clone(),
+                new_tab,
+            },
+            title: b.title,
+            subtitle: b.url,
+            active_marker: false,
+            thumbnail: None,
+            preview_text: None,
+        })
+        .collect();
+    let heading = if new_tab {
+        "Open in New Tab — Enter: open | Tab: edit | Ctrl-O: typed | Ctrl-D: del"
+    } else {
+        "Open — Enter: open | Tab: edit | Ctrl-O: typed | Ctrl-D: del"
+    };
+    state.open_picker_new_tab = Some(new_tab);
+    state.overlay = Overlay::Picker(PickerState::new(heading, items).without_preview());
     state.ui_dirty = true;
 }
 
@@ -3016,16 +3074,47 @@ fn handle_picker_key(
             if let Overlay::Picker(ref mut p) = state.overlay {
                 p.cleanup_previews(extra_out);
             }
+            state.open_picker_new_tab = None;
             state.overlay = Overlay::None;
         }
+        (KeyCode::Tab, false) => {
+            if state.open_picker_new_tab.is_some() {
+                if let Overlay::Picker(ref mut p) = state.overlay {
+                    if let Some(PickerPayload::Bookmark { url, .. }) =
+                        p.selected_item().map(|i| i.id.clone())
+                    {
+                        p.query = url;
+                        p.selected = 0;
+                        p.refilter();
+                    }
+                }
+            }
+        }
+        (KeyCode::Char('o'), true) => {
+            if let Some(new_tab) = state.open_picker_new_tab.take() {
+                let raw_query = if let Overlay::Picker(ref mut p) = state.overlay {
+                    let q = p.query.trim().to_string();
+                    p.cleanup_previews(extra_out);
+                    q
+                } else {
+                    String::new()
+                };
+                state.overlay = Overlay::None;
+                if !raw_query.is_empty() {
+                    open_url_from_picker(state, chrome, &raw_query, new_tab);
+                }
+            }
+        }
         (KeyCode::Enter, _) => {
-            let selected = if let Overlay::Picker(ref mut p) = state.overlay {
+            let (selected, raw_query) = if let Overlay::Picker(ref mut p) = state.overlay {
                 let id = p.selected_item().map(|i| i.id.clone());
+                let q = p.query.trim().to_string();
                 p.cleanup_previews(extra_out);
-                id
+                (id, q)
             } else {
-                None
+                (None, String::new())
             };
+            let open_new_tab = state.open_picker_new_tab.take();
             state.overlay = Overlay::None;
             match selected {
                 Some(PickerPayload::Tab(tid)) => {
@@ -3057,7 +3146,16 @@ fn handle_picker_key(
                         );
                     }
                 }
-                None => {}
+                Some(PickerPayload::Bookmark { url, new_tab }) => {
+                    open_url_from_picker(state, chrome, &url, new_tab);
+                }
+                None => {
+                    if let Some(new_tab) = open_new_tab {
+                        if !raw_query.is_empty() {
+                            open_url_from_picker(state, chrome, &raw_query, new_tab);
+                        }
+                    }
+                }
             }
         }
         (KeyCode::Char('t'), true) => {
@@ -3088,37 +3186,46 @@ fn handle_picker_key(
             }
         }
         (KeyCode::Char('d'), true) | (KeyCode::Char('x'), true) => {
-            let is_tab = matches!(
-                state.overlay,
-                Overlay::Picker(ref p)
-                    if matches!(p.selected_item().map(|i| &i.id), Some(PickerPayload::Tab(_)))
-            );
-            if !is_tab {
-                return;
-            }
-            let removed_id = if let Overlay::Picker(ref mut p) = state.overlay {
-                p.cleanup_previews(extra_out);
-                match p.remove_selected().map(|i| i.id) {
-                    Some(PickerPayload::Tab(tid)) => Some(tid),
-                    _ => None,
-                }
+            let kind = if let Overlay::Picker(ref p) = state.overlay {
+                p.selected_item().map(|i| i.id.clone())
             } else {
                 None
             };
-            if let Some(tid) = removed_id {
-                let _ = chrome.send("Target.closeTarget", json!({ "targetId": tid }), None);
-                if let Some(idx) = state.tabs.find_by_target(&tid) {
-                    let was_active = idx == state.tabs.active_idx;
-                    state.tabs.remove_tab(idx);
-                    if state.tabs.is_empty() {
-                        state.overlay = Overlay::None;
-                        state.quit = true;
-                    } else if was_active {
-                        activate_current_tab_screencast(
-                            state, chrome, term_size, scale, wt, layers, extra_out,
-                        );
+            match kind {
+                Some(PickerPayload::Bookmark { url, .. }) => {
+                    if let Overlay::Picker(ref mut p) = state.overlay {
+                        p.remove_selected();
+                    }
+                    let _ = profile::remove_bookmark(&state.profile_dir, &url);
+                    state.set_notice("Removed bookmark");
+                }
+                Some(PickerPayload::Tab(_)) => {
+                    let removed_id = if let Overlay::Picker(ref mut p) = state.overlay {
+                        p.cleanup_previews(extra_out);
+                        match p.remove_selected().map(|i| i.id) {
+                            Some(PickerPayload::Tab(tid)) => Some(tid),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(tid) = removed_id {
+                        let _ = chrome.send("Target.closeTarget", json!({ "targetId": tid }), None);
+                        if let Some(idx) = state.tabs.find_by_target(&tid) {
+                            let was_active = idx == state.tabs.active_idx;
+                            state.tabs.remove_tab(idx);
+                            if state.tabs.is_empty() {
+                                state.overlay = Overlay::None;
+                                state.quit = true;
+                            } else if was_active {
+                                activate_current_tab_screencast(
+                                    state, chrome, term_size, scale, wt, layers, extra_out,
+                                );
+                            }
+                        }
                     }
                 }
+                _ => {}
             }
         }
         (KeyCode::Backspace, _) => {
@@ -3248,6 +3355,19 @@ fn submit_prompt(
                     let text_mode = matches!(arg.trim(), "text" | "tui" | "md");
                     trigger_reader(state, chrome, text_mode);
                 }
+                "bm" | "bookmark" => {
+                    let title = state.active_title().to_string();
+                    let url = state.active_url().to_string();
+                    match profile::toggle_bookmark(&state.profile_dir, &title, &url) {
+                        Ok(true) => state.set_notice("Bookmarked"),
+                        Ok(false) => state.set_notice("Removed bookmark"),
+                        Err(e) => state.set_notice(e),
+                    }
+                }
+                "chrome" => {
+                    state.launch_chrome_on_exit = true;
+                    state.quit = true;
+                }
                 "topbar" => {
                     state.show_top_bar = !state.show_top_bar;
                     reset_viewport_graphics(state, layers, term_size, scale, extra_out);
@@ -3354,11 +3474,13 @@ fn dispatch_action(
                 }
             }
         }
-        Action::OpenPrompt(kind) => {
-            state.overlay = Overlay::Prompt(PromptState::new(kind, ""));
-        }
+        Action::OpenPrompt(kind) => match kind {
+            PromptKind::OpenCurrent => open_bookmark_picker(state, false),
+            PromptKind::OpenNewTab => open_bookmark_picker(state, true),
+            other => state.overlay = Overlay::Prompt(PromptState::new(other, "")),
+        },
         Action::NewTabPrompt => {
-            state.overlay = Overlay::Prompt(PromptState::new(PromptKind::OpenNewTab, ""));
+            open_bookmark_picker(state, true);
         }
         Action::CloseTab => {
             if let Some(tab) = state.tabs.active() {
@@ -3581,9 +3703,33 @@ fn dispatch_action(
     }
 }
 
+fn open_url_from_picker(state: &mut AppState, chrome: &mut ChromeClient, raw: &str, new_tab: bool) {
+    let sid = state.tabs.active_session_id().map(str::to_string);
+    let url = keymap::normalize_url(raw);
+    if !new_tab {
+        send_stuck_probe(state, chrome);
+        navigate_url(chrome, sid.as_deref(), &url, false);
+        if let Some(t) = state.tabs.active_mut() {
+            t.url = url;
+            t.loading = true;
+        }
+    } else {
+        navigate_url(chrome, sid.as_deref(), &url, true);
+    }
+}
+
 fn handle_paste(state: &mut AppState, chrome: &mut ChromeClient, text: &str) {
     if let Overlay::Prompt(ref mut prompt) = state.overlay {
         prompt.insert_str(text);
+        state.ui_dirty = true;
+        return;
+    }
+    if let Overlay::Picker(ref mut picker) = state.overlay {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                picker.push_char(ch);
+            }
+        }
         state.ui_dirty = true;
         return;
     }
