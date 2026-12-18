@@ -14,14 +14,47 @@ pub const HINT_ALPHABET: &[char] = &[
 pub const HINTS_QUERY_JS: &str = r#"
 (() => {
   /* __chrominal_hints */
-  const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[onclick],[tabindex]:not([tabindex="-1"]),label,summary';
+  const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="searchbox"],[onclick],[tabindex]:not([tabindex="-1"]),label,summary';
   const items = [];
   const vw = window.innerWidth || 800;
   const vh = window.innerHeight || 600;
+  const accessibleName = (el) => {
+    const raw = el.getAttribute('aria-label')
+      || el.innerText
+      || el.getAttribute('title')
+      || el.getAttribute('placeholder')
+      || (el.querySelector && el.querySelector('img[alt]') ? el.querySelector('img[alt]').getAttribute('alt') : '')
+      || '';
+    return raw.replace(/\s+/g, ' ').trim();
+  };
+  const computeScore = (el, rect, editable, name) => {
+    let score = 0;
+    const inChrome = !!(el.closest && el.closest('header,nav,aside,footer,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"]'));
+    const inMain = !inChrome && !!(el.closest && el.closest('main,article,[role="main"]'));
+    if (inMain) score += 100;
+    if (inChrome) score -= 40;
+    const tag = (el.tagName || '').toUpperCase();
+    const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+    if (tag === 'SUMMARY' || (el.closest && el.closest('h1,h2,h3')) || (el.querySelector && el.querySelector('h1,h2,h3'))) {
+      score += 40;
+    }
+    if (editable || role === 'searchbox') score += 30;
+    if ((tag === 'BUTTON' || role === 'button' || (tag === 'INPUT' && (el.type || '').toLowerCase() === 'submit')) && name.length > 0) {
+      score += 20;
+    }
+    if (name.length === 0 && rect.width < 32 && rect.height < 32) {
+      score -= 20;
+    }
+    // Slight preference for links in the upper-middle reading zone.
+    const yRatio = Math.min(1, Math.max(0, (rect.top + rect.height / 2) / vh));
+    score += Math.round((1 - Math.abs(yRatio - 0.35)) * 12);
+    return score;
+  };
   const visit = (root, ox, oy) => {
     const els = root.querySelectorAll(selector);
     for (const el of els) {
-      if (el.disabled) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      if (el.closest && el.closest('[aria-hidden="true"]')) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2) continue;
       const left = rect.left + ox;
@@ -34,20 +67,36 @@ pub const HINTS_QUERY_JS: &str = r#"
       const hit = root.elementFromPoint ? root.elementFromPoint(cx - ox, cy - oy) : null;
       if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) continue;
       const tag = (el.tagName || '').toUpperCase();
-      const editable = tag === 'TEXTAREA' || !!el.isContentEditable || (tag === 'INPUT' && !['button','submit','reset','checkbox','radio'].includes((el.type||'text').toLowerCase()));
+      const editable = tag === 'TEXTAREA' || !!el.isContentEditable || (tag === 'INPUT' && !['button','submit','reset','checkbox','radio','hidden'].includes((el.type||'text').toLowerCase()));
+      const name = accessibleName(el);
+      const priority = computeScore(el, rect, editable, name);
       const rx = Math.round(cx);
       const ry = Math.round(cy);
+      const href = el.href || '';
       const entry = {
         x: rx,
         y: ry,
         left: Math.round(left),
         top: Math.round(top),
         editable,
-        href: el.href || ''
+        href,
+        priority,
+        nameLen: name.length
       };
-      const dup = items.findIndex((p) => Math.abs(p.x - rx) <= 4 && Math.abs(p.y - ry) <= 4);
-      if (dup !== -1) {
-        if (editable && !items[dup].editable) items[dup] = entry;
+      const dupPos = items.findIndex((p) => Math.abs(p.x - rx) <= 4 && Math.abs(p.y - ry) <= 4);
+      if (dupPos !== -1) {
+        if ((editable && !items[dupPos].editable) || priority > items[dupPos].priority) {
+          items[dupPos] = entry;
+        }
+      } else if (href) {
+        const dupHref = items.findIndex((p) => p.href === href && Math.abs(p.y - ry) <= 180 && Math.abs(p.x - rx) <= 400);
+        if (dupHref !== -1) {
+          if (entry.nameLen > items[dupHref].nameLen || (entry.nameLen === items[dupHref].nameLen && priority > items[dupHref].priority)) {
+            items[dupHref] = entry;
+          }
+        } else {
+          items.push(entry);
+        }
       } else {
         items.push(entry);
       }
@@ -67,6 +116,111 @@ pub const HINTS_QUERY_JS: &str = r#"
 })()
 "#;
 
+pub const INPUTS_QUERY_JS: &str = r#"
+(() => {
+  /* __chrominal_inputs */
+  const selector = 'input,textarea,[contenteditable=""],[contenteditable="true"],[role="textbox"],[role="searchbox"]';
+  const items = [];
+  const vw = window.innerWidth || 800;
+  const vh = window.innerHeight || 600;
+  const visit = (root, ox, oy) => {
+    for (const el of root.querySelectorAll(selector)) {
+      if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') continue;
+      if (el.closest && el.closest('[aria-hidden="true"]')) continue;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'INPUT' && ['button','submit','reset','checkbox','radio','hidden','file'].includes((el.type||'text').toLowerCase())) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4) continue;
+      const left = rect.left + ox;
+      const top = rect.top + oy;
+      const cx = left + rect.width / 2;
+      const cy = top + rect.height / 2;
+      if (cx < 0 || cy < 0 || cx > vw || cy > vh) continue;
+      const style = window.getComputedStyle(el);
+      if (style.visibility === 'hidden' || style.display === 'none' || style.pointerEvents === 'none' || parseFloat(style.opacity) === 0) continue;
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const priority = (role === 'searchbox' || (el.type || '').toLowerCase() === 'search') ? 100 : 50;
+      items.push({
+        x: Math.round(cx),
+        y: Math.round(cy),
+        left: Math.round(left),
+        top: Math.round(top),
+        editable: true,
+        href: '',
+        priority
+      });
+    }
+  };
+  visit(document, 0, 0);
+  return JSON.stringify({ items, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) });
+})()
+"#;
+
+pub const LINKS_QUERY_JS: &str = r#"
+(() => {
+  /* __chrominal_links */
+  const selector = 'a[href],button,[role="link"],[role="button"],summary';
+  const els = [];
+  const items = [];
+  const seen = new Set();
+  for (const el of document.querySelectorAll(selector)) {
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    if (el.closest && el.closest('[aria-hidden="true"]')) continue;
+    const style = window.getComputedStyle(el);
+    if (style.visibility === 'hidden' || style.display === 'none') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    const name = (
+      el.getAttribute('aria-label')
+      || el.innerText
+      || el.getAttribute('title')
+      || (el.querySelector && el.querySelector('img[alt]') ? el.querySelector('img[alt]').getAttribute('alt') : '')
+      || ''
+    ).replace(/\s+/g, ' ').trim();
+    const href = el.href || '';
+    if (!name && !href) continue;
+    const title = (name || href).slice(0, 120);
+    const key = title + '\0' + href;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const inChrome = !!(el.closest && el.closest('header,nav,aside,footer,[role="navigation"],[role="banner"],[role="contentinfo"]'));
+    const inMain = !inChrome && !!(el.closest && el.closest('main,article,[role="main"]'));
+    const idx = els.length;
+    els.push(el);
+    items.push({ idx, title, href, inMain });
+    if (items.length >= 400) break;
+  }
+  window.__chrominal_links = els;
+  items.sort((a, b) => (b.inMain ? 1 : 0) - (a.inMain ? 1 : 0));
+  return JSON.stringify(items);
+})()
+"#;
+
+#[derive(Debug, Clone)]
+pub struct LinkEntry {
+    pub idx: usize,
+    pub title: String,
+    pub href: String,
+}
+
+pub fn parse_links_json(raw: &str) -> Vec<LinkEntry> {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            let idx = v.get("idx")?.as_u64()? as usize;
+            let title = v.get("title")?.as_str()?.to_string();
+            let href = v
+                .get("href")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(LinkEntry { idx, title, href })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct HintTarget {
     pub label: String,
@@ -76,6 +230,7 @@ pub struct HintTarget {
     pub top: i32,
     pub editable: bool,
     pub href: String,
+    pub priority: i32,
     pub col: u16,
     pub row: u16,
     pub visible: bool,
@@ -128,12 +283,14 @@ impl HintSession {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
+                priority: item.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                 col: 0,
                 row: 0,
                 visible: true,
             });
         }
-        targets.sort_by_key(|t| (t.top, t.left, t.y, t.x));
+        // Highest semantic priority gets the shortest home-row labels first.
+        targets.sort_by_key(|t| (-t.priority, t.top, t.left, t.y, t.x));
         let labels = generate_labels(targets.len());
         for (t, label) in targets.iter_mut().zip(labels) {
             t.label = label;
@@ -194,14 +351,44 @@ impl HintSession {
     }
 }
 
-/// Generates `count` prefix-free labels from `HINT_ALPHABET` (`asdfghjkl`).
+/// Generates `count` prefix-free labels from `HINT_ALPHABET`.
+/// When `k < count <= k * k`, reserves only as many 2-char prefix letters as needed
+/// so the highest-priority targets receive 1-char home-row keys.
 pub fn generate_labels(count: usize) -> Vec<String> {
     if count == 0 {
         return Vec::new();
     }
     let k = HINT_ALPHABET.len();
-    let mut len = 1usize;
-    let mut cap = k;
+    if count <= k {
+        return HINT_ALPHABET[..count]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+    }
+    if count <= k * k {
+        // Reserve `prefixes` letters from the end of HINT_ALPHABET for 2-char codes,
+        // keeping `singles = k - prefixes` home-row letters as 1-char codes.
+        let prefixes = (count - k).div_ceil(k - 1).min(k);
+        let singles = k - prefixes;
+        let mut labels = Vec::with_capacity(count);
+        for &c in &HINT_ALPHABET[..singles] {
+            labels.push(c.to_string());
+        }
+        'outer: for &p in &HINT_ALPHABET[singles..] {
+            for &s in HINT_ALPHABET {
+                if labels.len() >= count {
+                    break 'outer;
+                }
+                let mut code = String::with_capacity(2);
+                code.push(p);
+                code.push(s);
+                labels.push(code);
+            }
+        }
+        return labels;
+    }
+    let mut len = 3usize;
+    let mut cap = k * k * k;
     while cap < count {
         len += 1;
         cap *= k;
@@ -380,8 +567,13 @@ mod tests {
         for count in [0, 1, 5, 14, 15, 50, 150, 196, 197, 200] {
             let labels = generate_labels(count);
             assert_eq!(labels.len(), count);
+            if count == 50 {
+                // Top-priority items get 1-char home-row labels.
+                assert_eq!(labels[0].len(), 1);
+                assert!(labels.iter().all(|l| l.len() <= 2));
+            }
             if count == 150 {
-                assert!(labels.iter().all(|l| l.len() == 2));
+                assert!(labels.iter().all(|l| l.len() <= 2));
             }
             for i in 0..labels.len() {
                 for j in 0..labels.len() {
@@ -407,6 +599,7 @@ mod tests {
             top,
             editable: false,
             href: String::new(),
+            priority: 0,
             col: 0,
             row: 0,
             visible: true,

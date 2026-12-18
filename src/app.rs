@@ -17,7 +17,7 @@ use crate::engine::chrome::{self, WindowTracker};
 use crate::engine::host::ChromeClient;
 use crate::hints::{self, HintSession};
 use crate::input::keymap::{self, Action, NormalKeymap};
-use crate::input::mode::{Mode, Overlay};
+use crate::input::mode::{Mode, Overlay, PickerPayload};
 use crate::profile;
 use crate::tabs::TabManager;
 use crate::term::cursor::VisualCursor;
@@ -415,6 +415,8 @@ fn decode_request(req: DecodeRequest) -> Option<DecodedFrame> {
 enum EvalKind {
     Title,
     Hints { new_tab: bool, yank: bool },
+    FocusInput,
+    LinkPicker,
     SnapCursor,
     CaretRect,
     YankUnderCursor,
@@ -1253,6 +1255,55 @@ fn handle_cdp_message(
                             state.set_notice("No clickable elements");
                         }
                     }
+                    EvalKind::FocusInput => {
+                        let (cw, ch) = term_size.cell_px();
+                        let grid = hints::GridMetrics {
+                            cell_w: cw,
+                            cell_h: ch,
+                            row_offset: state.row_offset(),
+                            cols: term_size.cols,
+                            rows: term_size.rows,
+                            scale: effective_scale(scale, state.zoom_pct),
+                        };
+                        if let Some(sess) = HintSession::from_json(val_str, false, false, grid) {
+                            if sess.targets.len() == 1 {
+                                let t = &sess.targets[0];
+                                if let Some(sid) = state.tabs.active_session_id() {
+                                    click_at(chrome, sid, t.x, t.y, "left");
+                                }
+                                state.mode = Mode::Insert;
+                                state.ui_dirty = true;
+                            } else {
+                                state.hints = Some(sess);
+                                state.mode = Mode::Hints;
+                                state.ui_dirty = true;
+                            }
+                        } else {
+                            state.set_notice("No visible inputs");
+                        }
+                    }
+                    EvalKind::LinkPicker => {
+                        let links = hints::parse_links_json(val_str);
+                        if links.is_empty() {
+                            state.set_notice("No links found");
+                        } else {
+                            let items: Vec<PickerItem<PickerPayload>> = links
+                                .into_iter()
+                                .map(|l| PickerItem {
+                                    id: PickerPayload::Link {
+                                        idx: l.idx,
+                                        href: l.href.clone(),
+                                    },
+                                    title: l.title,
+                                    subtitle: l.href,
+                                    active_marker: false,
+                                    thumbnail: None,
+                                })
+                                .collect();
+                            state.overlay = Overlay::Picker(PickerState::new("Links", items));
+                            state.ui_dirty = true;
+                        }
+                    }
                     EvalKind::SnapCursor => {
                         if let Ok(v) = serde_json::from_str::<Value>(val_str) {
                             if let (Some(x), Some(y)) = (
@@ -1699,7 +1750,7 @@ fn activate_current_tab_screencast(
 
 fn open_tab_picker(state: &mut AppState) {
     let mru = state.tabs.mru_order();
-    let items: Vec<PickerItem<String>> = mru
+    let items: Vec<PickerItem<PickerPayload>> = mru
         .into_iter()
         .map(|i| {
             let t = &state.tabs.tabs[i];
@@ -1709,7 +1760,7 @@ fn open_tab_picker(state: &mut AppState) {
                 t.title.clone()
             };
             PickerItem {
-                id: t.target_id.clone(),
+                id: PickerPayload::Tab(t.target_id.clone()),
                 title,
                 subtitle: t.url.clone(),
                 active_marker: i == state.tabs.active_idx,
@@ -2396,7 +2447,7 @@ fn handle_picker_key(
             state.overlay = Overlay::None;
         }
         (KeyCode::Enter, _) => {
-            let target_id = if let Overlay::Picker(ref mut p) = state.overlay {
+            let selected = if let Overlay::Picker(ref mut p) = state.overlay {
                 let id = p.selected_item().map(|i| i.id.clone());
                 p.cleanup_previews(extra_out);
                 id
@@ -2404,9 +2455,41 @@ fn handle_picker_key(
                 None
             };
             state.overlay = Overlay::None;
-            if let Some(tid) = target_id {
-                if let Some(idx) = state.tabs.find_by_target(&tid) {
-                    switch_to_tab(state, idx, chrome, term_size, scale, wt, layers, extra_out);
+            match selected {
+                Some(PickerPayload::Tab(tid)) => {
+                    if let Some(idx) = state.tabs.find_by_target(&tid) {
+                        switch_to_tab(state, idx, chrome, term_size, scale, wt, layers, extra_out);
+                    }
+                }
+                Some(PickerPayload::Link { idx, .. }) => {
+                    if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                        let expr = format!(
+                            "(() => {{ const el = (window.__chrominal_links || [])[{idx}]; if (!el) return; el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); el.click(); }})()"
+                        );
+                        let _ = chrome.send(
+                            "Runtime.evaluate",
+                            json!({ "expression": expr }),
+                            Some(&sid),
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        (KeyCode::Char('t'), true) => {
+            let selected = if let Overlay::Picker(ref mut p) = state.overlay {
+                let id = p.selected_item().map(|i| i.id.clone());
+                p.cleanup_previews(extra_out);
+                id
+            } else {
+                None
+            };
+            if let Some(PickerPayload::Link { href, .. }) = selected {
+                state.overlay = Overlay::None;
+                if !href.is_empty() {
+                    let _ = chrome.send("Target.createTarget", json!({ "url": href }), None);
+                } else {
+                    state.set_notice("Selected element has no URL");
                 }
             }
         }
@@ -2421,9 +2504,20 @@ fn handle_picker_key(
             }
         }
         (KeyCode::Char('d'), true) | (KeyCode::Char('x'), true) => {
+            let is_tab = matches!(
+                state.overlay,
+                Overlay::Picker(ref p)
+                    if matches!(p.selected_item().map(|i| &i.id), Some(PickerPayload::Tab(_)))
+            );
+            if !is_tab {
+                return;
+            }
             let removed_id = if let Overlay::Picker(ref mut p) = state.overlay {
                 p.cleanup_previews(extra_out);
-                p.remove_selected().map(|i| i.id)
+                match p.remove_selected().map(|i| i.id) {
+                    Some(PickerPayload::Tab(tid)) => Some(tid),
+                    _ => None,
+                }
             } else {
                 None
             };
@@ -2771,6 +2865,28 @@ fn dispatch_action(
                     state
                         .pending_evals
                         .insert(eid, EvalKind::Hints { new_tab, yank });
+                }
+            }
+        }
+        Action::FocusInput => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": hints::INPUTS_QUERY_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::FocusInput);
+                }
+            }
+        }
+        Action::OpenLinkPicker => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": hints::LINKS_QUERY_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::LinkPicker);
                 }
             }
         }

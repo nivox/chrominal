@@ -28,6 +28,8 @@ pub enum Action {
     LastTab,
     OpenTabPicker,
     StartHints { new_tab: bool, yank: bool },
+    FocusInput,
+    OpenLinkPicker,
     EnterVisual,
     EnterCaret,
     ZoomIn,
@@ -118,6 +120,8 @@ impl NormalKeymap {
                 ('g', 'g') => Action::ScrollTop,
                 ('g', 't') => Action::NextTab,
                 ('g', 'T') => Action::PrevTab,
+                ('g', 'i') => Action::FocusInput,
+                ('g', 'l') => Action::OpenLinkPicker,
                 ('y', 'y') => Action::YankUrl,
                 ('y', 'f') => Action::StartHints {
                     new_tab: false,

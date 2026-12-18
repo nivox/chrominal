@@ -14,10 +14,16 @@ pub enum Mode {
     Hints,
 }
 
+#[derive(Debug, Clone)]
+pub enum PickerPayload {
+    Tab(String),
+    Link { idx: usize, href: String },
+}
+
 pub enum Overlay {
     None,
     Prompt(PromptState),
-    Picker(PickerState<String>),
+    Picker(PickerState<PickerPayload>),
     Dialog(DialogState),
     ContextMenu(ContextMenuState),
     Help,
