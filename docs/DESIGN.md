@@ -207,9 +207,11 @@ chrominal [OPTIONS] [URL]
 | Flag | Env var | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--chrome <path>` | `CHROMINAL_CHROME` | Auto-detect | Path or binary name of system Chrome/Chromium |
-| `--scale <f64>` | `CHROMINAL_SCALE` | `2` (macOS) / `1` (Linux) | Fixed device pixel ratio for Chrome screencast |
+| `--scale <f64>` | `CHROMINAL_SCALE` | Auto (from cell px) | CSS layout scale factor (`2` on HiDPI/Retina terminals, `1` otherwise) |
+| `--render-scale <auto\|f64>` | `CHROMINAL_RENDER_SCALE` | `auto` | Chrome render DPR (`auto` adapts under load without dropping below `1.0`; e.g. `1.0` to save CPU on HiDPI) |
 | `--format <auto\|png\|jpeg>` | `CHROMINAL_FORMAT` | `auto` | Screencast image format (`auto` switches dynamically between PNG and JPEG) |
 | `--quality <1-100>` | `CHROMINAL_QUALITY` | `85` | JPEG screencast quality |
+| `--max-fps <1-60>` | `CHROMINAL_MAX_FPS` | `30` | Maximum screencast frame rate |
 | `--no-autoplay` | — | Off | Require user gesture before media autoplay |
 | `--no-top-bar` | — | Off | Start with the 1-row top bar hidden |
 | `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable layers) |

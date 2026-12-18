@@ -56,17 +56,17 @@ Every line in the trace file is a JSON object with a common envelope:
 
 | Event (`ev`) | Fields | Description |
 | :--- | :--- | :--- |
-| `startup` | `scale`, `whole_frame`, `url` | Logged once after CLI parsing |
+| `startup` | `scale`, `render_scale`, `format`, `quality`, `max_fps`, `no_autoplay`, `whole_frame`, `url` | Logged once after CLI parsing |
 | `caps` | `probe_ms`, `transfer`, `local_fs`, `force_whole`, `pixel_mouse`, `xtversion`, `term_program`, `raw_reply_preview` | Terminal capability probe result (`transfer` is `SharedMem`, `LocalTempFile`, or `InlineZlib`; `raw_reply_preview` shows the first 120 chars of the terminal reply with `ESC` rendered as `^`) |
-| `term_size` | `cols`, `rows`, `width_px`, `height_px`, `cell_w`, `cell_h` | Initial queried terminal dimensions |
+| `term_size` | `cols`, `rows`, `width_px`, `height_px`, `cell_w`, `cell_h`, `layout_scale` | Initial queried terminal dimensions and resolved CSS layout scale |
 | `cdp_send` | `id`, `method`, `session_id` | Outgoing CDP request written to the Chrome host socket |
-| `screencast_format` | `format`, `max_w`, `max_h`, `quality` | Logged whenever `Page.startScreencast` starts or switches between `png` and `jpeg` |
+| `screencast_format` | `format`, `max_w`, `max_h`, `quality`, `render_dpr`, `every_nth_frame`, `tier` | Logged whenever `Page.startScreencast` starts or switches format / render tier |
 | `cdp_frame` | `frame_id`, `b64_len`, `scroll_y`, `dev_w`, `dev_h` | Incoming `Page.screencastFrame` event from Chrome |
 | `cdp_load` | `method`, `session_id` | `Page.loadEventFired` or `Page.frameStoppedLoading` |
 | `input_key` | `code`, `ctrl`, `shift` | Decoded keyboard event received by the main loop |
 | `frame_render` | `b64_len`, `png_len`, `format`, `b64_ms`, `decode_ms`, `layers_ms`, `total_ms`, `w`, `h`, `scroll_dy_hint`, `mode`, `strips`, `placed_count`, `bytes_out` | Per-frame decode + compositor timing, active format (`png`/`jpeg`), and output size |
 | `idle_flatten` | `ms`, `bytes_out` | Triggered when `Layers` flattens stacked delta strips after 1 s idle |
-| `ack` | `count`, `interval_ms` | Screencast frame acknowledgements sent to Chrome |
+| `ack` | `count`, `interval_ms`, `cooldown_ms`, `chrome_ms`, `cdp_rtt_ms` | Screencast frame acknowledgements sent to Chrome, with active pacing and RTT telemetry |
 | `writer_submit` | `bytes`, `queued_before`, `dropped` | Frame bytes queued for the background PTY writer thread (appended without dropping; `dropped: false`) |
 | `writer_flush` | `bytes`, `wait_ms`, `write_ms` | Background PTY writer completed writing a synchronized `CSI ? 2026 h/l` frame to stdout |
 
