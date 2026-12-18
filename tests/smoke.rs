@@ -495,3 +495,28 @@ fn real_m6_dialog_zoom_sighup() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(processes_matching(&marker).is_empty());
 }
+
+#[test]
+fn fake_cli_normalizes_bare_domain() {
+    let fake = fake_chrome_bin();
+    let fake_str = fake.to_str().unwrap();
+    let mut sess = PtySession::spawn(
+        &["--chrome", fake_str, "example.com"],
+        100,
+        30,
+        8,
+        16,
+        TermConfig::default(),
+    );
+
+    assert!(sess.wait_for_image(Duration::from_secs(10)));
+    assert!(
+        sess.wait_for_text("https://example.com", Duration::from_secs(5)),
+        "expected normalized https://example.com in top bar, got:\n{}",
+        sess.text()
+    );
+
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(5)).success());
+}
+

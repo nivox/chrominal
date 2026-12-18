@@ -174,7 +174,9 @@ where
         no_top_bar,
         whole_frame,
         trace,
-        url: url.unwrap_or_else(|| DEFAULT_URL.to_string()),
+        url: url
+            .map(|u| crate::input::keymap::normalize_url(&u))
+            .unwrap_or_else(|| DEFAULT_URL.to_string()),
         show_help,
         show_version,
     })
@@ -283,5 +285,30 @@ mod tests {
         assert!(parse(&["--quality", "0"], &[]).is_err());
         assert!(parse(&["--quality", "101"], &[]).is_err());
         assert!(parse(&["--unknown"], &[]).is_err());
+    }
+
+    #[test]
+    fn normalizes_cli_url_arguments() {
+        assert_eq!(parse(&[], &[]).unwrap().url, "about:blank");
+        assert_eq!(
+            parse(&["example.com"], &[]).unwrap().url,
+            "https://example.com"
+        );
+        assert_eq!(
+            parse(&["example.com/docs"], &[]).unwrap().url,
+            "https://example.com/docs"
+        );
+        assert_eq!(
+            parse(&["localhost:8080"], &[]).unwrap().url,
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            parse(&["https://example.com"], &[]).unwrap().url,
+            "https://example.com"
+        );
+        assert_eq!(
+            parse(&["rust ratatui"], &[]).unwrap().url,
+            "https://duckduckgo.com/?q=rust+ratatui"
+        );
     }
 }
