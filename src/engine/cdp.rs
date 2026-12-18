@@ -123,7 +123,7 @@ pub unsafe fn setup_child_fds(child_read_fd: RawFd, child_write_fd: RawFd) -> io
     Ok(())
 }
 
-pub fn write_frame(writer: &mut File, msg: &Value) -> Result<(), String> {
+pub fn write_frame<W: Write>(writer: &mut W, msg: &Value) -> Result<(), String> {
     let bytes = encode_frame(msg)?;
     writer
         .write_all(&bytes)
@@ -134,7 +134,7 @@ pub fn write_frame(writer: &mut File, msg: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub fn read_next_chunk(reader: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+pub fn read_next_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     reader.read(buf)
 }
 

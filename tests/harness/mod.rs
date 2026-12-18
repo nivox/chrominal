@@ -39,6 +39,7 @@ pub struct PtySession {
     pub term: Arc<(Mutex<VirtualTerm>, Condvar)>,
     pub temp_root: PathBuf,
     pub profile_marker: String,
+    owns_temp_root: bool,
 }
 
 impl PtySession {
@@ -56,6 +57,53 @@ impl PtySession {
             .as_nanos();
         let profile_marker = format!("chrominal-smoke-{}-{nanos}", std::process::id());
         let temp_root = std::env::temp_dir().join(&profile_marker);
+        Self::spawn_with_root(
+            temp_root,
+            profile_marker,
+            true,
+            args,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+            config,
+        )
+    }
+
+    pub fn spawn_sharing_profile(
+        other: &PtySession,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        config: TermConfig,
+    ) -> Self {
+        Self::spawn_with_root(
+            other.temp_root.clone(),
+            other.profile_marker.clone(),
+            false,
+            args,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+            config,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_root(
+        temp_root: PathBuf,
+        profile_marker: String,
+        owns_temp_root: bool,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        config: TermConfig,
+    ) -> Self {
         let xdg_data = temp_root.join("data");
         let xdg_cfg = temp_root.join("config");
         let xdg_cache = temp_root.join("cache");
@@ -128,6 +176,7 @@ impl PtySession {
             term,
             temp_root,
             profile_marker,
+            owns_temp_root,
         }
     }
 
@@ -226,7 +275,9 @@ impl Drop for PtySession {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.temp_root);
+        if self.owns_temp_root {
+            let _ = std::fs::remove_dir_all(&self.temp_root);
+        }
     }
 }
 

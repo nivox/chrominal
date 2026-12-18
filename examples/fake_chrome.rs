@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::io::FromRawFd;
@@ -15,8 +16,14 @@ fn main() {
     let mut height = 480u32;
     let mut frame_seq = 1i64;
     let mut next_tab_num = 2u32;
-    let mut screencast_sid: Option<String> = None;
-    let mut current_url = String::from("about:blank");
+    let mut targets: Vec<(String, String, String)> = vec![(
+        "T1".to_string(),
+        "Fake Page".to_string(),
+        "about:blank".to_string(),
+    )];
+    let mut screencasts: HashSet<String> = HashSet::new();
+    let mut session_dims: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut session_urls: HashMap<String, String> = HashMap::new();
 
     loop {
         let n = match reader.read(&mut tmp) {
@@ -60,18 +67,22 @@ fn main() {
                 }
                 "Target.getTargets" => {
                     if let Some(id) = id {
+                        let infos: Vec<Value> = targets
+                            .iter()
+                            .map(|(tid, title, url)| {
+                                json!({
+                                    "targetId": tid,
+                                    "type": "page",
+                                    "title": title,
+                                    "url": url,
+                                })
+                            })
+                            .collect();
                         send(
                             &mut writer,
                             &json!({
                                 "id": id,
-                                "result": {
-                                    "targetInfos": [{
-                                        "targetId": "T1",
-                                        "type": "page",
-                                        "title": "Fake Page",
-                                        "url": current_url
-                                    }]
-                                }
+                                "result": { "targetInfos": infos }
                             }),
                         );
                     }
@@ -95,27 +106,34 @@ fn main() {
                         .and_then(|v| v.as_str())
                         .unwrap_or("about:blank")
                         .to_string();
+                    let new_window = msg
+                        .pointer("/params/newWindow")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let tid = format!("T{next_tab_num}");
                     next_tab_num += 1;
+                    let title = format!("Tab {tid}");
+                    targets.push((tid.clone(), title.clone(), url.clone()));
                     if let Some(id) = id {
                         send(
                             &mut writer,
                             &json!({ "id": id, "result": { "targetId": tid } }),
                         );
                     }
+                    let mut target_info = json!({
+                        "targetId": tid,
+                        "type": "page",
+                        "title": title,
+                        "url": url,
+                    });
+                    if !new_window {
+                        target_info["openerId"] = Value::String("T1".to_string());
+                    }
                     send(
                         &mut writer,
                         &json!({
                             "method": "Target.targetCreated",
-                            "params": {
-                                "targetInfo": {
-                                    "targetId": tid,
-                                    "type": "page",
-                                    "title": format!("Tab {tid}"),
-                                    "url": url,
-                                    "openerId": "T1"
-                                }
-                            }
+                            "params": { "targetInfo": target_info }
                         }),
                     );
                 }
@@ -124,6 +142,7 @@ fn main() {
                         .pointer("/params/targetId")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
+                    targets.retain(|(t, _, _)| t != tid);
                     if let Some(id) = id {
                         send(
                             &mut writer,
@@ -139,7 +158,9 @@ fn main() {
                     );
                 }
                 "Page.stopScreencast" => {
-                    screencast_sid = None;
+                    if let Some(s) = sid {
+                        screencasts.remove(s);
+                    }
                     if let Some(id) = id {
                         send(&mut writer, &reply(id, sid, json!({})));
                     }
@@ -151,23 +172,35 @@ fn main() {
                     if let Some(h) = msg.pointer("/params/height").and_then(|v| v.as_u64()) {
                         height = h.max(16) as u32;
                     }
+                    if let Some(s) = sid {
+                        session_dims.insert(s.to_string(), (width, height));
+                    }
                     if let Some(id) = id {
                         send(&mut writer, &reply(id, sid, json!({})));
                     }
                 }
                 "Page.navigate" => {
-                    if let Some(u) = msg.pointer("/params/url").and_then(|v| v.as_str()) {
-                        current_url = u.to_string();
+                    let nav_url = msg
+                        .pointer("/params/url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("about:blank")
+                        .to_string();
+                    let active_sid = sid.unwrap_or("S_T1");
+                    session_urls.insert(active_sid.to_string(), nav_url.clone());
+                    if let Some(tid) = active_sid.strip_prefix("S_") {
+                        if let Some(t) = targets.iter_mut().find(|(t, _, _)| t == tid) {
+                            t.2 = nav_url.clone();
+                        }
                     }
                     if let Some(id) = id {
                         send(&mut writer, &reply(id, sid, json!({ "frameId": "F1" })));
                     }
-                    if current_url.contains("dialog.test") {
+                    if nav_url.contains("dialog.test") {
                         send(
                             &mut writer,
                             &json!({
                                 "method": "Page.javascriptDialogOpening",
-                                "sessionId": sid.unwrap_or("S_T1"),
+                                "sessionId": active_sid,
                                 "params": {
                                     "type": "alert",
                                     "message": "Fake JS alert message",
@@ -176,18 +209,26 @@ fn main() {
                             }),
                         );
                     }
-                    if let Some(ref active_sid) = screencast_sid {
-                        emit_frame(&mut writer, active_sid, frame_seq, width, height);
+                    if screencasts.contains(active_sid) {
+                        let (w, h) = session_dims
+                            .get(active_sid)
+                            .copied()
+                            .unwrap_or((width, height));
+                        emit_frame(&mut writer, active_sid, frame_seq, w, h);
                         frame_seq += 1;
                     }
                 }
                 "Page.startScreencast" => {
                     let active_sid = sid.unwrap_or("S_T1").to_string();
-                    screencast_sid = Some(active_sid.clone());
+                    screencasts.insert(active_sid.clone());
                     if let Some(id) = id {
                         send(&mut writer, &reply(id, sid, json!({})));
                     }
-                    emit_frame(&mut writer, &active_sid, frame_seq, width, height);
+                    let (w, h) = session_dims
+                        .get(&active_sid)
+                        .copied()
+                        .unwrap_or((width, height));
+                    emit_frame(&mut writer, &active_sid, frame_seq, w, h);
                     frame_seq += 1;
                 }
                 "Page.screencastFrameAck" => {

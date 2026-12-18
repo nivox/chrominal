@@ -26,6 +26,32 @@ pub fn default_profile_dir() -> Result<PathBuf, String> {
         .join("profile"))
 }
 
+pub fn socket_path(dir: &Path) -> PathBuf {
+    dir.join("chrominal.sock")
+}
+
+pub fn acquire_start_lock(dir: &Path) -> Result<File, String> {
+    ensure_secure_dir(dir)?;
+    let lock_path = dir.join("chrominal.start.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open startup lock {}: {e}", lock_path.display()))?;
+
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(format!(
+            "failed to acquire startup lock {}",
+            lock_path.display()
+        ));
+    }
+    Ok(lock_file)
+}
+
 pub fn prepare_profile(dir: &Path) -> Result<ProfileGuard, String> {
     ensure_secure_dir(dir)?;
     let lock_path = dir.join("chrominal.lock");
@@ -54,7 +80,7 @@ pub fn prepare_profile(dir: &Path) -> Result<ProfileGuard, String> {
     })
 }
 
-fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
+pub fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;

@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 use crate::base64;
 use crate::cli::{CliArgs, ScreencastFormat};
 use crate::engine::cdp::{self, FrameDecoder};
-use crate::engine::chrome::{self, ChromeProcess, WindowTracker};
+use crate::engine::chrome::{self, WindowTracker};
+use crate::engine::host::ChromeClient;
 use crate::hints::{self, HintSession};
 use crate::input::keymap::{self, Action, NormalKeymap};
 use crate::input::mode::{Mode, Overlay};
@@ -530,7 +531,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     tty::install_signal_handlers();
     let chrome_bin = chrome::discover_chrome(args.chrome.as_deref())?;
     let profile_dir = profile::default_profile_dir()?;
-    let _profile_guard = profile::prepare_profile(&profile_dir)?;
+    profile::ensure_secure_dir(&profile_dir)?;
 
     let mut raw_tty = RawTty::enter()?;
     let (caps, mut local_tx) = graphics::probe_terminal_caps()?;
@@ -554,7 +555,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         .map_err(|e| format!("failed to enter alt screen: {e}"))?;
 
     let (mut chrome, cdp_reader) =
-        ChromeProcess::spawn(&chrome_bin, &profile_dir, args.scale, args.no_autoplay)?;
+        ChromeClient::connect_or_spawn(&chrome_bin, &profile_dir, args.scale, args.no_autoplay)?;
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
     spawn_cdp_reader(cdp_reader, tx.clone());
@@ -741,10 +742,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                     }
                 },
                 AppEvent::CdpClosed => {
-                    if chrome.watchdog_triggered() {
+                    if !chrome.received_any() {
                         decoder.shutdown();
                         writer.shutdown();
-                        return Err("Chrome startup timed out".to_string());
+                        return Err("Chrome host closed before responding".to_string());
                     }
                     state.quit = true;
                 }
@@ -757,7 +758,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                     }
                 }
                 AppEvent::Cdp(msg) => {
-                    chrome.disarm_watchdog();
+                    chrome.mark_received();
                     handle_cdp_message(
                         &mut state,
                         &msg,
@@ -1118,7 +1119,7 @@ fn handle_cdp_message(
     msg: &Value,
     version_id: u64,
     get_targets_id: u64,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -1562,7 +1563,7 @@ fn handle_cdp_message(
 
 fn attach_target(
     state: &mut AppState,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     target_id: &str,
 ) -> Result<(), String> {
     if state.pending_attaches.values().any(|t| t == target_id) {
@@ -1581,7 +1582,7 @@ fn attach_target(
 fn switch_to_tab(
     state: &mut AppState,
     new_idx: usize,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -1642,7 +1643,7 @@ fn reset_viewport_graphics(
 
 fn activate_current_tab_screencast(
     state: &mut AppState,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -1700,7 +1701,10 @@ fn open_tab_picker(state: &mut AppState) {
     state.ui_dirty = true;
 }
 
-fn spawn_cdp_reader(mut cdp_reader: std::fs::File, tx: mpsc::Sender<AppEvent>) {
+fn spawn_cdp_reader<R: std::io::Read + Send + 'static>(
+    mut cdp_reader: R,
+    tx: mpsc::Sender<AppEvent>,
+) {
     thread::spawn(move || {
         let mut decoder = FrameDecoder::default();
         let mut buf = [0u8; 65536];
@@ -1761,7 +1765,7 @@ fn spawn_input_reader(tx: mpsc::Sender<AppEvent>) {
 fn handle_key(
     state: &mut AppState,
     key: &KeyEvent,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -1849,7 +1853,7 @@ fn handle_key(
 fn handle_hints_key(
     state: &mut AppState,
     key: &KeyEvent,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     extra_out: &mut Vec<u8>,
 ) {
     state.ui_dirty = true;
@@ -1896,7 +1900,7 @@ fn handle_hints_key(
 fn handle_visual_key(
     state: &mut AppState,
     key: &KeyEvent,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     extra_out: &mut Vec<u8>,
@@ -2073,7 +2077,7 @@ fn handle_visual_key(
 }
 
 fn update_visual_selection(
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     sid: &str,
     ax: i32,
     ay: i32,
@@ -2108,7 +2112,7 @@ fn seed_cursor_from_mouse(state: &mut AppState, term_size: TermSize, scale: f64)
 fn handle_caret_key(
     state: &mut AppState,
     key: &KeyEvent,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     extra_out: &mut Vec<u8>,
@@ -2214,7 +2218,7 @@ fn handle_caret_key(
     }
 }
 
-fn snap_caret_at(state: &mut AppState, chrome: &mut ChromeProcess, x: i32, y: i32) {
+fn snap_caret_at(state: &mut AppState, chrome: &mut ChromeClient, x: i32, y: i32) {
     let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
         return;
     };
@@ -2276,7 +2280,7 @@ fn snap_caret_at(state: &mut AppState, chrome: &mut ChromeProcess, x: i32, y: i3
 
 fn move_caret(
     state: &mut AppState,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     alter: &str,
     direction: &str,
     granularity: &str,
@@ -2320,7 +2324,7 @@ fn move_caret(
     }
 }
 
-fn click_at(chrome: &mut ChromeProcess, sid: &str, x: i32, y: i32, button: &str) {
+fn click_at(chrome: &mut ChromeClient, sid: &str, x: i32, y: i32, button: &str) {
     let buttons: u8 = match button {
         "right" => 2,
         "middle" => 4,
@@ -2356,7 +2360,7 @@ fn click_at(chrome: &mut ChromeProcess, sid: &str, x: i32, y: i32, button: &str)
 fn handle_picker_key(
     state: &mut AppState,
     key: &KeyEvent,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -2437,7 +2441,7 @@ fn handle_picker_key(
 fn handle_prompt_key(
     state: &mut AppState,
     key: &KeyEvent,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -2480,7 +2484,7 @@ fn submit_prompt(
     state: &mut AppState,
     kind: PromptKind,
     text: &str,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -2574,7 +2578,7 @@ fn submit_prompt(
 fn dispatch_action(
     state: &mut AppState,
     action: Action,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,
@@ -2804,7 +2808,7 @@ fn dispatch_action(
     }
 }
 
-fn handle_paste(state: &mut AppState, chrome: &mut ChromeProcess, text: &str) {
+fn handle_paste(state: &mut AppState, chrome: &mut ChromeClient, text: &str) {
     if let Overlay::Prompt(ref mut prompt) = state.overlay {
         prompt.insert_str(text);
         state.ui_dirty = true;
@@ -2817,7 +2821,7 @@ fn handle_paste(state: &mut AppState, chrome: &mut ChromeProcess, text: &str) {
     }
 }
 
-fn navigate_url(chrome: &mut ChromeProcess, session_id: Option<&str>, url: &str, new_tab: bool) {
+fn navigate_url(chrome: &mut ChromeClient, session_id: Option<&str>, url: &str, new_tab: bool) {
     if new_tab {
         let _ = chrome.send("Target.createTarget", json!({ "url": url }), None);
     } else if let Some(sid) = session_id {
@@ -2826,7 +2830,7 @@ fn navigate_url(chrome: &mut ChromeProcess, session_id: Option<&str>, url: &str,
 }
 
 fn run_window_find(
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     session_id: Option<&str>,
     query: &str,
     backward: bool,
@@ -2876,7 +2880,7 @@ pub fn mouse_to_css(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_mouse(
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     sid: &str,
     m: &MouseEvent,
     term_size: TermSize,
@@ -3158,7 +3162,7 @@ fn jpeg_capture_dims(vp_w: u32, vp_h: u32) -> (u32, u32) {
 }
 
 fn start_screencast(
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     sid: &str,
     term_size: TermSize,
     vp_rows: u16,
@@ -3217,7 +3221,7 @@ fn start_screencast(
 
 #[allow(clippy::too_many_arguments)]
 fn resize_viewport_zoomed(
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     sid: &str,
     term_size: TermSize,
     vp_rows: u16,
@@ -3276,7 +3280,7 @@ fn mouse_to_cell(x: u16, y: u16, term_size: TermSize, pixel_mouse: bool) -> (u16
 fn handle_context_menu_key(
     state: &mut AppState,
     key: &KeyEvent,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     extra_out: &mut Vec<u8>,
 ) {
     state.ui_dirty = true;
@@ -3309,7 +3313,7 @@ fn handle_context_menu_key(
 fn handle_context_menu_mouse(
     state: &mut AppState,
     m: &MouseEvent,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     pixel_mouse: bool,
     extra_out: &mut Vec<u8>,
@@ -3352,7 +3356,7 @@ fn handle_context_menu_mouse(
 fn execute_context_menu_action(
     state: &mut AppState,
     action: ContextMenuAction,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     extra_out: &mut Vec<u8>,
 ) {
     let sid = state.tabs.active_session_id().map(str::to_string);
@@ -3397,7 +3401,7 @@ fn execute_context_menu_action(
     }
 }
 
-fn handle_dialog_key(state: &mut AppState, key: &KeyEvent, chrome: &mut ChromeProcess) {
+fn handle_dialog_key(state: &mut AppState, key: &KeyEvent, chrome: &mut ChromeClient) {
     state.ui_dirty = true;
     match key.code {
         KeyCode::Enter => {
@@ -3447,7 +3451,7 @@ fn handle_dialog_key(state: &mut AppState, key: &KeyEvent, chrome: &mut ChromePr
     }
 }
 
-fn send_stuck_probe(state: &mut AppState, chrome: &mut ChromeProcess) {
+fn send_stuck_probe(state: &mut AppState, chrome: &mut ChromeClient) {
     if state.stuck_probe.is_some() {
         return;
     }
@@ -3467,7 +3471,7 @@ fn send_stuck_probe(state: &mut AppState, chrome: &mut ChromeProcess) {
 fn apply_zoom(
     state: &mut AppState,
     new_zoom: u16,
-    chrome: &mut ChromeProcess,
+    chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     wt: &mut WindowTracker,

@@ -520,3 +520,114 @@ fn fake_cli_normalizes_bare_domain() {
     assert!(sess.wait_for_exit(Duration::from_secs(5)).success());
 }
 
+#[test]
+fn fake_multi_instance_shared_profile() {
+    let fake = fake_chrome_bin();
+    let fake_str = fake.to_str().unwrap();
+
+    let mut sess1 = PtySession::spawn(
+        &["--chrome", fake_str, "example.test"],
+        100,
+        30,
+        8,
+        16,
+        TermConfig::default(),
+    );
+    let marker = sess1.profile_marker.clone();
+    assert!(sess1.wait_for_image(Duration::from_secs(10)));
+    assert!(
+        sess1.wait_for_text("https://example.test", Duration::from_secs(5)),
+        "expected instance 1 URL, got:\n{}",
+        sess1.text()
+    );
+
+    let mut sess2 = PtySession::spawn_sharing_profile(
+        &sess1,
+        &["--chrome", fake_str, "second.test"],
+        100,
+        30,
+        8,
+        16,
+        TermConfig::default(),
+    );
+    assert!(sess2.wait_for_image(Duration::from_secs(10)));
+    assert!(
+        sess2.wait_for_text("https://second.test", Duration::from_secs(5)),
+        "expected instance 2 URL, got:\n{}",
+        sess2.text()
+    );
+
+    // Closing instance 1 must leave instance 2 alive and functional.
+    sess1.send_str(":q\r");
+    assert!(sess1.wait_for_exit(Duration::from_secs(5)).success());
+
+    sess2.send_str(":open third.test\r");
+    assert!(
+        sess2.wait_for_text("https://third.test", Duration::from_secs(5)),
+        "expected instance 2 to stay alive and navigate, got:\n{}",
+        sess2.text()
+    );
+
+    sess2.send_str(":q\r");
+    assert!(sess2.wait_for_exit(Duration::from_secs(5)).success());
+
+    std::thread::sleep(Duration::from_millis(300));
+    let leftovers = processes_matching(&marker);
+    assert!(
+        leftovers.is_empty(),
+        "orphan host/fake_chrome processes remained after all windows closed: {leftovers:?}"
+    );
+}
+
+#[test]
+fn real_multi_instance_shared_profile() {
+    if std::env::var("CHROMINAL_SMOKE").is_err() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let url1 = format!("{}/", server.base_url);
+    let url2 = format!("{}/second", server.base_url);
+
+    let mut sess1 = PtySession::spawn(&[&url1], 100, 30, 8, 16, TermConfig::default());
+    let marker = sess1.profile_marker.clone();
+    assert!(sess1.wait_for_image(Duration::from_secs(20)));
+    assert!(
+        sess1.wait_for_text("Chrominal Home", Duration::from_secs(10)),
+        "expected instance 1 Chrominal Home, got:\n{}",
+        sess1.text()
+    );
+
+    let mut sess2 =
+        PtySession::spawn_sharing_profile(&sess1, &[&url2], 100, 30, 8, 16, TermConfig::default());
+    assert!(sess2.wait_for_image(Duration::from_secs(20)));
+    assert!(
+        sess2.wait_for_text("Second Page", Duration::from_secs(10)),
+        "expected instance 2 Second Page, got:\n{}",
+        sess2.text()
+    );
+
+    // Close instance 1; instance 2 must keep working.
+    sess1.send_str(":q\r");
+    assert!(sess1.wait_for_exit(Duration::from_secs(10)).success());
+
+    sess2.send_str(&format!(":open {}/\r", server.base_url));
+    assert!(
+        sess2.wait_for_text("Chrominal Home", Duration::from_secs(10)),
+        "expected instance 2 to navigate after instance 1 closed, got:\n{}",
+        sess2.text()
+    );
+
+    sess2.send_str(":q\r");
+    assert!(sess2.wait_for_exit(Duration::from_secs(10)).success());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut leftovers = processes_matching(&marker);
+    while !leftovers.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        leftovers = processes_matching(&marker);
+    }
+    assert!(
+        leftovers.is_empty(),
+        "orphan Chrome/host processes remained after all windows closed: {leftovers:?}"
+    );
+}

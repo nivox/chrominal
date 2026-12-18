@@ -4,10 +4,7 @@ use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Condvar, Mutex,
-};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::cdp::{self, CdpPipePair};
 
-const BOOTSTRAP_HOOKS_JS: &str = r#"
+pub(crate) const BOOTSTRAP_HOOKS_JS: &str = r#"
 (() => {
   if (window.__chrominalHooksInstalled) return;
   window.__chrominalHooksInstalled = true;
@@ -210,10 +207,7 @@ fn is_rosetta_translated() -> bool {
 pub struct ChromeProcess {
     child: Child,
     writer: File,
-    next_id: u64,
     watchdog_done: Arc<(Mutex<bool>, Condvar)>,
-    watchdog_fired: Arc<AtomicBool>,
-    pub ack_queue: VecDeque<(String, i64)>,
 }
 
 impl ChromeProcess {
@@ -269,17 +263,13 @@ impl ChromeProcess {
         pipes.close_child_ends();
 
         let watchdog_done = Arc::new((Mutex::new(false), Condvar::new()));
-        let watchdog_fired = Arc::new(AtomicBool::new(false));
         let pid = child.id() as libc::pid_t;
-        spawn_watchdog(pid, Arc::clone(&watchdog_done), Arc::clone(&watchdog_fired));
+        spawn_watchdog(pid, Arc::clone(&watchdog_done));
 
         let proc = Self {
             child,
             writer: pipes.parent_write,
-            next_id: 1,
             watchdog_done,
-            watchdog_fired,
-            ack_queue: VecDeque::new(),
         };
         Ok((proc, pipes.parent_read))
     }
@@ -292,183 +282,17 @@ impl ChromeProcess {
         }
     }
 
-    pub fn watchdog_triggered(&self) -> bool {
-        self.watchdog_fired.load(Ordering::SeqCst)
-    }
-
-    pub fn send(
-        &mut self,
-        method: &str,
-        params: Value,
-        session_id: Option<&str>,
-    ) -> Result<u64, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut msg = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(sid) = session_id {
-            msg["sessionId"] = Value::String(sid.to_string());
-        }
-        if crate::trace::is_enabled() {
-            crate::trace::log(
-                "cdp_send",
-                json!({ "id": id, "method": method, "session_id": session_id }),
-            );
-        }
-        cdp::write_frame(&mut self.writer, &msg)?;
-        Ok(id)
-    }
-
-    pub fn flush_and_clear_acks(&mut self) {
-        while let Some((sid, frame_id)) = self.ack_queue.pop_front() {
-            let _ = self.send(
-                "Page.screencastFrameAck",
-                json!({ "sessionId": frame_id }),
-                Some(&sid),
-            );
-        }
-    }
-
-    pub fn ack_all_for_session(&mut self, session_id: &str) -> Result<usize, String> {
-        let mut acked = 0usize;
-        while let Some((sid, frame_id)) = self.ack_queue.pop_front() {
-            let target_sid = if sid.is_empty() {
-                session_id.to_string()
-            } else {
-                sid
-            };
-            self.send(
-                "Page.screencastFrameAck",
-                json!({ "sessionId": frame_id }),
-                Some(&target_sid),
-            )?;
-            acked += 1;
-        }
-        Ok(acked)
-    }
-
-    pub fn install_page_hooks(&mut self, session_id: &str) -> Result<(), String> {
-        self.send("Runtime.enable", json!({}), Some(session_id))?;
-        self.send(
-            "Emulation.setFocusEmulationEnabled",
-            json!({ "enabled": true }),
-            Some(session_id),
-        )?;
-        self.send(
-            "Runtime.addBinding",
-            json!({ "name": "__chrominal_copy" }),
-            Some(session_id),
-        )?;
-        self.send(
-            "Runtime.addBinding",
-            json!({ "name": "__chrominal_focus" }),
-            Some(session_id),
-        )?;
-        self.send(
-            "Runtime.addBinding",
-            json!({ "name": "__chrominal_notice" }),
-            Some(session_id),
-        )?;
-        self.send(
-            "Runtime.addBinding",
-            json!({ "name": "__chrominal_contextmenu" }),
-            Some(session_id),
-        )?;
-        self.send(
-            "Runtime.addBinding",
-            json!({ "name": "__chrominal_selection" }),
-            Some(session_id),
-        )?;
-        self.send(
-            "Page.setInterceptFileChooserDialog",
-            json!({ "enabled": true }),
-            Some(session_id),
-        )?;
-        self.send(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": BOOTSTRAP_HOOKS_JS }),
-            Some(session_id),
-        )?;
-        Ok(())
-    }
-
-    pub fn apply_user_agent_override(
-        &mut self,
-        session_id: &str,
-        raw_ua: &str,
-    ) -> Result<(), String> {
-        let ua = raw_ua.replace("HeadlessChrome", "Chrome");
-        self.send(
-            "Emulation.setUserAgentOverride",
-            json!({ "userAgent": ua }),
-            Some(session_id),
-        )?;
-        Ok(())
-    }
-
-    pub fn dispatch_key_event(
-        &mut self,
-        session_id: &str,
-        key: &crate::term::input::KeyEvent,
-    ) -> Result<(), String> {
-        use crate::term::input::KeyCode;
-        let mods = cdp_modifiers(key.mods);
-        let (key_name, code_name, text, vk) = match key.code {
-            KeyCode::Char(c) => {
-                let s = c.to_string();
-                let t = if !key.mods.ctrl && !key.mods.alt && !key.mods.super_key {
-                    Some(s.clone())
-                } else {
-                    None
-                };
-                (s, String::new(), t, c as u32)
-            }
-            KeyCode::Enter => ("Enter".into(), "Enter".into(), Some("\r".into()), 13),
-            KeyCode::Tab => ("Tab".into(), "Tab".into(), None, 9),
-            KeyCode::Backspace => ("Backspace".into(), "Backspace".into(), None, 8),
-            KeyCode::Delete => ("Delete".into(), "Delete".into(), None, 46),
-            KeyCode::Esc => ("Escape".into(), "Escape".into(), None, 27),
-            KeyCode::Up => ("ArrowUp".into(), "ArrowUp".into(), None, 38),
-            KeyCode::Down => ("ArrowDown".into(), "ArrowDown".into(), None, 40),
-            KeyCode::Left => ("ArrowLeft".into(), "ArrowLeft".into(), None, 37),
-            KeyCode::Right => ("ArrowRight".into(), "ArrowRight".into(), None, 39),
-            KeyCode::Home => ("Home".into(), "Home".into(), None, 36),
-            KeyCode::End => ("End".into(), "End".into(), None, 35),
-            KeyCode::PageUp => ("PageUp".into(), "PageUp".into(), None, 33),
-            KeyCode::PageDown => ("PageDown".into(), "PageDown".into(), None, 34),
-        };
-        let mut down = json!({
-            "type": "keyDown",
-            "modifiers": mods,
-            "key": key_name,
-            "windowsVirtualKeyCode": vk,
-        });
-        if !code_name.is_empty() {
-            down["code"] = Value::String(code_name.clone());
-        }
-        if let Some(t) = text {
-            down["text"] = Value::String(t);
-        }
-        self.send("Input.dispatchKeyEvent", down, Some(session_id))?;
-        let mut up = json!({
-            "type": "keyUp",
-            "modifiers": mods,
-            "key": key_name,
-            "windowsVirtualKeyCode": vk,
-        });
-        if !code_name.is_empty() {
-            up["code"] = Value::String(code_name);
-        }
-        self.send("Input.dispatchKeyEvent", up, Some(session_id))?;
-        Ok(())
+    pub fn send_raw(&mut self, msg: &Value) -> Result<(), String> {
+        cdp::write_frame(&mut self.writer, msg)
     }
 
     pub fn shutdown(&mut self) {
         self.disarm_watchdog();
-        let _ = self.send("Browser.close", json!({}), None);
+        let _ = self.send_raw(&json!({
+            "id": u64::MAX,
+            "method": "Browser.close",
+            "params": {},
+        }));
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -520,7 +344,7 @@ pub fn cdp_modifiers(m: crate::term::input::Modifiers) -> u32 {
     mods
 }
 
-fn spawn_watchdog(pid: libc::pid_t, done: Arc<(Mutex<bool>, Condvar)>, fired: Arc<AtomicBool>) {
+fn spawn_watchdog(pid: libc::pid_t, done: Arc<(Mutex<bool>, Condvar)>) {
     thread::spawn(move || {
         let (lock, cvar) = &*done;
         let guard = match lock.lock() {
@@ -532,7 +356,6 @@ fn spawn_watchdog(pid: libc::pid_t, done: Arc<(Mutex<bool>, Condvar)>, fired: Ar
             Err(_) => return,
         };
         if !*guard {
-            fired.store(true, Ordering::SeqCst);
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }

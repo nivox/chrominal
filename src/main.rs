@@ -11,6 +11,15 @@ mod trace;
 mod ui;
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("--internal-chrome-host") {
+        if let Err(e) = engine::host::run_host_cli(&raw_args[1..]) {
+            eprintln!("chrominal host: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let args = match cli::parse_env() {
         Ok(a) => a,
         Err(e) => {
