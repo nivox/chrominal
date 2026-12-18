@@ -204,7 +204,7 @@ chrominal [OPTIONS] [URL]
 | `--chrome <path>` | `CHROMINAL_CHROME` | Auto-detect | Path or binary name of system Chrome/Chromium |
 | `--scale <f64>` | `CHROMINAL_SCALE` | `2` (macOS) / `1` (Linux) | Fixed device pixel ratio for Chrome screencast |
 | `--format <auto\|png\|jpeg>` | `CHROMINAL_FORMAT` | `auto` | Screencast image format (`auto` switches dynamically between PNG and JPEG) |
-| `--quality <1-100>` | `CHROMINAL_QUALITY` | `75` | JPEG screencast quality |
+| `--quality <1-100>` | `CHROMINAL_QUALITY` | `85` | JPEG screencast quality |
 | `--no-autoplay` | — | Off | Require user gesture before media autoplay |
 | `--no-top-bar` | — | Off | Start with the 1-row top bar hidden |
 | `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable layers) |

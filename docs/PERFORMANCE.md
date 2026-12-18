@@ -123,11 +123,11 @@ Each run writes the following files into `--out-dir`:
 
 * **`Caps` / `TermSize`:** Confirms whether `LocalTempFile` (`t=t`) or `InlineZlib` (`t=d,o=z`) was selected, the raw terminal probe reply, and the pixel resolution.
 * **`Milestones (t_ms)`:** Wall-clock time from process start to `caps`, first `cdp_frame`, first `frame_render`, first `writer_flush`, and `cdp_load`.
-* **`Frame renders`:** Distribution (`min`/`p50`/`p95`/`max`) of `b64_ms`, `decode_ms`, `layers_ms`, `total_ms`, writer queue `wait_ms`, PTY `write_ms`, and `bytes_out`, plus `idle_flattens` and `dropped_submits`.
+* **`Frame renders`:** Format breakdown (`png`/`jpeg`), `format_switches`, distribution (`min`/`p50`/`p95`/`max`) of `enc_kb`, `b64_ms`, `decode_ms`, `layers_ms`, `total_ms`, writer queue `wait_ms`, PTY `write_ms`, and `bytes_out`, plus `idle_flattens` and `dropped_submits`.
 * **`Key-to-frame latency (j/k)`:** For each `j`/`k` keypress, breaks down end-to-end latency into:
   * `cdp_frame`: Time from keypress until Chrome delivers the updated `Page.screencastFrame`.
   * `render`: Time from keypress until `chrominal` finishes decoding and compositing.
-  * `flush`: Time from keypress until the background writer finishes writing the frame to the PTY (with `write=...ms` showing the stdout write duration alone).
+  * `flush`: Time from keypress until the background writer finishes writing the frame to the PTY (with `write=...ms`, active `fmt`, `mode`, and `bytes`).
 * **`VirtualTerm`:** Total Kitty protocol bytes received, image uploads, placements, deletes, and remaining active placements on exit.
 
 ---
@@ -199,4 +199,19 @@ exit 10000
 ./tools/perf.sh
 # Or with a custom scenario:
 ./tools/perf.sh tools/scenarios/my_scenario.txt
+```
+
+### Real-Site Benchmark Suite (`tools/perf_sites.sh`)
+
+`tools/perf_sites.sh` runs `tools/scenarios/scroll_burst.txt` (initial paint, rapid 6× `j` scroll burst, post-scroll settle, 1 s / 3.5 s idle windows, and 3× `k` scroll-back) at `200×55` (`2000×1100` px, `--scale 2`) against four representative live sites:
+
+1. `news.ycombinator.com` (static text-heavy single-column)
+2. `www.reddit.com` (3-column layout with fixed sidebars + scrolling center feed)
+3. `docs.commercetools.com` (heavy graphics + continuous animation)
+4. `www.youtube.com/watch?v=dQw4w9WgXcQ` (video playback + scrolling comments)
+
+```sh
+./tools/perf_sites.sh baseline
+./tools/perf_sites.sh my_experiment
+# Outputs to target/perf/sites/<tag>/<site>/
 ```
