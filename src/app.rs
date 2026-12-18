@@ -426,6 +426,11 @@ struct JumpSession {
     hints: Option<HintSession>,
 }
 
+enum CookieReqKind {
+    Picker,
+    ClearDomain(String),
+}
+
 enum EvalKind {
     Title,
     Hints { new_tab: bool, yank: bool },
@@ -458,6 +463,7 @@ struct AppState {
     pending_clip_open: Option<(bool, Instant)>,
     pending_attaches: HashMap<u64, String>,
     pending_evals: HashMap<u64, EvalKind>,
+    pending_cookies: HashMap<u64, CookieReqKind>,
     stuck_probe: Option<StuckProbe>,
     initial_url: String,
     initial_navigated: bool,
@@ -511,6 +517,7 @@ impl AppState {
             pending_clip_open: None,
             pending_attaches: HashMap::new(),
             pending_evals: HashMap::new(),
+            pending_cookies: HashMap::new(),
             stuck_probe: None,
             initial_url: initial_url.to_string(),
             initial_navigated: false,
@@ -1320,6 +1327,10 @@ fn handle_cdp_message(
                 }
                 state.ui_dirty = true;
             }
+            return Ok(());
+        }
+        if let Some(cookie_kind) = state.pending_cookies.remove(&id) {
+            handle_cookies_response(state, chrome, cookie_kind, msg);
             return Ok(());
         }
         if let Some(kind) = state.pending_evals.remove(&id) {
@@ -3150,7 +3161,7 @@ fn handle_picker_key(
                 Some(PickerPayload::Bookmark { url, new_tab }) => {
                     open_url_from_picker(state, chrome, &url, new_tab);
                 }
-                None => {
+                Some(PickerPayload::Cookie { .. }) | None => {
                     if let Some(new_tab) = open_new_tab {
                         if !raw_query.is_empty() {
                             open_url_from_picker(state, chrome, &raw_query, new_tab);
@@ -3187,6 +3198,7 @@ fn handle_picker_key(
             }
         }
         (KeyCode::Char('d'), true) | (KeyCode::Char('x'), true) => {
+            let delete_domain = matches!(key.code, KeyCode::Char('x'));
             let kind = if let Overlay::Picker(ref p) = state.overlay {
                 p.selected_item().map(|i| i.id.clone())
             } else {
@@ -3199,6 +3211,48 @@ fn handle_picker_key(
                     }
                     let _ = profile::remove_bookmark(&state.profile_dir, &url);
                     state.set_notice("Removed bookmark");
+                }
+                Some(PickerPayload::Cookie { name, domain, path }) => {
+                    let sid = state.tabs.active_session_id().map(str::to_string);
+                    if delete_domain {
+                        let removed = if let Overlay::Picker(ref mut p) = state.overlay {
+                            p.remove_where(|item| {
+                                matches!(&item.id, PickerPayload::Cookie { domain: d, .. } if *d == domain)
+                            })
+                        } else {
+                            Vec::new()
+                        };
+                        let count = removed.len();
+                        if let Some(ref s) = sid {
+                            for item in removed {
+                                if let PickerPayload::Cookie {
+                                    name: n,
+                                    domain: d,
+                                    path: pth,
+                                } = item.id
+                                {
+                                    let _ = chrome.send(
+                                        "Network.deleteCookies",
+                                        json!({ "name": n, "domain": d, "path": pth }),
+                                        Some(s),
+                                    );
+                                }
+                            }
+                        }
+                        state.set_notice(format!("Deleted {count} cookies for {domain}"));
+                    } else {
+                        if let Overlay::Picker(ref mut p) = state.overlay {
+                            p.remove_selected();
+                        }
+                        if let Some(ref s) = sid {
+                            let _ = chrome.send(
+                                "Network.deleteCookies",
+                                json!({ "name": name, "domain": domain, "path": path }),
+                                Some(s),
+                            );
+                        }
+                        state.set_notice("Deleted cookie");
+                    }
                 }
                 Some(PickerPayload::Tab(_)) => {
                     let removed_id = if let Overlay::Picker(ref mut p) = state.overlay {
@@ -3365,9 +3419,15 @@ fn submit_prompt(
                         Err(e) => state.set_notice(e),
                     }
                 }
+                "cookies" => {
+                    handle_cookies_command(state, chrome, arg);
+                }
                 "chrome" => {
-                    state.launch_chrome_on_exit = true;
-                    state.quit = true;
+                    state.overlay = Overlay::Dialog(DialogState::new(
+                        "chrome_launch".to_string(),
+                        "This will close chrominal and open a real Chrome window using this profile. Make sure no other chrominal instance is running.".to_string(),
+                        String::new(),
+                    ));
                 }
                 "topbar" => {
                     state.show_top_bar = !state.show_top_bar;
@@ -4363,8 +4423,163 @@ fn execute_context_menu_action(
     }
 }
 
+fn handle_cookies_command(state: &mut AppState, chrome: &mut ChromeClient, arg: &str) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        if let Ok(req_id) = chrome.send("Storage.getCookies", json!({}), Some(&sid)) {
+            state.pending_cookies.insert(req_id, CookieReqKind::Picker);
+        }
+        return;
+    }
+    let mut parts = trimmed.split_whitespace();
+    match parts.next() {
+        Some("clear") => {
+            if let Some(domain_arg) = parts.next() {
+                let target = if domain_arg == "." {
+                    extract_host(state.active_url()).unwrap_or_default()
+                } else {
+                    domain_arg.trim_start_matches('.').to_ascii_lowercase()
+                };
+                if target.is_empty() {
+                    state.set_notice("Could not determine domain");
+                    return;
+                }
+                if let Ok(req_id) = chrome.send("Storage.getCookies", json!({}), Some(&sid)) {
+                    state
+                        .pending_cookies
+                        .insert(req_id, CookieReqKind::ClearDomain(target));
+                }
+            } else {
+                let _ = chrome.send("Storage.clearCookies", json!({}), Some(&sid));
+                state.set_notice("Cleared all cookies");
+            }
+        }
+        _ => state.set_notice("Usage: :cookies | :cookies clear [domain|.]"),
+    }
+}
+
+fn extract_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host_port = rest.split('/').next()?;
+    let host = host_port.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn cookie_matches_domain(cookie_domain: &str, filter: &str) -> bool {
+    let cd = cookie_domain.trim_start_matches('.').to_ascii_lowercase();
+    let f = filter.trim_start_matches('.').to_ascii_lowercase();
+    cd == f || cd.ends_with(&format!(".{f}")) || f.ends_with(&format!(".{cd}"))
+}
+
+fn handle_cookies_response(
+    state: &mut AppState,
+    chrome: &mut ChromeClient,
+    kind: CookieReqKind,
+    msg: &Value,
+) {
+    let Some(cookies) = msg.pointer("/result/cookies").and_then(|v| v.as_array()) else {
+        state.set_notice("No cookies returned");
+        return;
+    };
+    match kind {
+        CookieReqKind::ClearDomain(filter) => {
+            let sid = state.tabs.active_session_id().map(str::to_string);
+            let mut deleted = 0usize;
+            if let Some(ref s) = sid {
+                for c in cookies {
+                    let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+                    if !cookie_matches_domain(domain, &filter) {
+                        continue;
+                    }
+                    let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let path = c.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+                    let _ = chrome.send(
+                        "Network.deleteCookies",
+                        json!({ "name": name, "domain": domain, "path": path }),
+                        Some(s),
+                    );
+                    deleted += 1;
+                }
+            }
+            state.set_notice(format!("Cleared {deleted} cookies for {filter}"));
+        }
+        CookieReqKind::Picker => {
+            if cookies.is_empty() {
+                state.set_notice("No cookies stored");
+                return;
+            }
+            let mut items: Vec<PickerItem<PickerPayload>> = cookies
+                .iter()
+                .map(|c| {
+                    let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let path = c.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string();
+                    let val = c.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    let http_only = c.get("httpOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let secure = c.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let same_site = c.get("sameSite").and_then(|v| v.as_str()).unwrap_or("None");
+                    let session = c.get("session").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let expires = c.get("expires").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    let exp_str = if session || expires <= 0.0 {
+                        "session".to_string()
+                    } else {
+                        format!("unix {:.0}", expires)
+                    };
+                    let val_preview: String = val.chars().take(160).collect();
+                    let preview = format!(
+                        "{name}\n\nTarget: {domain}{path}\nFlags: httpOnly={http_only}, secure={secure}, sameSite={same_site}\nExpires: {exp_str}\n\nValue: {val_preview}"
+                    );
+                    PickerItem {
+                        id: PickerPayload::Cookie {
+                            name: name.clone(),
+                            domain: domain.clone(),
+                            path,
+                        },
+                        title: format!("{domain}  {name}"),
+                        subtitle: domain,
+                        active_marker: false,
+                        thumbnail: None,
+                        preview_text: Some(preview),
+                    }
+                })
+                .collect();
+            items.sort_by(|a, b| a.title.cmp(&b.title));
+            state.open_picker_new_tab = None;
+            state.overlay = Overlay::Picker(
+                PickerState::new("Cookies (Ctrl-D: del | Ctrl-X: del domain)", items)
+                    .with_compact_list(),
+            );
+            state.ui_dirty = true;
+        }
+    }
+}
+
 fn handle_dialog_key(state: &mut AppState, key: &KeyEvent, chrome: &mut ChromeClient) {
     state.ui_dirty = true;
+    let is_chrome_confirm = matches!(state.overlay, Overlay::Dialog(ref d) if d.is_chrome_launch());
+    if is_chrome_confirm {
+        match key.code {
+            KeyCode::Enter => {
+                state.overlay = Overlay::None;
+                state.launch_chrome_on_exit = true;
+                state.quit = true;
+            }
+            KeyCode::Esc => {
+                state.overlay = Overlay::None;
+            }
+            _ => {}
+        }
+        return;
+    }
     match key.code {
         KeyCode::Enter => {
             let prompt_text = if let Overlay::Dialog(ref d) = state.overlay {

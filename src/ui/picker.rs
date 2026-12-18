@@ -128,6 +128,23 @@ impl<T: Clone> PickerState<T> {
         Some(removed)
     }
 
+    pub fn remove_where<F: Fn(&PickerItem<T>) -> bool>(&mut self, pred: F) -> Vec<PickerItem<T>> {
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            if pred(&item) {
+                removed.push(item);
+            } else {
+                kept.push(item);
+            }
+        }
+        self.items = kept;
+        self.uploaded_previews.clear();
+        self.last_placed_item = None;
+        self.refilter();
+        removed
+    }
+
     pub fn cleanup_previews(&mut self, out: &mut Vec<u8>) {
         for (_, id) in self.uploaded_previews.drain() {
             graphics::encode_delete_image(out, id);

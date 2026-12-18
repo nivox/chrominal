@@ -97,7 +97,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `yy` | Yank current URL to clipboard (OSC 52) |
 | `p` / `P` | Open clipboard URL in current / new tab |
 | `+` / `-` / `0` | Zoom in / out / reset |
-| `:` | Open command prompt (`:q`, `:open`, `:tabnew`, `:reload`, `:bm`, `:chrome`, `:reader [text]`, `:topbar`, `:help`) |
+| `:` | Open command prompt (`:q`, `:open`, `:tabnew`, `:reload`, `:bm`, `:cookies [clear [domain|.]]`, `:chrome`, `:reader [text]`, `:topbar`, `:help`) |
 
 ### Visual (Cursor) Mode
 | Keys | Action |
