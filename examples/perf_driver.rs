@@ -420,10 +420,12 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
     ));
 
     let mut modes: HashMap<String, usize> = HashMap::new();
+    let mut formats: HashMap<String, usize> = HashMap::new();
     let mut b64_ms = Vec::new();
     let mut dec_ms = Vec::new();
     let mut lay_ms = Vec::new();
     let mut tot_ms = Vec::new();
+    let mut enc_kb = Vec::new();
     let mut bytes_out = Vec::new();
     for e in &events {
         if e.get("ev").and_then(|v| v.as_str()) == Some("frame_render") {
@@ -433,6 +435,15 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
                 .unwrap_or("?")
                 .to_string();
             *modes.entry(m).or_insert(0) += 1;
+            let f = e
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string();
+            *formats.entry(f).or_insert(0) += 1;
+            if let Some(v) = e.get("png_len").and_then(|v| v.as_f64()) {
+                enc_kb.push(v / 1024.0);
+            }
             if let Some(v) = e.get("b64_ms").and_then(|v| v.as_f64()) {
                 b64_ms.push(v);
             }
@@ -450,6 +461,10 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
             }
         }
     }
+    let format_switches = events
+        .iter()
+        .filter(|e| e.get("ev").and_then(|v| v.as_str()) == Some("screencast_format"))
+        .count();
     let write_ms: Vec<f64> = events
         .iter()
         .filter(|e| e.get("ev").and_then(|v| v.as_str()) == Some("writer_flush"))
@@ -474,12 +489,15 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
         .count();
 
     out.push_str(&format!(
-        "Frame renders: {} modes={:?} idle_flattens={} dropped_submits={}\n",
+        "Frame renders: {} modes={:?} formats={:?} format_switches={} idle_flattens={} dropped_submits={}\n",
         tot_ms.len(),
         modes,
+        formats,
+        format_switches,
         idle_flattens,
         dropped_submits
     ));
+    out.push_str(&format!("  enc_kb:    {}\n", stats_line(&mut enc_kb)));
     out.push_str(&format!("  b64_ms:    {}\n", stats_line(&mut b64_ms)));
     out.push_str(&format!("  decode_ms: {}\n", stats_line(&mut dec_ms)));
     out.push_str(&format!("  layers_ms: {}\n", stats_line(&mut lay_ms)));
@@ -522,6 +540,9 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
         let mode = next_ren
             .and_then(|(_, x)| x.get("mode").and_then(|v| v.as_str()))
             .unwrap_or("-");
+        let fmt = next_ren
+            .and_then(|(_, x)| x.get("format").and_then(|v| v.as_str()))
+            .unwrap_or("-");
         let bytes = next_ren
             .and_then(|(_, x)| x.get("bytes_out").and_then(|v| v.as_u64()))
             .unwrap_or(0);
@@ -529,7 +550,7 @@ fn analyze_trace(path: &Path, vt_summary: Option<&str>) -> String {
             .and_then(|x| x.get("write_ms").and_then(|v| v.as_f64()))
             .unwrap_or(0.0);
         out.push_str(&format!(
-            "  {code} @ {t_key:.1}ms -> cdp_frame={} render={} flush={} (write={wms:.2}ms) mode={mode} bytes={bytes}\n",
+            "  {code} @ {t_key:.1}ms -> cdp_frame={} render={} flush={} (write={wms:.2}ms) fmt={fmt} mode={mode} bytes={bytes}\n",
             dt(next_cdp),
             dt(next_ren.map(|(_, x)| x)),
             dt(next_flu),
