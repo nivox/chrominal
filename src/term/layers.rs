@@ -23,6 +23,15 @@ struct PlacedRect {
     h: u32,
     src_x: u32,
     src_y: u32,
+    is_lossy: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExposedBand {
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +151,14 @@ impl Layers {
             };
         }
 
-        if frames_within_tol(&self.prev_rgb, view.rgb, view.diff_tolerance) {
+        let is_lossy = view.diff_tolerance > 0;
+        let eff_tol = if view.diff_tolerance >= 8 && self.placed.iter().any(|p| !p.is_lossy) {
+            18
+        } else {
+            view.diff_tolerance
+        };
+
+        if self.prev_rgb == view.rgb {
             return UpdateStats {
                 mode: "noop",
                 strips: 0,
@@ -152,7 +168,7 @@ impl Layers {
         }
 
         let regions = if view.detect_scroll && view.target_cells.is_none() {
-            self.find_scroll_regions(view)
+            self.find_scroll_regions(view, eff_tol)
         } else {
             Vec::new()
         };
@@ -162,14 +178,16 @@ impl Layers {
             None
         };
 
-        let (changed_px, rects) = find_changed_rects(
-            &self.prev_rgb,
-            view.rgb,
-            view.w,
-            view.h,
-            exposed,
-            view.diff_tolerance,
-        );
+        let (changed_px, rects) =
+            find_changed_rects(&self.prev_rgb, view.rgb, view.w, view.h, exposed, eff_tol);
+        if rects.is_empty() && exposed.is_none() {
+            return UpdateStats {
+                mode: "noop",
+                strips: 0,
+                placed_count: self.placed.len(),
+                changed_px: 0,
+            };
+        }
         let total_px = (view.w as usize) * (view.h as usize);
         let over_half = total_px > 0 && changed_px * 2 > total_px;
         let over_limits = self.placed.len() + rects.len() > MAX_PLACEMENTS
@@ -185,9 +203,11 @@ impl Layers {
             };
         }
 
-        self.emit_delta_rects(view, &rects, local_tx, out);
-        self.prev_rgb.clear();
-        self.prev_rgb.extend_from_slice(view.rgb);
+        self.emit_delta_rects(view, &rects, is_lossy, local_tx, out);
+        // Keep prev_rgb synchronized strictly with what is on screen:
+        // only update the pixels that were actually uploaded so unchanged crisp
+        // PNG regions retain their exact lossless reference pixels during JPEG mode.
+        copy_rects_into_prev(&mut self.prev_rgb, view.rgb, view.w, &rects);
         UpdateStats {
             mode: if exposed.is_some() {
                 "scroll_delta"
@@ -231,32 +251,18 @@ impl Layers {
         false
     }
 
-    fn find_scroll_regions(&self, view: &FrameView<'_>) -> Vec<ScrollRegion> {
+    fn find_scroll_regions(&self, view: &FrameView<'_>, tol: u8) -> Vec<ScrollRegion> {
         let col_w = view.cell_w.max(1) as u32;
         if let Some(dy) = view.scroll_dy_hint {
             if dy != 0 && dy.unsigned_abs() < view.h {
-                let hinted = verify_scroll_hint(
-                    &self.prev_rgb,
-                    view.rgb,
-                    view.w,
-                    view.h,
-                    col_w,
-                    dy,
-                    view.diff_tolerance,
-                );
+                let hinted =
+                    verify_scroll_hint(&self.prev_rgb, view.rgb, view.w, view.h, col_w, dy, tol);
                 if hinted.iter().any(|r| r.dy != 0) {
                     return hinted;
                 }
             }
         }
-        detect_scroll_regions_tol(
-            &self.prev_rgb,
-            view.rgb,
-            view.w,
-            view.h,
-            col_w,
-            view.diff_tolerance,
-        )
+        detect_scroll_regions_tol(&self.prev_rgb, view.rgb, view.w, view.h, col_w, tol)
     }
 
     fn apply_scroll_regions(
@@ -264,8 +270,8 @@ impl Layers {
         view: &FrameView<'_>,
         regions: &[ScrollRegion],
         out: &mut Vec<u8>,
-    ) -> Option<(u32, u32)> {
-        let dy = dominant_scroll_dy(regions, view.w)?;
+    ) -> Option<ExposedBand> {
+        let (sx0, sx1, dy) = dominant_scroll_band(regions, view.w)?;
         let overlap_h = (view.h as i32 - dy.abs()).max(0) as u32;
         if overlap_h < view.h / 4 {
             return None;
@@ -274,13 +280,85 @@ impl Layers {
         let cw = view.cell_w.max(1) as u32;
         let ch = view.cell_h.max(1) as u32;
         let old_placed = std::mem::take(&mut self.placed);
-        let mut next_placed = Vec::with_capacity(old_placed.len());
+        let mut next_placed = Vec::with_capacity(old_placed.len() + 2);
 
-        for mut p in old_placed {
-            p.y -= dy;
-            let vis_top = p.y.max(0);
-            let vis_bot = (p.y + p.h as i32).min(view.h as i32);
-            if vis_bot <= vis_top {
+        for p in old_placed {
+            let px0 = p.x;
+            let px1 = p.x + p.w;
+
+            // Completely outside the scrolling horizontal band: leave untouched!
+            if px1 <= sx0 || px0 >= sx1 {
+                next_placed.push(p);
+                continue;
+            }
+
+            // Build horizontal pieces: optional left unshifted, center shifted, optional right unshifted.
+            let mut pieces: Vec<(u32, u32, bool)> = Vec::with_capacity(3);
+            if px0 < sx0 {
+                pieces.push((px0, sx0, false));
+            }
+            let cx0 = px0.max(sx0);
+            let cx1 = px1.min(sx1);
+            if cx1 > cx0 {
+                pieces.push((cx0, cx1, true));
+            }
+            if px1 > sx1 {
+                pieces.push((sx1, px1, false));
+            }
+
+            let mut reused_orig_pid = false;
+            for (piece_x0, piece_x1, shifted) in pieces {
+                let piece_w = piece_x1 - piece_x0;
+                let piece_src_x = p.src_x + (piece_x0 - px0);
+                let new_y = if shifted { p.y - dy } else { p.y };
+                let vis_top = new_y.max(0);
+                let vis_bot = (new_y + p.h as i32).min(view.h as i32);
+                if vis_bot <= vis_top {
+                    continue;
+                }
+                let clip_top = (vis_top - new_y) as u32;
+                let vis_h = (vis_bot - vis_top) as u32;
+                let src_y = p.src_y + clip_top;
+                let dst_y = vis_top as u32;
+                let pid = if !reused_orig_pid {
+                    reused_orig_pid = true;
+                    p.placement_id
+                } else {
+                    self.alloc_placement_id()
+                };
+                let z = self.alloc_z();
+                graphics::encode_placement(
+                    out,
+                    p.image_id,
+                    pid,
+                    PlaceRect {
+                        col: (piece_x0 / cw) as u16,
+                        row: view.row_offset + (dst_y / ch) as u16,
+                        src_x: piece_src_x,
+                        src_y,
+                        src_w: piece_w,
+                        src_h: vis_h,
+                        offset_x: piece_x0 % cw,
+                        offset_y: dst_y % ch,
+                        dst_cols: None,
+                        dst_rows: None,
+                        z,
+                    },
+                );
+                next_placed.push(PlacedRect {
+                    image_id: p.image_id,
+                    placement_id: pid,
+                    x: piece_x0,
+                    y: vis_top,
+                    w: piece_w,
+                    h: vis_h,
+                    src_x: piece_src_x,
+                    src_y,
+                    is_lossy: p.is_lossy,
+                });
+            }
+
+            if !reused_orig_pid {
                 out.extend_from_slice(
                     format!(
                         "\x1b_Ga=d,d=i,i={},p={},q=2;\x1b\\",
@@ -288,64 +366,37 @@ impl Layers {
                     )
                     .as_bytes(),
                 );
-                continue;
             }
-            let clip_top = (vis_top - p.y) as u32;
-            let vis_h = (vis_bot - vis_top) as u32;
-            let src_y = p.src_y + clip_top;
-            let dst_y = vis_top as u32;
-            let z = self.alloc_z();
-            graphics::encode_placement(
-                out,
-                p.image_id,
-                p.placement_id,
-                PlaceRect {
-                    col: (p.x / cw) as u16,
-                    row: view.row_offset + (dst_y / ch) as u16,
-                    src_x: p.src_x,
-                    src_y,
-                    src_w: p.w,
-                    src_h: vis_h,
-                    offset_x: p.x % cw,
-                    offset_y: dst_y % ch,
-                    dst_cols: None,
-                    dst_rows: None,
-                    z,
-                },
-            );
-            p.y = vis_top;
-            p.src_y = src_y;
-            p.h = vis_h;
-            next_placed.push(p);
         }
         self.placed = next_placed;
 
-        // Shift expected screen buffer in place.
-        let row_bytes = (view.w * 3) as usize;
-        let shift_rows = dy.unsigned_abs() as usize;
-        if dy > 0 {
-            self.prev_rgb.copy_within(shift_rows * row_bytes.., 0);
-        } else {
-            let keep = (view.h as usize - shift_rows) * row_bytes;
-            self.prev_rgb.copy_within(0..keep, shift_rows * row_bytes);
-        }
+        // Shift expected screen buffer in place (only within [sx0, sx1]).
+        shift_prev_rgb_band(&mut self.prev_rgb, view.w, view.h, sx0, sx1, dy);
 
         let retention = (view.h as i32) * 2;
         for img in &mut self.live_images {
             img.y_offset += dy;
         }
         self.evict_out_of_retention(retention, out);
-        if dy > 0 {
-            Some((view.h - shift_rows as u32, view.h))
+        let shift_rows = dy.unsigned_abs();
+        let (y0, y1) = if dy > 0 {
+            (view.h - shift_rows, view.h)
         } else {
-            Some((0, shift_rows as u32))
-        }
+            (0, shift_rows)
+        };
+        Some(ExposedBand {
+            x0: sx0,
+            x1: sx1,
+            y0,
+            y1,
+        })
     }
 
     fn emit_delta_rects(
         &mut self,
         view: &FrameView<'_>,
         rects: &[ChangedRect],
+        is_lossy: bool,
         local_tx: &mut LocalTransfer,
         out: &mut Vec<u8>,
     ) {
@@ -421,6 +472,7 @@ impl Layers {
                 h: rect.h,
                 src_x: 0,
                 src_y: 0,
+                is_lossy,
             });
             self.has_deltas = true;
         }
@@ -528,6 +580,7 @@ impl Layers {
             h: view.h,
             src_x: 0,
             src_y: 0,
+            is_lossy: view.diff_tolerance > 0,
         });
         self.width = view.w;
         self.height = view.h;
@@ -619,38 +672,86 @@ fn snap_rect_to_cells(
     )
 }
 
-fn dominant_scroll_dy(regions: &[ScrollRegion], total_w: u32) -> Option<i32> {
-    let mut totals: Vec<(i32, u32)> = Vec::new();
-    for r in regions {
-        if r.dy == 0 {
-            continue;
-        }
-        if let Some(entry) = totals.iter_mut().find(|(dy, _)| *dy == r.dy) {
-            entry.1 += r.w;
-        } else {
-            totals.push((r.dy, r.w));
-        }
-    }
-    let (best_dy, best_w) = totals.into_iter().max_by_key(|&(_, w)| w)?;
-    if best_w * 2 >= total_w {
-        Some(best_dy)
+fn dominant_scroll_band(regions: &[ScrollRegion], total_w: u32) -> Option<(u32, u32, i32)> {
+    let best = regions.iter().filter(|r| r.dy != 0).max_by_key(|r| r.w)?;
+    if best.w * 3 >= total_w {
+        Some((best.x, best.x + best.w, best.dy))
     } else {
         None
     }
 }
 
-fn frames_within_tol(a: &[u8], b: &[u8], tol: u8) -> bool {
-    if tol == 0 {
-        return a == b;
+fn shift_prev_rgb_band(prev_rgb: &mut [u8], w: u32, h: u32, sx0: u32, sx1: u32, dy: i32) {
+    let row_bytes = (w * 3) as usize;
+    let shift_rows = dy.unsigned_abs() as usize;
+    if sx0 == 0 && sx1 == w {
+        if dy > 0 {
+            prev_rgb.copy_within(shift_rows * row_bytes.., 0);
+        } else {
+            let keep = (h as usize - shift_rows) * row_bytes;
+            prev_rgb.copy_within(0..keep, shift_rows * row_bytes);
+        }
+        return;
     }
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(&x, &y)| x.abs_diff(y) <= tol)
+    let x0_b = (sx0 * 3) as usize;
+    let x1_b = (sx1 * 3) as usize;
+    let h = h as usize;
+    if dy > 0 {
+        for y in 0..(h - shift_rows) {
+            let src_off = (y + shift_rows) * row_bytes;
+            let dst_off = y * row_bytes;
+            prev_rgb.copy_within(src_off + x0_b..src_off + x1_b, dst_off + x0_b);
+        }
+    } else {
+        for y in (shift_rows..h).rev() {
+            let src_off = (y - shift_rows) * row_bytes;
+            let dst_off = y * row_bytes;
+            prev_rgb.copy_within(src_off + x0_b..src_off + x1_b, dst_off + x0_b);
+        }
+    }
+}
+
+fn copy_rects_into_prev(prev: &mut [u8], curr: &[u8], w: u32, rects: &[ChangedRect]) {
+    let row_bytes = (w * 3) as usize;
+    for r in rects {
+        if r.x == 0 && r.w == w {
+            let start = (r.y as usize) * row_bytes;
+            let end = ((r.y + r.h) as usize) * row_bytes;
+            prev[start..end].copy_from_slice(&curr[start..end]);
+        } else {
+            let x0_b = (r.x * 3) as usize;
+            let len = (r.w * 3) as usize;
+            for y in r.y..(r.y + r.h) {
+                let off = (y as usize) * row_bytes + x0_b;
+                prev[off..off + len].copy_from_slice(&curr[off..off + len]);
+            }
+        }
+    }
 }
 
 fn slices_within_tol(a: &[u8], b: &[u8], tol: u8) -> bool {
-    if tol == 0 {
+    if tol == 0 || a == b {
         return a == b;
     }
-    a.iter().zip(b.iter()).all(|(&x, &y)| x.abs_diff(y) <= tol)
+    let (ac, ar) = a.as_chunks::<16>();
+    let (bc, br) = b.as_chunks::<16>();
+    for (x, y) in ac.iter().zip(bc.iter()) {
+        if chunk16_differs(x, y, tol) {
+            return false;
+        }
+    }
+    ar.iter()
+        .zip(br.iter())
+        .all(|(&x, &y)| x.abs_diff(y) <= tol)
+}
+
+#[inline]
+fn chunk16_differs(a: &[u8; 16], b: &[u8; 16], tol: u8) -> bool {
+    let mut any = false;
+    for i in 0..16 {
+        any |= a[i].abs_diff(b[i]) > tol;
+    }
+    any
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -674,7 +775,7 @@ fn verify_scroll_hint(
     };
     let step = (overlap / 24).max(1);
     let num_cols = w.div_ceil(col_w);
-    let col_step = (num_cols / 16).max(1);
+    let col_step = (num_cols / 32).max(1);
 
     let mut shifts = Vec::with_capacity(num_cols as usize);
     for ci in 0..num_cols {
@@ -846,7 +947,7 @@ fn find_changed_rects(
     curr: &[u8],
     w: u32,
     h: u32,
-    exposed: Option<(u32, u32)>,
+    exposed: Option<ExposedBand>,
     tol: u8,
 ) -> (usize, Vec<ChangedRect>) {
     let row_bytes = (w * 3) as usize;
@@ -857,15 +958,31 @@ fn find_changed_rects(
 
     for y in 0..h {
         let off = (y as usize) * row_bytes;
-        let in_exposed = exposed.is_some_and(|(e0, e1)| y >= e0 && y < e1);
-        let row_span = if in_exposed {
-            Some((0, w))
-        } else {
-            diff_row_x_span(
+        let exp_x = exposed.and_then(|e| {
+            if y >= e.y0 && y < e.y1 {
+                Some((e.x0, e.x1))
+            } else {
+                None
+            }
+        });
+        let in_exposed = exp_x.is_some();
+        let row_span = match exp_x {
+            Some((0, x1)) if x1 == w => Some((0, w)),
+            Some((ex0, ex1)) => {
+                match diff_row_x_span(
+                    &prev[off..off + row_bytes],
+                    &curr[off..off + row_bytes],
+                    tol,
+                ) {
+                    Some((dx0, dx1)) => Some((ex0.min(dx0), ex1.max(dx1))),
+                    None => Some((ex0, ex1)),
+                }
+            }
+            None => diff_row_x_span(
                 &prev[off..off + row_bytes],
                 &curr[off..off + row_bytes],
                 tol,
-            )
+            ),
         };
         if let Some((rx0, rx1)) = row_span {
             let row_w = rx1 - rx0;
@@ -913,7 +1030,6 @@ fn find_changed_rects(
     if let Some((y0, min_x, max_x, _)) = active {
         let rw = max_x - min_x;
         let rh = h - y0;
-        changed_px += (rw as usize) * (rh as usize);
         rects.push(ChangedRect {
             x: min_x,
             y: y0,
@@ -921,14 +1037,80 @@ fn find_changed_rects(
             h: rh,
         });
     }
-    (changed_px, rects)
+    let _ = changed_px;
+    coalesce_changed_rects(rects, 8)
+}
+
+fn coalesce_changed_rects(rects: Vec<ChangedRect>, max_gap: u32) -> (usize, Vec<ChangedRect>) {
+    let mut merged: Vec<ChangedRect> = Vec::with_capacity(rects.len());
+    for r in rects {
+        if let Some(last) = merged.last_mut() {
+            let v_gap = r.y.saturating_sub(last.y + last.h);
+            let nx0 = last.x.min(r.x);
+            let nx1 = (last.x + last.w).max(r.x + r.w);
+            let nw = nx1 - nx0;
+            let max_w = last.w.max(r.w);
+            if v_gap <= max_gap && nw * 2 <= max_w * 3 {
+                last.x = nx0;
+                last.w = nw;
+                last.h = (r.y + r.h) - last.y;
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    let changed_px = merged.iter().map(|r| (r.w as usize) * (r.h as usize)).sum();
+    (changed_px, merged)
+}
+
+fn first_diff_byte_tol(prev_row: &[u8], curr_row: &[u8], tol: u8) -> Option<usize> {
+    let (ac, ar) = prev_row.as_chunks::<16>();
+    let (bc, br) = curr_row.as_chunks::<16>();
+    for (ci, (x, y)) in ac.iter().zip(bc.iter()).enumerate() {
+        if chunk16_differs(x, y, tol) {
+            let rel = x
+                .iter()
+                .zip(y.iter())
+                .position(|(&a, &b)| a.abs_diff(b) > tol)?;
+            return Some(ci * 16 + rel);
+        }
+    }
+    let rel = ar
+        .iter()
+        .zip(br.iter())
+        .position(|(&a, &b)| a.abs_diff(b) > tol)?;
+    Some(ac.len() * 16 + rel)
+}
+
+fn last_diff_byte_tol(prev_row: &[u8], curr_row: &[u8], tol: u8, first: usize) -> usize {
+    let (ac, ar) = prev_row.as_chunks::<16>();
+    let (bc, br) = curr_row.as_chunks::<16>();
+    if let Some(rel) = ar
+        .iter()
+        .zip(br.iter())
+        .rposition(|(&a, &b)| a.abs_diff(b) > tol)
+    {
+        return ac.len() * 16 + rel;
+    }
+    for ci in (first / 16..ac.len()).rev() {
+        if chunk16_differs(&ac[ci], &bc[ci], tol) {
+            if let Some(rel) = ac[ci]
+                .iter()
+                .zip(bc[ci].iter())
+                .rposition(|(&a, &b)| a.abs_diff(b) > tol)
+            {
+                return ci * 16 + rel;
+            }
+        }
+    }
+    first
 }
 
 fn diff_row_x_span(prev_row: &[u8], curr_row: &[u8], tol: u8) -> Option<(u32, u32)> {
+    if prev_row == curr_row {
+        return None;
+    }
     if tol == 0 {
-        if prev_row == curr_row {
-            return None;
-        }
         let first = prev_row
             .iter()
             .zip(curr_row.iter())
@@ -939,14 +1121,8 @@ fn diff_row_x_span(prev_row: &[u8], curr_row: &[u8], tol: u8) -> Option<(u32, u3
             .rposition(|(a, b)| a != b)?;
         return Some(((first / 3) as u32, (last / 3) as u32 + 1));
     }
-    let first = prev_row
-        .iter()
-        .zip(curr_row.iter())
-        .position(|(&a, &b)| a.abs_diff(b) > tol)?;
-    let last = prev_row
-        .iter()
-        .zip(curr_row.iter())
-        .rposition(|(&a, &b)| a.abs_diff(b) > tol)?;
+    let first = first_diff_byte_tol(prev_row, curr_row, tol)?;
+    let last = last_diff_byte_tol(prev_row, curr_row, tol, first);
     Some(((first / 3) as u32, (last / 3) as u32 + 1))
 }
 
