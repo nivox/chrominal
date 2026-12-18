@@ -34,6 +34,7 @@ use crate::ui::context_menu::{ContextMenuAction, ContextMenuState};
 use crate::ui::dialog::{self, DialogState};
 use crate::ui::picker::{PickerItem, PickerState};
 use crate::ui::prompt::{PromptKind, PromptState};
+use crate::ui::reader::{self, ExtractedArticle, ReaderState};
 
 const ZOOM_LEVELS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
 const DOUBLE_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(500);
@@ -432,6 +433,7 @@ enum EvalKind {
     LinkPicker,
     OutlinePicker,
     TextJump,
+    Reader { text_mode: bool },
     SnapCursor,
     CaretRect,
     YankUnderCursor,
@@ -471,6 +473,8 @@ struct AppState {
     caret_height: i32,
     caret_count: Option<u32>,
     screencast: ScreencastController,
+    reader_overlay_active: bool,
+    pending_editor: bool,
     last_cdp_frame_at: Instant,
     pending_load_check: Option<Instant>,
     ui_dirty: bool,
@@ -512,6 +516,8 @@ impl AppState {
             caret_height: 18,
             caret_count: None,
             screencast: ScreencastController::new(format, quality),
+            reader_overlay_active: false,
+            pending_editor: false,
             last_cdp_frame_at: Instant::now(),
             pending_load_check: None,
             ui_dirty: true,
@@ -583,8 +589,14 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         ChromeClient::connect_or_spawn(&chrome_bin, &profile_dir, args.scale, args.no_autoplay)?;
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
+    let input_paused = Arc::new(AtomicBool::new(false));
+    let input_is_paused = Arc::new(AtomicBool::new(false));
     spawn_cdp_reader(cdp_reader, tx.clone());
-    spawn_input_reader(tx.clone());
+    spawn_input_reader(
+        tx.clone(),
+        Arc::clone(&input_paused),
+        Arc::clone(&input_is_paused),
+    );
     let decoder = FrameDecoderThread::spawn(tx.clone());
 
     let writer_tx = tx;
@@ -1036,8 +1048,40 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             picker.update_preview(area, &mut local_tx, &mut frame_buf);
         }
 
+        if state.pending_editor {
+            state.pending_editor = false;
+            input_paused.store(true, Ordering::Release);
+            let pause_deadline = Instant::now() + Duration::from_millis(120);
+            while !input_is_paused.load(Ordering::Acquire) && Instant::now() < pause_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let writer_deadline = Instant::now() + Duration::from_millis(200);
+            while !writer.is_idle() && Instant::now() < writer_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            raw_tty.suspend_for_child();
+            let res = if let Overlay::Reader(ref r) = state.overlay {
+                r.open_in_editor()
+            } else {
+                Ok(())
+            };
+            let _ = raw_tty.resume_from_child(caps.pixel_mouse);
+            input_paused.store(false, Ordering::Release);
+            let _ = terminal.clear();
+            let mut reset_buf = Vec::new();
+            layers.reset(&mut reset_buf);
+            if !reset_buf.is_empty() {
+                writer.submit(reset_buf);
+            }
+            if let Err(err) = res {
+                state.set_notice(err);
+            }
+            state.ui_dirty = true;
+            continue;
+        }
+
         if state.ui_dirty {
-            draw_ui(&mut terminal, &state);
+            draw_ui(&mut terminal, &mut state);
             frame_buf.extend_from_slice(&terminal.backend_mut().take_bytes());
             state.ui_dirty = false;
         }
@@ -1371,6 +1415,40 @@ fn handle_cdp_message(
                             state.set_notice(format!("No matches for '{}'", js.query));
                         }
                     }
+                    EvalKind::Reader { text_mode } => {
+                        if let Some(article) = ExtractedArticle::from_json(val_str) {
+                            if text_mode {
+                                if state.reader_overlay_active {
+                                    if let Some(sid) = state.tabs.active_session_id() {
+                                        let _ = chrome.send(
+                                            "Runtime.evaluate",
+                                            json!({ "expression": reader::READER_OVERLAY_REMOVE_JS }),
+                                            Some(sid),
+                                        );
+                                    }
+                                    state.reader_overlay_active = false;
+                                }
+                                state.overlay = Overlay::Reader(ReaderState::new(article));
+                                state.ui_dirty = true;
+                            } else if let Some(sid) = state.tabs.active_session_id() {
+                                let expr = reader::reader_overlay_mount_js(
+                                    &article.title,
+                                    &article.url,
+                                    &article.byline,
+                                    &article.html,
+                                );
+                                let _ = chrome.send(
+                                    "Runtime.evaluate",
+                                    json!({ "expression": expr }),
+                                    Some(sid),
+                                );
+                                state.reader_overlay_active = true;
+                                state.set_notice("Reader overlay (gr: exit, gR: text reader)");
+                            }
+                        } else {
+                            state.set_notice("Could not extract readable article");
+                        }
+                    }
                     EvalKind::SnapCursor => {
                         if let Ok(v) = serde_json::from_str::<Value>(val_str) {
                             if let (Some(x), Some(y)) = (
@@ -1613,6 +1691,7 @@ fn handle_cdp_message(
                     if Some(sid) == state.tabs.active_session_id() {
                         state.last_scroll_y = None;
                         state.has_selection = false;
+                        state.reader_overlay_active = false;
                         state.screencast.clear_streak();
                     }
                 }
@@ -1864,11 +1943,21 @@ fn spawn_cdp_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
-fn spawn_input_reader(tx: mpsc::Sender<AppEvent>) {
+fn spawn_input_reader(
+    tx: mpsc::Sender<AppEvent>,
+    paused: Arc<AtomicBool>,
+    is_paused: Arc<AtomicBool>,
+) {
     thread::spawn(move || {
         let mut parser = InputParser::new();
         let mut buf = [0u8; 256];
         loop {
+            if paused.load(Ordering::Acquire) {
+                is_paused.store(true, Ordering::Release);
+                thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            is_paused.store(false, Ordering::Release);
             let timeout = if parser.has_pending_esc() { 20 } else { 50 };
             let mut pfd = libc::pollfd {
                 fd: libc::STDIN_FILENO,
@@ -1925,6 +2014,10 @@ fn handle_key(
         }
         Overlay::ContextMenu(_) => {
             handle_context_menu_key(state, key, chrome, extra_out);
+            return;
+        }
+        Overlay::Reader(_) => {
+            handle_reader_key(state, key, chrome, term_size, extra_out);
             return;
         }
         Overlay::Help => {
@@ -1988,6 +2081,142 @@ fn handle_key(
                 state, action, chrome, term_size, scale, wt, layers, extra_out,
             );
         }
+    }
+}
+
+fn handle_reader_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeClient,
+    term_size: TermSize,
+    extra_out: &mut Vec<u8>,
+) {
+    state.ui_dirty = true;
+    let page_h = term_size.rows.saturating_sub(2).max(1) as usize;
+    let half = (page_h / 2).max(1) as isize;
+
+    let searching = matches!(state.overlay, Overlay::Reader(ref r) if r.searching);
+    if searching {
+        match key.code {
+            KeyCode::Esc => {
+                if let Overlay::Reader(ref mut r) = state.overlay {
+                    r.searching = false;
+                    r.search_query.clear();
+                }
+            }
+            KeyCode::Enter => {
+                let found = if let Overlay::Reader(ref mut r) = state.overlay {
+                    r.searching = false;
+                    r.jump_search(false)
+                } else {
+                    false
+                };
+                if !found {
+                    state.set_notice("Pattern not found");
+                }
+            }
+            KeyCode::Backspace => {
+                if let Overlay::Reader(ref mut r) = state.overlay {
+                    r.search_query.pop();
+                }
+            }
+            KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
+                if let Overlay::Reader(ref mut r) = state.overlay {
+                    r.search_query.push(ch);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match (&key.code, key.mods.ctrl) {
+        (KeyCode::Esc, _) | (KeyCode::Char('q'), false) => {
+            state.overlay = Overlay::None;
+        }
+        (KeyCode::Char('j'), false) | (KeyCode::Down, _) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.scroll_by(1, page_h);
+            }
+        }
+        (KeyCode::Char('k'), false) | (KeyCode::Up, _) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.scroll_by(-1, page_h);
+            }
+        }
+        (KeyCode::Char('d'), _) | (KeyCode::PageDown, _) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.scroll_by(half, page_h);
+            }
+        }
+        (KeyCode::Char('u'), _) | (KeyCode::PageUp, _) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.scroll_by(-half, page_h);
+            }
+        }
+        (KeyCode::Char('g'), false) | (KeyCode::Home, _) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.scroll_top();
+            }
+        }
+        (KeyCode::Char('G'), false) | (KeyCode::End, _) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.scroll_bottom(page_h);
+            }
+        }
+        (KeyCode::Char('/'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.searching = true;
+                r.search_query.clear();
+            }
+        }
+        (KeyCode::Char('n'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                if !r.jump_search(false) {
+                    state.set_notice("Pattern not found");
+                }
+            }
+        }
+        (KeyCode::Char('N'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                if !r.jump_search(true) {
+                    state.set_notice("Pattern not found");
+                }
+            }
+        }
+        (KeyCode::Char('y'), false) => {
+            let md = if let Overlay::Reader(ref r) = state.overlay {
+                Some(r.article.markdown.clone())
+            } else {
+                None
+            };
+            if let Some(md) = md {
+                emit_osc52(extra_out, &md);
+                state.last_yank = Some(md);
+                state.set_notice("Copied article markdown");
+            }
+        }
+        (KeyCode::Tab, false) => {
+            // Switch from ratatui text reader to in-page Readability overlay.
+            let article = match std::mem::replace(&mut state.overlay, Overlay::None) {
+                Overlay::Reader(r) => Some(r.article),
+                other => {
+                    state.overlay = other;
+                    None
+                }
+            };
+            if let (Some(art), Some(sid)) = (article, state.tabs.active_session_id()) {
+                let expr =
+                    reader::reader_overlay_mount_js(&art.title, &art.url, &art.byline, &art.html);
+                let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
+                state.reader_overlay_active = true;
+                state.set_notice("Reader overlay (gr: exit, gR: text reader)");
+            }
+        }
+        (KeyCode::Char('g'), true) => {
+            state.pending_editor = true;
+        }
+        _ => {}
     }
 }
 
@@ -2944,6 +3173,10 @@ fn submit_prompt(
                         let _ = chrome.send("Page.reload", json!({}), Some(s));
                     }
                 }
+                "reader" => {
+                    let text_mode = matches!(arg.trim(), "text" | "tui" | "md");
+                    trigger_reader(state, chrome, text_mode);
+                }
                 "topbar" => {
                     state.show_top_bar = !state.show_top_bar;
                     reset_viewport_graphics(state, layers, term_size, scale, extra_out);
@@ -3213,6 +3446,12 @@ fn dispatch_action(
             state.mode = Mode::Jump;
             state.ui_dirty = true;
         }
+        Action::ToggleReaderOverlay => {
+            trigger_reader(state, chrome, false);
+        }
+        Action::OpenTextReader => {
+            trigger_reader(state, chrome, true);
+        }
         Action::EnterVisual => {
             seed_cursor_from_mouse(state, term_size, scale);
             state.mode = Mode::Visual;
@@ -3418,7 +3657,40 @@ fn mouse_button_mask(b: u8) -> u8 {
     }
 }
 
-fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
+fn trigger_reader(state: &mut AppState, chrome: &mut ChromeClient, text_mode: bool) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    if !text_mode && state.reader_overlay_active {
+        let _ = chrome.send(
+            "Runtime.evaluate",
+            json!({ "expression": reader::READER_OVERLAY_REMOVE_JS }),
+            Some(&sid),
+        );
+        state.reader_overlay_active = false;
+        state.set_notice("Exited reader mode");
+        return;
+    }
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": reader::READER_EXTRACT_JS, "returnByValue": true }),
+        Some(&sid),
+    ) {
+        state
+            .pending_evals
+            .insert(eid, EvalKind::Reader { text_mode });
+    }
+}
+
+fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState) {
+    if let Overlay::Reader(ref mut r) = state.overlay {
+        let _ = terminal.draw(|frame| {
+            let area = frame.area();
+            r.render(frame, area);
+        });
+        return;
+    }
+
     let prompt_ref = match &state.overlay {
         Overlay::Prompt(p) => Some(p),
         _ => None,

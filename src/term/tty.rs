@@ -104,6 +104,33 @@ impl RawTty {
         self.in_alt_screen = true;
         Ok(())
     }
+
+    pub fn suspend_for_child(&mut self) {
+        if self.in_alt_screen {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(
+                b"\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[<u\x1b[?2004l\x1b[?1000;1003;1006;1016l\x1b[?1004l\x1b[?25h\x1b[?1049l",
+            );
+            let _ = out.flush();
+            self.in_alt_screen = false;
+        }
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.orig);
+        }
+    }
+
+    pub fn resume_from_child(&mut self, pixel_mouse: bool) -> io::Result<()> {
+        let mut raw = self.orig;
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+        }
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.enter_alt_screen(pixel_mouse)
+    }
 }
 
 impl Drop for RawTty {

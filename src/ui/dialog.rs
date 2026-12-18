@@ -78,8 +78,8 @@ pub fn render_dialog(frame: &mut Frame, area: Rect, dialog: &DialogState) {
 }
 
 pub fn render_help(frame: &mut Frame, area: Rect) {
-    let w = area.width.clamp(40, 70).min(area.width);
-    let h = area.height.clamp(8, 18).min(area.height);
+    let w = area.width.clamp(40, 76).min(area.width);
+    let h = area.height.clamp(8, 22).min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     let modal = Rect::new(x, y, w, h);
@@ -108,11 +108,19 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  f / F / yf            Vimium link hints (click/tab/yank)",
+            "  f / F / yf, gi, gl    Hints, focus input, fuzzy link picker",
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  v / c                 Visual cursor / Caret text mode (s select, y copy)",
+            "  v / c, V / C          Visual / Caret, 2-char text-jump (f inside)",
+            Style::default().bg(bg),
+        ),
+        Line::styled(
+            "  gO, ]h / [h           Outline picker, next/prev heading",
+            Style::default().bg(bg),
+        ),
+        Line::styled(
+            "  gr / gR               Reader HTML overlay / TUI text (Ctrl-G $EDITOR)",
             Style::default().bg(bg),
         ),
         Line::styled(

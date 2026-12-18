@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod fuzzy;
 pub mod picker;
 pub mod prompt;
+pub mod reader;
 
 /// Strips/replaces C0, C1, ESC, and DEL control characters from untrusted page strings.
 pub fn sanitize(input: &str) -> String {

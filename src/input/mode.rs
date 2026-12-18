@@ -2,6 +2,7 @@ use crate::ui::context_menu::ContextMenuState;
 use crate::ui::dialog::DialogState;
 use crate::ui::picker::PickerState;
 use crate::ui::prompt::PromptState;
+use crate::ui::reader::ReaderState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -28,5 +29,6 @@ pub enum Overlay {
     Picker(PickerState<PickerPayload>),
     Dialog(DialogState),
     ContextMenu(ContextMenuState),
+    Reader(ReaderState),
     Help,
 }
