@@ -675,6 +675,8 @@ struct AppState {
     pending_attaches: HashMap<u64, String>,
     pending_evals: HashMap<u64, EvalKind>,
     pending_cookies: HashMap<u64, CookieReqKind>,
+    pending_window_req: Option<u64>,
+    pending_resize: Option<Instant>,
     stuck_probe: Option<StuckProbe>,
     initial_url: String,
     initial_navigated: bool,
@@ -733,6 +735,8 @@ impl AppState {
             pending_attaches: HashMap::new(),
             pending_evals: HashMap::new(),
             pending_cookies: HashMap::new(),
+            pending_window_req: None,
+            pending_resize: None,
             stuck_probe: None,
             initial_url: initial_url.to_string(),
             initial_navigated: false,
@@ -805,7 +809,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let mut raw_tty = RawTty::enter()?;
     let (caps, mut local_tx) = graphics::probe_terminal_caps()?;
     let mut term_size = TermSize::query()?;
-    let cached_cell_px = term_size.cell_px();
+    let mut cached_cell_px = term_size.cell_px();
     let mut layout_scale = args
         .scale
         .unwrap_or_else(|| cli::resolve_default_scale(cached_cell_px.0, cached_cell_px.1));
@@ -1429,9 +1433,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             if let Ok(new_size) = TermSize::poll_ioctl(cached_cell_px) {
                 if new_size != term_size {
                     term_size = new_size;
+                    cached_cell_px = term_size.cell_px();
                     if args.scale.is_none() {
-                        let (cw, ch) = term_size.cell_px();
-                        layout_scale = cli::resolve_default_scale(cw, ch);
+                        layout_scale =
+                            cli::resolve_default_scale(cached_cell_px.0, cached_cell_px.1);
                     }
                     terminal.backend_mut().resize(
                         term_size.cols,
@@ -1453,18 +1458,51 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                     if !out.is_empty() {
                         writer.submit(out);
                     }
-                    if let Some(sid) = state.tabs.active_session_id() {
-                        let _ = resize_viewport_zoomed(
-                            &mut chrome,
-                            sid,
-                            term_size,
-                            state.viewport_rows(term_size.rows),
-                            layout_scale,
-                            state.zoom_pct,
-                            &state.screencast,
-                            &mut window_tracker,
+                    // Debounce Chrome window + viewport resize so drag-resizing
+                    // sends one clean update after the terminal settles.
+                    state.pending_resize = Some(Instant::now() + Duration::from_millis(120));
+                }
+            }
+        }
+
+        if let Some(deadline) = state.pending_resize {
+            if Instant::now() >= deadline {
+                state.pending_resize = None;
+                if let Some(sid) = state.tabs.active_session_id() {
+                    let vp_rows = state.viewport_rows(term_size.rows);
+                    let (_, cell_h) = term_size.cell_px();
+                    let vp_height_px = (vp_rows as u32) * (cell_h as u32);
+                    let (css_w, css_h) = zoomed_css_dims(
+                        term_size.width_px,
+                        vp_height_px,
+                        layout_scale,
+                        state.zoom_pct,
+                    );
+                    if crate::trace::is_enabled() {
+                        crate::trace::log(
+                            "resize",
+                            json!({
+                                "cols": term_size.cols,
+                                "rows": term_size.rows,
+                                "width_px": term_size.width_px,
+                                "height_px": term_size.height_px,
+                                "css_w": css_w,
+                                "css_h": css_h,
+                                "layout_scale": layout_scale,
+                                "render_dpr": state.screencast.render_dpr(layout_scale, state.zoom_pct),
+                            }),
                         );
                     }
+                    let _ = resize_viewport_zoomed(
+                        &mut chrome,
+                        sid,
+                        term_size,
+                        vp_rows,
+                        layout_scale,
+                        state.zoom_pct,
+                        &state.screencast,
+                        &mut window_tracker,
+                    );
                 }
             }
         }
@@ -1551,6 +1589,26 @@ fn handle_cdp_message(
             }
             return Ok(());
         }
+        if state.pending_window_req == Some(id) {
+            state.pending_window_req = None;
+            if let Some(wid) = msg.pointer("/result/windowId").and_then(|v| v.as_i64()) {
+                wt.window_id = Some(wid);
+                let (win_w, win_h) = wt.desired_window_bounds(wt.requested_viewport);
+                let _ = chrome.send(
+                    "Browser.setWindowBounds",
+                    json!({
+                        "windowId": wid,
+                        "bounds": {
+                            "width": win_w,
+                            "height": win_h,
+                            "windowState": "normal",
+                        },
+                    }),
+                    None,
+                );
+            }
+            return Ok(());
+        }
         if let Some(tid) = state.pending_attaches.remove(&id) {
             if let Some(sid) = msg.pointer("/result/sessionId").and_then(|v| v.as_str()) {
                 state.tabs.set_session(&tid, sid.to_string());
@@ -1565,6 +1623,15 @@ fn handle_cdp_message(
                     .map(|t| t.target_id == tid)
                     .unwrap_or(false);
                 if is_active {
+                    if wt.window_id.is_none() && state.pending_window_req.is_none() {
+                        if let Ok(wid_req) = chrome.send(
+                            "Browser.getWindowForTarget",
+                            json!({ "targetId": tid }),
+                            None,
+                        ) {
+                            state.pending_window_req = Some(wid_req);
+                        }
+                    }
                     let vp_rows = state.viewport_rows(term_size.rows);
                     resize_viewport_zoomed(
                         chrome,
@@ -4617,12 +4684,28 @@ fn resize_viewport_zoomed(
     let vp_height_px = (vp_rows as u32) * (cell_h as u32);
     let (css_w, css_h) = zoomed_css_dims(term_size.width_px, vp_height_px, layout_scale, zoom_pct);
     let render_dpr = sc.render_dpr(layout_scale, zoom_pct);
-    let _ = wt.desired_window_bounds((css_w, css_h));
+    let (win_w, win_h) = wt.desired_window_bounds((css_w, css_h));
+    if let Some(wid) = wt.window_id {
+        let _ = chrome.send(
+            "Browser.setWindowBounds",
+            json!({
+                "windowId": wid,
+                "bounds": {
+                    "width": win_w,
+                    "height": win_h,
+                    "windowState": "normal",
+                },
+            }),
+            None,
+        );
+    }
     chrome.send(
         "Emulation.setDeviceMetricsOverride",
         json!({
             "width": css_w,
             "height": css_h,
+            "screenWidth": css_w,
+            "screenHeight": css_h,
             "deviceScaleFactor": render_dpr,
             "mobile": false,
         }),
