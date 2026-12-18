@@ -55,6 +55,45 @@ pub(crate) const BOOTSTRAP_HOOKS_JS: &str = r#"
       }
     } catch (_) {}
   });
+  let lastScrollPct = -1;
+  let scrollTimer = null;
+  const reportScroll = () => {
+    scrollTimer = null;
+    try {
+      const reader = document.getElementById('__chrominal_reader');
+      let pct = 0;
+      if (reader) {
+        const maxS = Math.max(0, reader.scrollHeight - reader.clientHeight);
+        pct = maxS > 0
+          ? Math.min(100, Math.max(0, Math.round((reader.scrollTop / maxS) * 100)))
+          : 100;
+      } else {
+        const doc = document.documentElement;
+        const body = document.body;
+        const maxS = Math.max(
+          0,
+          Math.max(doc ? doc.scrollHeight : 0, body ? body.scrollHeight : 0) - window.innerHeight
+        );
+        pct = maxS > 0
+          ? Math.min(100, Math.max(0, Math.round(((window.scrollY || 0) / maxS) * 100)))
+          : 0;
+      }
+      if (pct !== lastScrollPct) {
+        lastScrollPct = pct;
+        window.__chrominal_scroll(String(pct));
+      }
+    } catch (_) {}
+  };
+  window.__chrominalReportScroll = () => {
+    lastScrollPct = -1;
+    reportScroll();
+  };
+  const scheduleScroll = () => {
+    if (!scrollTimer) scrollTimer = setTimeout(reportScroll, 50);
+  };
+  document.addEventListener('scroll', scheduleScroll, true);
+  window.addEventListener('resize', scheduleScroll, { passive: true });
+  window.addEventListener('load', scheduleScroll, { passive: true });
   document.addEventListener('contextmenu', (e) => {
     if (e.defaultPrevented) return;
     setTimeout(() => {
@@ -273,7 +312,7 @@ impl ChromeProcess {
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-extensions")
-            .arg("--disable-features=PasswordManagerOnboarding,AutofillServerCommunication");
+            .arg("--disable-features=PasswordManagerOnboarding,AutofillServerCommunication,LocalNetworkAccessChecks");
         if no_autoplay {
             cmd.arg("--autoplay-policy=user-gesture-required");
         }

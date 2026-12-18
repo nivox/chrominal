@@ -194,6 +194,7 @@ impl ChromeClient {
             "__chrominal_notice",
             "__chrominal_contextmenu",
             "__chrominal_selection",
+            "__chrominal_scroll",
         ] {
             self.send(
                 "Runtime.addBinding",
@@ -239,7 +240,8 @@ impl ChromeClient {
                 } else {
                     None
                 };
-                (s, String::new(), t, c as u32)
+                let (code, vk) = char_to_code_and_vk(c);
+                (s, code, t, vk)
             }
             KeyCode::Enter => ("Enter".into(), "Enter".into(), Some("\r".into()), 13),
             KeyCode::Tab => ("Tab".into(), "Tab".into(), None, 9),
@@ -283,6 +285,39 @@ impl ChromeClient {
 
     pub fn shutdown(&mut self) {
         let _ = self.writer.shutdown(Shutdown::Both);
+    }
+}
+
+fn char_to_code_and_vk(c: char) -> (String, u32) {
+    match c {
+        'a'..='z' | 'A'..='Z' => {
+            let u = c.to_ascii_uppercase();
+            (format!("Key{u}"), u as u32)
+        }
+        '0'..='9' => (format!("Digit{c}"), c as u32),
+        ' ' => ("Space".into(), 32),
+        '!' => ("Digit1".into(), b'1' as u32),
+        '@' => ("Digit2".into(), b'2' as u32),
+        '#' => ("Digit3".into(), b'3' as u32),
+        '$' => ("Digit4".into(), b'4' as u32),
+        '%' => ("Digit5".into(), b'5' as u32),
+        '^' => ("Digit6".into(), b'6' as u32),
+        '&' => ("Digit7".into(), b'7' as u32),
+        '*' => ("Digit8".into(), b'8' as u32),
+        '(' => ("Digit9".into(), b'9' as u32),
+        ')' => ("Digit0".into(), b'0' as u32),
+        ';' | ':' => ("Semicolon".into(), 186),
+        '=' | '+' => ("Equal".into(), 187),
+        ',' | '<' => ("Comma".into(), 188),
+        '-' | '_' => ("Minus".into(), 189),
+        '.' | '>' => ("Period".into(), 190),
+        '/' | '?' => ("Slash".into(), 191),
+        '`' | '~' => ("Backquote".into(), 192),
+        '[' | '{' => ("BracketLeft".into(), 219),
+        '\\' | '|' => ("Backslash".into(), 220),
+        ']' | '}' => ("BracketRight".into(), 221),
+        '\'' | '"' => ("Quote".into(), 222),
+        _ => (String::new(), 0),
     }
 }
 
@@ -1202,5 +1237,24 @@ mod tests {
             .iter()
             .any(|b| b["brand"] == "Google Chrome" && b["version"] == "134"));
         assert!(!brands.iter().any(|b| b["brand"] == "HeadlessChrome"));
+    }
+
+    #[test]
+    fn char_to_code_and_vk_avoids_navigation_vk_collisions() {
+        // '.' is ASCII 46, which collides with VK_DELETE if sent raw.
+        assert_eq!(char_to_code_and_vk('.'), ("Period".into(), 190));
+        assert_eq!(char_to_code_and_vk(','), ("Comma".into(), 188));
+        assert_eq!(char_to_code_and_vk('-'), ("Minus".into(), 189));
+        // Punctuation in ASCII 33..40 must not collide with PageUp/PageDown/End/Home/Arrows.
+        for ch in ['!', '"', '#', '$', '%', '&', '\'', '('] {
+            let (_, vk) = char_to_code_and_vk(ch);
+            assert!(
+                !(33..=40).contains(&vk) && vk != 45 && vk != 46,
+                "char '{ch}' collided with control VK {vk}"
+            );
+        }
+        assert_eq!(char_to_code_and_vk('a'), ("KeyA".into(), 65));
+        assert_eq!(char_to_code_and_vk('@'), ("Digit2".into(), 50));
+        assert_eq!(char_to_code_and_vk('é'), (String::new(), 0));
     }
 }
