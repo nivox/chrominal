@@ -1212,9 +1212,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     drop(raw_tty);
     if state.launch_chrome_on_exit {
         let sock = profile::socket_path(&profile_dir);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while sock.exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(25));
+        let singleton = profile_dir.join("SingletonLock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (sock.exists() || singleton.symlink_metadata().is_ok()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(30));
         }
         if sock.exists() {
             eprintln!("chrominal: another chrominal window is still using this profile; close other windows before running :chrome");

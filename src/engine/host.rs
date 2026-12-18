@@ -800,16 +800,16 @@ pub fn run_host_cli(args: &[String]) -> Result<(), String> {
             if reconnected {
                 continue;
             }
-            let _ = fs::remove_file(&sock_path);
             chrome.shutdown();
             profile::cleanup_chrome_history(&cfg.profile_dir);
+            let _ = fs::remove_file(&sock_path);
             return Ok(());
         }
     }
 
-    let _ = fs::remove_file(&sock_path);
     chrome.shutdown();
     profile::cleanup_chrome_history(&cfg.profile_dir);
+    let _ = fs::remove_file(&sock_path);
     Ok(())
 }
 
