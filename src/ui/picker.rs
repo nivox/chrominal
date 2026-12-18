@@ -32,6 +32,7 @@ pub struct PickerState<T> {
     pub selected: usize,
     pub show_subtitle_in_list: bool,
     pub show_preview: bool,
+    pub highlight_query_in_preview: bool,
     uploaded_previews: HashMap<usize, u32>,
     next_preview_id: u32,
     last_placed_item: Option<usize>,
@@ -47,6 +48,7 @@ impl<T: Clone> PickerState<T> {
             selected: 0,
             show_subtitle_in_list: true,
             show_preview: true,
+            highlight_query_in_preview: false,
             uploaded_previews: HashMap::new(),
             next_preview_id: PREVIEW_IMAGE_ID_BASE,
             last_placed_item: None,
@@ -63,6 +65,38 @@ impl<T: Clone> PickerState<T> {
     pub fn without_preview(mut self) -> Self {
         self.show_preview = false;
         self
+    }
+
+    pub fn with_preview_highlight(mut self) -> Self {
+        self.highlight_query_in_preview = true;
+        self
+    }
+
+    /// Replaces items directly (for live search-as-you-type where items are already filtered).
+    pub fn set_raw_items(&mut self, items: Vec<PickerItem<T>>) {
+        let q_lower = self.query.to_lowercase();
+        self.filtered = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let mut indices = Vec::new();
+                if !q_lower.is_empty() {
+                    let t_lower = item.title.to_lowercase();
+                    if let Some(pos) = t_lower.find(&q_lower) {
+                        let c_start = t_lower[..pos].chars().count();
+                        let c_len = q_lower.chars().count();
+                        for c in c_start..(c_start + c_len) {
+                            indices.push(c);
+                        }
+                    }
+                }
+                (i, indices)
+            })
+            .collect();
+        self.items = items;
+        self.selected = 0;
+        self.uploaded_previews.clear();
+        self.last_placed_item = None;
     }
 
     pub fn refilter(&mut self) {
@@ -340,11 +374,18 @@ impl<T: Clone> PickerState<T> {
             frame.render_widget(preview_block, panes[1]);
             if let Some(item) = self.selected_item() {
                 if let Some(ref text) = item.preview_text {
+                    let q_hl = if self.highlight_query_in_preview && !self.query.trim().is_empty() {
+                        Some(self.query.trim())
+                    } else {
+                        None
+                    };
                     let lines: Vec<Line<'static>> = text
                         .lines()
                         .enumerate()
                         .map(|(i, l)| {
-                            let st = if i == 0 {
+                            let base_style = if q_hl.is_some() {
+                                Style::default().fg(Color::Rgb(215, 220, 232)).bg(bg)
+                            } else if i == 0 {
                                 Style::default()
                                     .fg(Color::Rgb(240, 244, 252))
                                     .bg(bg)
@@ -354,7 +395,12 @@ impl<T: Clone> PickerState<T> {
                             } else {
                                 Style::default().fg(Color::Rgb(205, 212, 224)).bg(bg)
                             };
-                            Line::styled(sanitize(l), st)
+                            let clean = sanitize(l);
+                            if let Some(q) = q_hl {
+                                highlight_line_spans(&clean, q, base_style)
+                            } else {
+                                Line::styled(clean, base_style)
+                            }
                         })
                         .collect();
                     frame.render_widget(
@@ -366,6 +412,54 @@ impl<T: Clone> PickerState<T> {
                 }
             }
         }
+    }
+}
+
+fn highlight_line_spans(line: &str, query: &str, base: Style) -> Line<'static> {
+    let q_lower = query.to_lowercase();
+    if q_lower.is_empty() {
+        return Line::styled(line.to_string(), base);
+    }
+    let hl = Style::default()
+        .fg(Color::Rgb(20, 20, 24))
+        .bg(Color::Rgb(245, 205, 65))
+        .add_modifier(Modifier::BOLD);
+    let lower = line.to_lowercase();
+    let chars: Vec<char> = line.chars().collect();
+    let q_char_len = q_lower.chars().count();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_char = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(rel) = lower[search_from..].find(&q_lower) {
+        let byte_pos = search_from + rel;
+        let match_char_start = lower[..byte_pos].chars().count();
+        let match_char_end = (match_char_start + q_char_len).min(chars.len());
+        if match_char_start > cur_char {
+            let before: String = chars[cur_char..match_char_start].iter().collect();
+            spans.push(Span::styled(before, base));
+        }
+        if match_char_end > match_char_start {
+            let matched: String = chars[match_char_start..match_char_end].iter().collect();
+            spans.push(Span::styled(matched, hl));
+        }
+        cur_char = match_char_end;
+        search_from = (byte_pos + q_lower.len()).max(byte_pos + 1);
+        while search_from < lower.len() && !lower.is_char_boundary(search_from) {
+            search_from += 1;
+        }
+        if search_from >= lower.len() {
+            break;
+        }
+    }
+    if cur_char < chars.len() {
+        let tail: String = chars[cur_char..].iter().collect();
+        spans.push(Span::styled(tail, base));
+    }
+    if spans.is_empty() {
+        Line::styled(line.to_string(), base)
+    } else {
+        Line::from(spans)
     }
 }
 

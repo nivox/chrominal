@@ -422,8 +422,181 @@ pub fn jump_heading_js(backward: bool) -> String {
       if (ys[i] > sy + 24) {{ target = ys[i]; break; }}
     }}
   }}
-  if (target !== null) {{
-    window.scrollTo({{ top: Math.max(0, target - 16), behavior: 'instant' }});
+    if (target !== null) {{
+      window.scrollTo({{ top: Math.max(0, target - 16), behavior: 'instant' }});
+    }}
+}})()
+"#
+    )
+}
+
+pub const SEARCH_INDEX_JS: &str = r#"
+(() => {
+  /* __chrominal_search_index */
+  const blockSel = 'p,li,dd,dt,blockquote,h1,h2,h3,h4,h5,h6,pre,td,th,figcaption,summary,article,section';
+  const nodes = [];
+  const items = [];
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const raw = node.nodeValue || '';
+    if (!raw.trim()) continue;
+    const parent = node.parentElement;
+    if (!parent) continue;
+    const tag = (parent.tagName || '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+    if (parent.closest && parent.closest('[aria-hidden="true"]')) continue;
+    const style = window.getComputedStyle(parent);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+    const rect = parent.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) continue;
+    const block = (parent.closest && parent.closest(blockSel)) || parent;
+    let para = (block.innerText || raw).replace(/\s+/g, ' ').trim();
+    if (para.length > 520) {
+      const snippet = raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+      const idxInPara = snippet ? para.indexOf(snippet) : -1;
+      const start = idxInPara > 140 ? idxInPara - 140 : 0;
+      para = (start > 0 ? '…' : '') + para.slice(start, start + 520) + (start + 520 < para.length ? '…' : '');
+    }
+    const idx = nodes.length;
+    nodes.push(node);
+    items.push({ idx, text: raw, para });
+    if (items.length >= 1500) break;
+  }
+  window.__chrominal_search_nodes = nodes;
+  return JSON.stringify(items);
+})()
+"#;
+
+#[derive(Debug, Clone)]
+pub struct SearchNode {
+    pub idx: usize,
+    pub text: String,
+    pub para: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchMatch {
+    pub node_idx: usize,
+    pub utf16_start: usize,
+    pub utf16_len: usize,
+    pub word: String,
+    pub para: String,
+}
+
+pub fn parse_search_nodes_json(raw: &str) -> Vec<SearchNode> {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            let idx = v.get("idx")?.as_u64()? as usize;
+            let text = v.get("text")?.as_str()?.to_string();
+            let para = v.get("para")?.as_str()?.to_string();
+            Some(SearchNode { idx, text, para })
+        })
+        .collect()
+}
+
+pub fn build_search_matches(nodes: &[SearchNode], query: &str) -> Vec<SearchMatch> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_lower = q.to_lowercase();
+    let q_utf16_len = q.encode_utf16().count();
+    let mut out = Vec::new();
+
+    for node in nodes {
+        let lower = node.text.to_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(&q_lower) {
+            let byte_pos = search_from + rel;
+            // Expand to enclosing word boundaries for clean display in the list.
+            let word_start = lower[..byte_pos]
+                .rfind(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\''
+                        )
+                })
+                .map(|i| i + lower[i..].chars().next().map_or(1, char::len_utf8))
+                .unwrap_or(0);
+            let after_match = (byte_pos + q_lower.len()).min(lower.len());
+            let word_end = lower[after_match..]
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\''
+                        )
+                })
+                .map(|i| after_match + i)
+                .unwrap_or(lower.len());
+
+            // Map byte_pos in `lower` safely to char index in `node.text`.
+            let char_idx = lower[..byte_pos].chars().count();
+            let utf16_start: usize = node.text.chars().take(char_idx).map(char::len_utf16).sum();
+            let word_char_start = lower[..word_start].chars().count();
+            let word_char_end = lower[..word_end].chars().count();
+            let word: String = node
+                .text
+                .chars()
+                .skip(word_char_start)
+                .take(word_char_end.saturating_sub(word_char_start))
+                .collect();
+            let display_word = if word.trim().is_empty() {
+                q.to_string()
+            } else {
+                word.trim().chars().take(60).collect()
+            };
+
+            out.push(SearchMatch {
+                node_idx: node.idx,
+                utf16_start,
+                utf16_len: q_utf16_len,
+                word: display_word,
+                para: node.para.clone(),
+            });
+            if out.len() >= 200 {
+                return out;
+            }
+            search_from = after_match.max(byte_pos + 1);
+            while search_from < lower.len() && !lower.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+            if search_from >= lower.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn search_jump_js(node_idx: usize, utf16_start: usize, utf16_len: usize) -> String {
+    format!(
+        r#"
+(() => {{
+  const node = (window.__chrominal_search_nodes || [])[{node_idx}];
+  if (!node || !node.nodeValue) return;
+  const maxLen = node.nodeValue.length;
+  const s = Math.min({utf16_start}, maxLen);
+  const e = Math.min(s + {utf16_len}, maxLen);
+  const range = document.createRange();
+  range.setStart(node, s);
+  range.setEnd(node, e);
+  const sel = window.getSelection();
+  if (sel) {{
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }}
+  const rects = range.getClientRects();
+  const r = rects.length > 0 ? rects[0] : range.getBoundingClientRect();
+  if (r && (r.width > 0 || r.height > 0)) {{
+    window.scrollBy({{ top: Math.round(r.top - window.innerHeight / 2), behavior: 'instant' }});
+  }} else if (node.parentElement) {{
+    node.parentElement.scrollIntoView({{ block: 'center', behavior: 'instant' }});
   }}
 }})()
 "#

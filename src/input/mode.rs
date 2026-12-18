@@ -35,6 +35,11 @@ pub enum PickerPayload {
         domain: String,
         path: String,
     },
+    SearchMatch {
+        node_idx: usize,
+        utf16_start: usize,
+        utf16_len: usize,
+    },
 }
 
 pub enum Overlay {
