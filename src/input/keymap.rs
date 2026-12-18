@@ -32,6 +32,7 @@ pub enum Action {
     OpenLinkPicker,
     OpenOutlinePicker,
     JumpHeading { backward: bool },
+    JumpToLink { new_tab: bool },
     JumpToCaret,
     JumpToVisual,
     ToggleReaderOverlay,
@@ -166,7 +167,14 @@ impl NormalKeymap {
                 dx: 80 * count,
                 dy: 0,
             },
-            'd' => Action::ScrollHalfPage { down: true },
+            'd' => Action::StartHints {
+                new_tab: false,
+                yank: false,
+            },
+            'D' => Action::StartHints {
+                new_tab: true,
+                yank: false,
+            },
             'u' => Action::ScrollHalfPage { down: false },
             'G' => Action::ScrollBottom,
             'H' => Action::HistoryBack,
@@ -185,18 +193,12 @@ impl NormalKeymap {
             'p' => Action::OpenClipboard { new_tab: false },
             'P' => Action::OpenClipboard { new_tab: true },
             'i' => Action::EnterInsert,
-            'v' => Action::EnterVisual,
-            'V' => Action::JumpToVisual,
-            'c' => Action::EnterCaret,
-            'C' => Action::JumpToCaret,
-            'f' => Action::StartHints {
-                new_tab: false,
-                yank: false,
-            },
-            'F' => Action::StartHints {
-                new_tab: true,
-                yank: false,
-            },
+            'v' => Action::JumpToVisual,
+            'V' => Action::EnterVisual,
+            'c' => Action::JumpToCaret,
+            'C' => Action::EnterCaret,
+            'f' => Action::JumpToLink { new_tab: false },
+            'F' => Action::JumpToLink { new_tab: true },
             't' => Action::NewTabPrompt,
             'x' => Action::CloseTab,
             'b' => Action::EnterBrowser,
@@ -291,7 +293,32 @@ mod tests {
     fn browser_mode_uses_b_only_and_tab_picker_uses_t() {
         let mut km = NormalKeymap::default();
         assert_eq!(km.handle_key(&ch('b')), Action::EnterBrowser);
-        assert_eq!(km.handle_key(&ch('c')), Action::EnterCaret);
+        assert_eq!(
+            km.handle_key(&ch('f')),
+            Action::JumpToLink { new_tab: false }
+        );
+        assert_eq!(
+            km.handle_key(&ch('F')),
+            Action::JumpToLink { new_tab: true }
+        );
+        assert_eq!(
+            km.handle_key(&ch('d')),
+            Action::StartHints {
+                new_tab: false,
+                yank: false
+            }
+        );
+        assert_eq!(
+            km.handle_key(&ch('D')),
+            Action::StartHints {
+                new_tab: true,
+                yank: false
+            }
+        );
+        assert_eq!(km.handle_key(&ch('v')), Action::JumpToVisual);
+        assert_eq!(km.handle_key(&ch('V')), Action::EnterVisual);
+        assert_eq!(km.handle_key(&ch('c')), Action::JumpToCaret);
+        assert_eq!(km.handle_key(&ch('C')), Action::EnterCaret);
         assert_eq!(km.handle_key(&ch('T')), Action::OpenTabPicker);
 
         let shift_esc = KeyEvent {

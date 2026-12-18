@@ -292,6 +292,7 @@ pub fn reader_overlay_remove_js(sync_page: bool) -> String {
   if (document.documentElement) document.documentElement.style.overflow = '';
   if (document.body) document.body.style.overflow = '';
   {sync_call}
+  if (window.__chrominalReportScroll) window.__chrominalReportScroll();
   return JSON.stringify(pos || {{ anchor: '', ratio: 0 }});
 }})()
 "#
@@ -364,6 +365,7 @@ pub fn reader_overlay_mount_js(art: &ExtractedArticle, pos: Option<&ReaderScroll
   document.documentElement.style.overflow = 'hidden';
   document.body.appendChild(root);
   {sync_stmt}
+  if (window.__chrominalReportScroll) window.__chrominalReportScroll();
   root.focus();
 }})()
 "#
@@ -775,41 +777,48 @@ impl ReaderState {
     }
 
     pub fn open_in_editor(&self) -> Result<(), String> {
-        let editor = env::var("VISUAL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "vi".to_string());
-        let mut parts = editor.split_whitespace();
-        let bin = parts
-            .next()
-            .ok_or_else(|| "empty $EDITOR value".to_string())?;
-        let extra_args: Vec<&str> = parts.collect();
-
-        let path = env::temp_dir().join(format!("chrominal-reader-{}.md", std::process::id()));
-        let _ = fs::remove_file(&path);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("failed to create reader temp file: {e}"))?;
-        f.write_all(self.article.markdown.as_bytes())
-            .map_err(|e| format!("failed to write reader temp file: {e}"))?;
-        drop(f);
-
-        let status = Command::new(bin)
-            .args(extra_args)
-            .arg(&path)
-            .status()
-            .map_err(|e| format!("failed to launch {bin}: {e}"));
-        let _ = fs::remove_file(&path);
-        match status {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("{bin} exited with {s}")),
-            Err(e) => Err(e),
-        }
+        edit_in_external_editor(&self.article.markdown, "md").map(|_| ())
     }
+}
+
+pub fn edit_in_external_editor(initial: &str, ext: &str) -> Result<String, String> {
+    let editor = env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "vi".to_string());
+    let mut parts = editor.split_whitespace();
+    let bin = parts
+        .next()
+        .ok_or_else(|| "empty $EDITOR value".to_string())?;
+    let extra_args: Vec<&str> = parts.collect();
+
+    let path = env::temp_dir().join(format!("chrominal-edit-{}.{ext}", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("failed to create editor temp file: {e}"))?;
+    f.write_all(initial.as_bytes())
+        .map_err(|e| format!("failed to write editor temp file: {e}"))?;
+    drop(f);
+
+    let status = Command::new(bin)
+        .args(extra_args)
+        .arg(&path)
+        .status()
+        .map_err(|e| format!("failed to launch {bin}: {e}"));
+    let result = match status {
+        Ok(s) if s.success() => {
+            fs::read_to_string(&path).map_err(|e| format!("failed to read editor temp file: {e}"))
+        }
+        Ok(s) => Err(format!("{bin} exited with {s}")),
+        Err(e) => Err(e),
+    };
+    let _ = fs::remove_file(&path);
+    result
 }
 
 pub fn wrap_markdown(md: &str, max_w: usize) -> Vec<String> {

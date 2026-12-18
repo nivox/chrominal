@@ -16,6 +16,12 @@ pub enum RenderScale {
     Fixed(f64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickBehavior {
+    Normal,
+    Stay,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliArgs {
     pub chrome: Option<String>,
@@ -24,6 +30,7 @@ pub struct CliArgs {
     pub format: ScreencastFormat,
     pub quality: u8,
     pub max_fps: u8,
+    pub after_click: ClickBehavior,
     pub no_autoplay: bool,
     pub no_top_bar: bool,
     pub whole_frame: bool,
@@ -56,6 +63,7 @@ pub fn usage() -> &'static str {
        --format <auto|png|jpeg>  Screencast image format (default: auto; env: CHROMINAL_FORMAT)\n\
        --quality <1-100>         JPEG screencast quality (default: 85; env: CHROMINAL_QUALITY)\n\
        --max-fps <1-60>          Maximum screencast frame rate (default: 30; env: CHROMINAL_MAX_FPS)\n\
+       --after-click <normal|stay> Mode after clicking in Visual/Caret mode (default: normal; env: CHROMINAL_AFTER_CLICK)\n\
        --no-autoplay             Require user gesture before media autoplay\n\
        --no-top-bar              Start with the 1-row top bar hidden\n\
        --whole-frame             Force whole-frame PNG rendering (env: CHROMINAL_TRANSFER=png)\n\
@@ -93,6 +101,10 @@ where
     let mut max_fps = match env_lookup("CHROMINAL_MAX_FPS").filter(|s| !s.is_empty()) {
         Some(raw) => parse_max_fps(&raw)?,
         None => 30,
+    };
+    let mut after_click = match env_lookup("CHROMINAL_AFTER_CLICK").filter(|s| !s.is_empty()) {
+        Some(raw) => parse_after_click(&raw)?,
+        None => ClickBehavior::Normal,
     };
     let mut no_autoplay = false;
     let mut no_top_bar = false;
@@ -167,6 +179,13 @@ where
                     .ok_or_else(|| "--max-fps requires a value".to_string())?;
                 max_fps = parse_max_fps(val)?;
             }
+            "--after-click" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "--after-click requires a value".to_string())?;
+                after_click = parse_after_click(val)?;
+            }
             "--trace" => {
                 i += 1;
                 let val = args
@@ -185,6 +204,9 @@ where
             }
             _ if arg.starts_with("--max-fps=") => {
                 max_fps = parse_max_fps(&arg["--max-fps=".len()..])?;
+            }
+            _ if arg.starts_with("--after-click=") => {
+                after_click = parse_after_click(&arg["--after-click=".len()..])?;
             }
             _ if arg.starts_with("--format=") => {
                 format = parse_format(&arg["--format=".len()..])?;
@@ -215,6 +237,7 @@ where
         format,
         quality,
         max_fps,
+        after_click,
         no_autoplay,
         no_top_bar,
         whole_frame,
@@ -273,6 +296,16 @@ fn parse_render_scale(raw: &str) -> Result<RenderScale, String> {
     Ok(RenderScale::Fixed(val))
 }
 
+fn parse_after_click(raw: &str) -> Result<ClickBehavior, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "normal" => Ok(ClickBehavior::Normal),
+        "stay" => Ok(ClickBehavior::Stay),
+        _ => Err(format!(
+            "invalid --after-click value (expected normal or stay): {raw}"
+        )),
+    }
+}
+
 fn parse_scale(raw: &str) -> Result<f64, String> {
     let val: f64 = raw
         .parse()
@@ -304,6 +337,7 @@ mod tests {
         assert_eq!(cli.scale, None);
         assert_eq!(cli.render_scale, RenderScale::Auto);
         assert_eq!(cli.max_fps, 30);
+        assert_eq!(cli.after_click, ClickBehavior::Normal);
         assert!(!cli.no_top_bar);
         assert!(!cli.whole_frame);
         assert!(cli.chrome.is_none());
@@ -315,6 +349,7 @@ mod tests {
                 ("CHROMINAL_SCALE", "1.5"),
                 ("CHROMINAL_RENDER_SCALE", "1.0"),
                 ("CHROMINAL_MAX_FPS", "15"),
+                ("CHROMINAL_AFTER_CLICK", "stay"),
                 ("CHROMINAL_TRANSFER", "png"),
             ],
         )
@@ -323,6 +358,7 @@ mod tests {
         assert_eq!(cli.scale, Some(1.5));
         assert_eq!(cli.render_scale, RenderScale::Fixed(1.0));
         assert_eq!(cli.max_fps, 15);
+        assert_eq!(cli.after_click, ClickBehavior::Stay);
         assert!(cli.whole_frame);
         assert_eq!(cli.url, "https://example.com");
     }
@@ -340,6 +376,7 @@ mod tests {
                 "80",
                 "--max-fps",
                 "12",
+                "--after-click=stay",
                 "--no-autoplay",
                 "--no-top-bar",
                 "--whole-frame",
@@ -354,6 +391,7 @@ mod tests {
         assert_eq!(cli.format, ScreencastFormat::Jpeg);
         assert_eq!(cli.quality, 80);
         assert_eq!(cli.max_fps, 12);
+        assert_eq!(cli.after_click, ClickBehavior::Stay);
         assert!(cli.no_autoplay);
         assert!(cli.no_top_bar);
         assert!(cli.whole_frame);

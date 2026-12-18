@@ -193,8 +193,8 @@ fn fake_m3_ui_modes_prompt_clipboard() {
     assert!(sess.text().contains("https://example.test"));
     sess.dump_if_configured("m3_normal");
 
-    // Enter Insert mode, then Esc back to Normal.
-    sess.send_str("i");
+    // Enter Insert mode via gi (focus input), then Esc back to Normal.
+    sess.send_str("gi");
     assert!(sess.wait_for_text("INSERT", Duration::from_secs(5)));
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
@@ -345,8 +345,8 @@ fn fake_m5_hints_and_visual() {
     assert!(sess.wait_for_image(Duration::from_secs(10)));
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
 
-    // Enter Hints mode via f.
-    sess.send_str("f");
+    // Enter Hints mode via d.
+    sess.send_str("d");
     assert!(sess.wait_for_text("HINTS", Duration::from_secs(5)));
     sess.dump_if_configured("m5_fake_hints");
 
@@ -354,8 +354,8 @@ fn fake_m5_hints_and_visual() {
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
 
-    // Enter Visual mode via v, move cursor, verify z = -1 sprite placement.
-    sess.send_str("v");
+    // Enter Visual mode via V, move cursor, verify z = -1 sprite placement.
+    sess.send_str("V");
     assert!(sess.wait_for_text("VISUAL", Duration::from_secs(5)));
     sess.send_str("lljj");
     assert!(sess.wait_for(
@@ -391,8 +391,8 @@ fn real_m5_hints_and_visual() {
     );
     std::thread::sleep(Duration::from_millis(400));
 
-    // Trigger Vimium hints on real page.
-    sess.send_str("f");
+    // Trigger Vimium hints on real page via d.
+    sess.send_str("d");
     assert!(sess.wait_for_text("HINTS", Duration::from_secs(5)));
     sess.dump_if_configured("m5_real_hints");
 
@@ -400,7 +400,7 @@ fn real_m5_hints_and_visual() {
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
 
     // Enter Visual cursor mode and move cursor.
-    sess.send_str("v");
+    sess.send_str("V");
     assert!(sess.wait_for_text("VISUAL", Duration::from_secs(5)));
     sess.send_str("LLJJ");
     assert!(sess.wait_for(

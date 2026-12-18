@@ -11,7 +11,7 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 
 use crate::base64;
-use crate::cli::{self, CliArgs, RenderScale, ScreencastFormat};
+use crate::cli::{self, CliArgs, ClickBehavior, RenderScale, ScreencastFormat};
 use crate::engine::cdp::{self, FrameDecoder};
 use crate::engine::chrome::{self, WindowTracker};
 use crate::engine::host::ChromeClient;
@@ -627,13 +627,33 @@ fn decode_request(req: DecodeRequest) -> Option<DecodedFrame> {
 enum JumpDest {
     Caret { extend_selection: bool },
     Visual,
+    Link { new_tab: bool },
 }
 
 struct JumpSession {
     dest: JumpDest,
     return_mode: Mode,
     query: String,
+    gen: u64,
+    candidates: Option<Vec<hints::JumpCandidate>>,
+    scroll_x: i32,
+    scroll_y: i32,
     hints: Option<HintSession>,
+}
+
+impl JumpSession {
+    fn new(dest: JumpDest, return_mode: Mode) -> Self {
+        Self {
+            dest,
+            return_mode,
+            query: String::new(),
+            gen: 0,
+            candidates: None,
+            scroll_x: 0,
+            scroll_y: 0,
+            hints: None,
+        }
+    }
 }
 
 enum CookieReqKind {
@@ -641,13 +661,20 @@ enum CookieReqKind {
     ClearDomain(String),
 }
 
+enum PendingEditor {
+    Reader,
+    Input { kind: String, value: String },
+}
+
 enum EvalKind {
     Title,
     Hints { new_tab: bool, yank: bool },
     FocusInput,
+    CheckInsert,
+    ReadInputForEditor,
     LinkPicker,
     OutlinePicker,
-    TextJump,
+    TextJump { gen: u64 },
     LiveSearch { gen: u64 },
     Reader { text_mode: bool },
     ReaderSwitchToText,
@@ -692,6 +719,7 @@ struct AppState {
     caret_selecting: bool,
     caret_height: i32,
     caret_count: Option<u32>,
+    after_click: ClickBehavior,
     screencast: ScreencastController,
     profile_dir: std::path::PathBuf,
     open_picker_new_tab: Option<bool>,
@@ -701,7 +729,7 @@ struct AppState {
     reader_overlay_active: bool,
     suspended_reader: Option<ReaderState>,
     last_reader_article: Option<ExtractedArticle>,
-    pending_editor: bool,
+    pending_editor: Option<PendingEditor>,
     last_cdp_frame_at: Instant,
     pending_load_check: Option<Instant>,
     ui_dirty: bool,
@@ -709,15 +737,7 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(
-        show_top_bar: bool,
-        initial_url: &str,
-        format: ScreencastFormat,
-        quality: u8,
-        render_scale: RenderScale,
-        max_fps: u8,
-        profile_dir: std::path::PathBuf,
-    ) -> Self {
+    fn new(args: &CliArgs, profile_dir: std::path::PathBuf) -> Self {
         Self {
             mode: Mode::Normal,
             overlay: Overlay::None,
@@ -726,7 +746,7 @@ impl AppState {
             hints: None,
             jump: None,
             cursor: VisualCursor::new(),
-            show_top_bar,
+            show_top_bar: !args.no_top_bar,
             spinner_tick: 0,
             zoom_pct: 100,
             scroll_pct: 0,
@@ -740,7 +760,7 @@ impl AppState {
             pending_window_req: None,
             pending_resize: None,
             stuck_probe: None,
-            initial_url: initial_url.to_string(),
+            initial_url: args.url.clone(),
             initial_navigated: false,
             user_agent: None,
             frame_gen: 0,
@@ -753,7 +773,13 @@ impl AppState {
             caret_selecting: false,
             caret_height: 18,
             caret_count: None,
-            screencast: ScreencastController::new(format, quality, render_scale, max_fps),
+            after_click: args.after_click,
+            screencast: ScreencastController::new(
+                args.format,
+                args.quality,
+                args.render_scale,
+                args.max_fps,
+            ),
             profile_dir,
             open_picker_new_tab: None,
             live_search_active: false,
@@ -762,7 +788,7 @@ impl AppState {
             reader_overlay_active: false,
             suspended_reader: None,
             last_reader_article: None,
-            pending_editor: false,
+            pending_editor: None,
             last_cdp_frame_at: Instant::now(),
             pending_load_check: None,
             ui_dirty: true,
@@ -864,15 +890,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let force_whole = args.whole_frame || caps.force_whole_frame;
     let mut layers = Layers::new();
     let mut window_tracker = WindowTracker::new(cfg!(target_os = "macos"));
-    let mut state = AppState::new(
-        !args.no_top_bar,
-        &args.url,
-        args.format,
-        args.quality,
-        args.render_scale,
-        args.max_fps,
-        profile_dir.clone(),
-    );
+    let mut state = AppState::new(&args, profile_dir.clone());
 
     let version_id = chrome.send("Browser.getVersion", json!({}), None)?;
     chrome.send(
@@ -1333,8 +1351,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             picker.update_preview(area, &mut local_tx, &mut frame_buf);
         }
 
-        if state.pending_editor {
-            state.pending_editor = false;
+        if let Some(edit_kind) = state.pending_editor.take() {
             input_paused.store(true, Ordering::Release);
             let pause_deadline = Instant::now() + Duration::from_millis(120);
             while !input_is_paused.load(Ordering::Acquire) && Instant::now() < pause_deadline {
@@ -1345,10 +1362,27 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 thread::sleep(Duration::from_millis(5));
             }
             raw_tty.suspend_for_child();
-            let res = if let Overlay::Reader(ref r) = state.overlay {
-                r.open_in_editor()
-            } else {
-                Ok(())
+            let res: Result<Option<(String, String)>, String> = match edit_kind {
+                PendingEditor::Reader => {
+                    if let Overlay::Reader(ref r) = state.overlay {
+                        r.open_in_editor().map(|()| None)
+                    } else {
+                        Ok(None)
+                    }
+                }
+                PendingEditor::Input { kind, value } => {
+                    reader::edit_in_external_editor(&value, "txt").map(|new_val| {
+                        let cleaned = if kind == "input" {
+                            new_val
+                                .trim_end_matches("\r\n")
+                                .trim_end_matches('\n')
+                                .to_string()
+                        } else {
+                            new_val
+                        };
+                        Some((kind, cleaned))
+                    })
+                }
             };
             let _ = raw_tty.resume_from_child(caps.pixel_mouse);
             input_paused.store(false, Ordering::Release);
@@ -1358,8 +1392,20 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             if !reset_buf.is_empty() {
                 writer.submit(reset_buf);
             }
-            if let Err(err) = res {
-                state.set_notice(err);
+            match res {
+                Ok(Some((_, new_val))) => {
+                    if let Some(sid) = state.tabs.active_session_id() {
+                        let expr = write_active_input_js(&new_val);
+                        let _ = chrome.send(
+                            "Runtime.evaluate",
+                            json!({ "expression": expr }),
+                            Some(sid),
+                        );
+                        state.set_notice("Updated input from $EDITOR");
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => state.set_notice(err),
             }
             state.ui_dirty = true;
             continue;
@@ -1721,6 +1767,35 @@ fn handle_cdp_message(
                             state.set_notice("No visible inputs");
                         }
                     }
+                    EvalKind::CheckInsert => {
+                        if val_str == "1" {
+                            if matches!(state.mode, Mode::Visual | Mode::Caret) {
+                                state.cursor.encode_hide(extra_out);
+                                state.caret_selecting = false;
+                            }
+                            state.mode = Mode::Insert;
+                            state.ui_dirty = true;
+                        } else if state.mode == Mode::Normal {
+                            state.set_notice("No input focused (use gi or b)");
+                        }
+                    }
+                    EvalKind::ReadInputForEditor => {
+                        if let Ok(v) = serde_json::from_str::<Value>(val_str) {
+                            if let (Some(kind), Some(value)) = (
+                                v.get("kind").and_then(|s| s.as_str()),
+                                v.get("value").and_then(|s| s.as_str()),
+                            ) {
+                                state.pending_editor = Some(PendingEditor::Input {
+                                    kind: kind.to_string(),
+                                    value: value.to_string(),
+                                });
+                            } else {
+                                state.set_notice("No editable input focused");
+                            }
+                        } else {
+                            state.set_notice("No editable input focused");
+                        }
+                    }
                     EvalKind::LinkPicker => {
                         let links = hints::parse_links_json(val_str);
                         if links.is_empty() {
@@ -1790,32 +1865,16 @@ fn handle_cdp_message(
                             state.ui_dirty = true;
                         }
                     }
-                    EvalKind::TextJump => {
-                        let (cw, ch) = term_size.cell_px();
-                        let grid = hints::GridMetrics {
-                            cell_w: cw,
-                            cell_h: ch,
-                            row_offset: state.row_offset(),
-                            cols: term_size.cols,
-                            rows: term_size.rows,
-                            scale: effective_scale(scale, state.zoom_pct),
-                        };
-                        if let Some(sess) = HintSession::from_json(val_str, false, false, grid) {
-                            if sess.targets.len() == 1 {
-                                let t = sess.targets[0].clone();
-                                if let Some(js) = state.jump.take() {
-                                    complete_text_jump(
-                                        state, js.dest, t.x, t.y, chrome, term_size, scale,
-                                        extra_out,
-                                    );
-                                }
-                            } else if let Some(ref mut js) = state.jump {
-                                js.hints = Some(sess);
-                                state.ui_dirty = true;
+                    EvalKind::TextJump { gen } => {
+                        let matches_gen = state.jump.as_ref().is_some_and(|js| js.gen == gen);
+                        if matches_gen {
+                            let (cands, sx, sy) = hints::parse_jump_candidates_json(val_str);
+                            if let Some(ref mut js) = state.jump {
+                                js.candidates = Some(cands);
+                                js.scroll_x = sx;
+                                js.scroll_y = sy;
                             }
-                        } else if let Some(js) = state.jump.take() {
-                            state.mode = js.return_mode;
-                            state.set_notice(format!("No matches for '{}'", js.query));
+                            apply_jump_recompute(state, chrome, term_size, scale, extra_out);
                         }
                     }
                     EvalKind::LiveSearch { gen } => {
@@ -2129,6 +2188,7 @@ fn handle_cdp_message(
                     }
                     if Some(sid) == state.tabs.active_session_id() {
                         state.last_scroll_y = None;
+                        state.scroll_pct = 0;
                         state.has_selection = false;
                         state.reader_overlay_active = false;
                         state.last_reader_article = None;
@@ -2202,9 +2262,23 @@ fn handle_cdp_message(
                 open_context_menu(state, payload, term_size, scale);
             } else if name == "__chrominal_selection" {
                 state.has_selection = payload == "1";
+            } else if name == "__chrominal_scroll" {
+                if msg_sid == state.tabs.active_session_id() {
+                    if let Ok(pct) = payload.parse::<u8>() {
+                        let pct = pct.min(100);
+                        if state.scroll_pct != pct {
+                            state.scroll_pct = pct;
+                            state.ui_dirty = true;
+                        }
+                    }
+                }
             } else if name == "__chrominal_focus" && state.mode != Mode::Browser {
                 let editable = payload == "1";
-                if editable && state.mode == Mode::Normal {
+                if editable && matches!(state.mode, Mode::Normal | Mode::Visual | Mode::Caret) {
+                    if matches!(state.mode, Mode::Visual | Mode::Caret) {
+                        state.cursor.encode_hide(extra_out);
+                        state.caret_selecting = false;
+                    }
                     state.mode = Mode::Insert;
                     state.ui_dirty = true;
                 } else if !editable && state.mode == Mode::Insert {
@@ -2257,8 +2331,16 @@ fn switch_to_tab(
     }
     state.reader_overlay_active = false;
     state.last_reader_article = None;
+    state.scroll_pct = 0;
     state.tabs.activate(new_idx);
     activate_current_tab_screencast(state, chrome, term_size, scale, wt, layers, extra_out);
+    if let Some(sid) = state.tabs.active_session_id() {
+        let _ = chrome.send(
+            "Runtime.evaluate",
+            json!({ "expression": "if (window.__chrominalReportScroll) window.__chrominalReportScroll()" }),
+            Some(sid),
+        );
+    }
 }
 
 fn reset_viewport_graphics(
@@ -2501,9 +2583,7 @@ fn handle_key(
 
     match state.mode {
         Mode::Browser => {
-            if (key.code == KeyCode::Esc && key.mods.shift)
-                || (key.code == KeyCode::Char(']') && key.mods.ctrl)
-            {
+            if key.code == KeyCode::Esc || (key.code == KeyCode::Char(']') && key.mods.ctrl) {
                 state.mode = Mode::Normal;
                 state.ui_dirty = true;
                 return;
@@ -2522,6 +2602,20 @@ fn handle_key(
                         json!({ "expression": "document.activeElement && document.activeElement.blur()" }),
                         Some(sid),
                     );
+                }
+                return;
+            }
+            if key.code == KeyCode::Char('g') && key.mods.ctrl && !key.mods.alt {
+                if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                    if let Ok(eid) = chrome.send(
+                        "Runtime.evaluate",
+                        json!({ "expression": READ_ACTIVE_INPUT_JS, "returnByValue": true }),
+                        Some(&sid),
+                    ) {
+                        state
+                            .pending_evals
+                            .insert(eid, EvalKind::ReadInputForEditor);
+                    }
                 }
                 return;
             }
@@ -2707,7 +2801,7 @@ fn handle_reader_key(
             }
         }
         (KeyCode::Char('g'), true) => {
-            state.pending_editor = true;
+            state.pending_editor = Some(PendingEditor::Reader);
         }
         _ => {}
     }
@@ -2724,6 +2818,9 @@ fn handle_jump_key(
     state.ui_dirty = true;
     if key.code == KeyCode::Esc {
         if let Some(js) = state.jump.take() {
+            if matches!(js.dest, JumpDest::Link { .. }) {
+                clear_link_jump_highlights(state, chrome);
+            }
             state.mode = js.return_mode;
         } else {
             state.mode = Mode::Normal;
@@ -2731,72 +2828,171 @@ fn handle_jump_key(
         return;
     }
 
-    let in_hints = state.jump.as_ref().is_some_and(|js| js.hints.is_some());
-
-    if in_hints {
-        match key.code {
-            KeyCode::Backspace => {
-                if let Some(ref mut js) = state.jump {
-                    if let Some(ref mut hs) = js.hints {
-                        if hs.typed.is_empty() {
-                            js.hints = None;
-                            js.query.pop();
-                        } else {
-                            hs.backspace();
-                        }
-                    }
-                }
-            }
-            KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
-                let picked = state
-                    .jump
-                    .as_mut()
-                    .and_then(|js| js.hints.as_mut())
-                    .and_then(|hs| hs.push_char(ch));
-                if let Some(target) = picked {
-                    if let Some(js) = state.jump.take() {
-                        complete_text_jump(
-                            state, js.dest, target.x, target.y, chrome, term_size, scale, extra_out,
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-
     match key.code {
         KeyCode::Backspace => {
-            if let Some(ref mut js) = state.jump {
+            let (is_link, became_empty, has_cands) = if let Some(ref mut js) = state.jump {
                 js.query.pop();
+                let empty = js.query.is_empty();
+                if empty {
+                    js.candidates = None;
+                    js.hints = None;
+                    js.gen = js.gen.wrapping_add(1);
+                }
+                (
+                    matches!(js.dest, JumpDest::Link { .. }),
+                    empty,
+                    js.candidates.is_some(),
+                )
+            } else {
+                (false, false, false)
+            };
+            if became_empty {
+                if is_link {
+                    update_link_jump_highlights(state, chrome, "");
+                }
+            } else if has_cands {
+                apply_jump_recompute(state, chrome, term_size, scale, extra_out);
             }
         }
         KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
-            let ready_query = if let Some(ref mut js) = state.jump {
-                js.query.push(ch);
-                if js.query.chars().count() >= 2 {
-                    Some(js.query.clone())
-                } else {
-                    None
+            let ch_lower = ch.to_ascii_lowercase();
+            // If 1-char conflict-free hints are visible and this key matches a hint label,
+            // activate that target immediately (labels never collide with successor chars).
+            let hint_hit = state.jump.as_ref().and_then(|js| {
+                js.hints.as_ref().and_then(|hs| {
+                    hs.targets
+                        .iter()
+                        .find(|t| t.label.len() == 1 && t.label.starts_with(ch_lower))
+                        .cloned()
+                })
+            });
+            if let Some(target) = hint_hit {
+                if let Some(js) = state.jump.take() {
+                    complete_text_jump(
+                        state, js.dest, &target, chrome, term_size, scale, extra_out,
+                    );
                 }
-            } else {
-                None
-            };
-            if let Some(q) = ready_query {
+                return;
+            }
+
+            let mut fetch_first: Option<(String, JumpDest, u64)> = None;
+            let mut has_cands = false;
+            if let Some(ref mut js) = state.jump {
+                let was_empty = js.query.is_empty();
+                js.query.push(ch_lower);
+                if was_empty {
+                    js.gen = js.gen.wrapping_add(1);
+                    fetch_first = Some((js.query.clone(), js.dest, js.gen));
+                } else {
+                    has_cands = js.candidates.is_some();
+                }
+            }
+            if let Some((q, dest, gen)) = fetch_first {
+                if matches!(dest, JumpDest::Link { .. }) {
+                    update_link_jump_highlights(state, chrome, &q);
+                }
                 if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
-                    let expr = hints::text_jump_query_js(&q);
+                    let expr = match dest {
+                        JumpDest::Link { .. } => hints::link_jump_query_js(&q),
+                        JumpDest::Visual | JumpDest::Caret { .. } => hints::text_jump_query_js(&q),
+                    };
                     if let Ok(eid) = chrome.send(
                         "Runtime.evaluate",
                         json!({ "expression": expr, "returnByValue": true }),
                         Some(&sid),
                     ) {
-                        state.pending_evals.insert(eid, EvalKind::TextJump);
+                        state.pending_evals.insert(eid, EvalKind::TextJump { gen });
                     }
                 }
+            } else if has_cands {
+                apply_jump_recompute(state, chrome, term_size, scale, extra_out);
             }
         }
         _ => {}
+    }
+}
+
+fn apply_jump_recompute(
+    state: &mut AppState,
+    chrome: &mut ChromeClient,
+    term_size: TermSize,
+    scale: f64,
+    extra_out: &mut Vec<u8>,
+) {
+    let (cw, ch) = term_size.cell_px();
+    let grid = hints::GridMetrics {
+        cell_w: cw,
+        cell_h: ch,
+        row_offset: state.row_offset(),
+        cols: term_size.cols,
+        rows: term_size.rows,
+        scale: effective_scale(scale, state.zoom_pct),
+    };
+    let result = {
+        let Some(ref js) = state.jump else {
+            return;
+        };
+        let Some(ref cands) = js.candidates else {
+            return;
+        };
+        hints::compute_jump_hints(cands, &js.query, js.scroll_x, js.scroll_y, grid)
+    };
+    match result {
+        hints::JumpMatchResult::NoMatches => {
+            if let Some(js) = state.jump.take() {
+                if matches!(js.dest, JumpDest::Link { .. }) {
+                    clear_link_jump_highlights(state, chrome);
+                }
+                state.mode = js.return_mode;
+                state.set_notice(format!("No matches for '{}'", js.query));
+            }
+        }
+        hints::JumpMatchResult::Single(target) => {
+            if let Some(js) = state.jump.take() {
+                complete_text_jump(state, js.dest, &target, chrome, term_size, scale, extra_out);
+            }
+        }
+        hints::JumpMatchResult::Hints(sess) => {
+            let link_q = if let Some(ref mut js) = state.jump {
+                js.hints = Some(sess);
+                matches!(js.dest, JumpDest::Link { .. }).then(|| js.query.clone())
+            } else {
+                None
+            };
+            if let Some(q) = link_q {
+                update_link_jump_highlights(state, chrome, &q);
+            }
+            state.ui_dirty = true;
+        }
+        hints::JumpMatchResult::TooMany => {
+            let link_q = if let Some(ref mut js) = state.jump {
+                js.hints = None;
+                matches!(js.dest, JumpDest::Link { .. }).then(|| js.query.clone())
+            } else {
+                None
+            };
+            if let Some(q) = link_q {
+                update_link_jump_highlights(state, chrome, &q);
+            }
+            state.ui_dirty = true;
+        }
+    }
+}
+
+fn update_link_jump_highlights(state: &AppState, chrome: &mut ChromeClient, filter: &str) {
+    if let Some(sid) = state.tabs.active_session_id() {
+        let expr = hints::link_jump_highlight_js(filter);
+        let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
+    }
+}
+
+fn clear_link_jump_highlights(state: &AppState, chrome: &mut ChromeClient) {
+    if let Some(sid) = state.tabs.active_session_id() {
+        let _ = chrome.send(
+            "Runtime.evaluate",
+            json!({ "expression": hints::LINK_JUMP_CLEAR_HIGHLIGHT_JS }),
+            Some(sid),
+        );
     }
 }
 
@@ -2804,16 +3000,29 @@ fn handle_jump_key(
 fn complete_text_jump(
     state: &mut AppState,
     dest: JumpDest,
-    x: i32,
-    y: i32,
+    target: &hints::HintTarget,
     chrome: &mut ChromeClient,
     term_size: TermSize,
     scale: f64,
     extra_out: &mut Vec<u8>,
 ) {
+    let (x, y) = (target.x, target.y);
     state.cursor.x = x;
     state.cursor.y = y;
     match dest {
+        JumpDest::Link { new_tab } => {
+            clear_link_jump_highlights(state, chrome);
+            state.mode = Mode::Normal;
+            if new_tab {
+                if !target.href.is_empty() {
+                    let _ = chrome.send("Target.createTarget", json!({ "url": target.href }), None);
+                } else if let Some(sid) = state.tabs.active_session_id() {
+                    click_at(chrome, sid, x, y, "middle");
+                }
+            } else if let Some(sid) = state.tabs.active_session_id() {
+                click_at(chrome, sid, x, y, "left");
+            }
+        }
         JumpDest::Visual => {
             state.mode = Mode::Visual;
             state.cursor.anchor = None;
@@ -2972,12 +3181,7 @@ fn handle_visual_key(
             return;
         }
         (KeyCode::Char('f'), false) => {
-            state.jump = Some(JumpSession {
-                dest: JumpDest::Visual,
-                return_mode: Mode::Visual,
-                query: String::new(),
-                hints: None,
-            });
+            state.jump = Some(JumpSession::new(JumpDest::Visual, Mode::Visual));
             state.mode = Mode::Jump;
             return;
         }
@@ -3034,6 +3238,11 @@ fn handle_visual_key(
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
             }
+            if state.after_click == ClickBehavior::Normal {
+                state.cursor.encode_hide(extra_out);
+                state.mode = Mode::Normal;
+                return;
+            }
         }
         (KeyCode::Char('c'), false) => {
             state.cursor.anchor = None;
@@ -3048,6 +3257,11 @@ fn handle_visual_key(
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "middle");
             }
+            if state.after_click == ClickBehavior::Normal {
+                state.cursor.encode_hide(extra_out);
+                state.mode = Mode::Normal;
+                return;
+            }
         }
         (KeyCode::Char('R'), false) => {
             state.cursor.anchor = None;
@@ -3059,9 +3273,14 @@ fn handle_visual_key(
             state.cursor.anchor = None;
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": CHECK_ACTIVE_EDITABLE_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::CheckInsert);
+                }
             }
-            state.cursor.encode_hide(extra_out);
-            state.mode = Mode::Insert;
             return;
         }
         (KeyCode::Char('s'), false) => {
@@ -3210,14 +3429,12 @@ fn handle_caret_key(
             state.mode = Mode::Normal;
         }
         (KeyCode::Char('f'), false) => {
-            state.jump = Some(JumpSession {
-                dest: JumpDest::Caret {
+            state.jump = Some(JumpSession::new(
+                JumpDest::Caret {
                     extend_selection: state.caret_selecting,
                 },
-                return_mode: Mode::Caret,
-                query: String::new(),
-                hints: None,
-            });
+                Mode::Caret,
+            ));
             state.mode = Mode::Jump;
         }
         (KeyCode::Char('v'), false) => {
@@ -3235,6 +3452,49 @@ fn handle_caret_key(
         }
         (KeyCode::Char('s'), false) => {
             state.caret_selecting = !state.caret_selecting;
+        }
+        (KeyCode::Enter, _) | (KeyCode::Char(' '), false) => {
+            state.caret_selecting = false;
+            let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
+            if let Some(sid) = state.tabs.active_session_id() {
+                click_at(chrome, sid, cx, cy, "left");
+            }
+            if state.after_click == ClickBehavior::Normal {
+                state.cursor.encode_hide(extra_out);
+                state.mode = Mode::Normal;
+            }
+        }
+        (KeyCode::Char('m'), false) => {
+            state.caret_selecting = false;
+            let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
+            if let Some(sid) = state.tabs.active_session_id() {
+                click_at(chrome, sid, cx, cy, "middle");
+            }
+            if state.after_click == ClickBehavior::Normal {
+                state.cursor.encode_hide(extra_out);
+                state.mode = Mode::Normal;
+            }
+        }
+        (KeyCode::Char('R'), false) => {
+            state.caret_selecting = false;
+            let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
+            if let Some(sid) = state.tabs.active_session_id() {
+                click_at(chrome, sid, cx, cy, "right");
+            }
+        }
+        (KeyCode::Char('i'), false) => {
+            state.caret_selecting = false;
+            let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
+            if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                click_at(chrome, &sid, cx, cy, "left");
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": CHECK_ACTIVE_EDITABLE_JS, "returnByValue": true }),
+                    Some(&sid),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::CheckInsert);
+                }
+            }
         }
         (KeyCode::Char('y'), false) => {
             state.caret_selecting = false;
@@ -4033,7 +4293,17 @@ fn dispatch_action(
             extra_out.extend_from_slice(b"\x1b]52;c;?\x1b\\");
             state.pending_clip_open = Some((new_tab, Instant::now() + Duration::from_millis(250)));
         }
-        Action::EnterInsert => state.mode = Mode::Insert,
+        Action::EnterInsert => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": CHECK_ACTIVE_EDITABLE_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::CheckInsert);
+                }
+            }
+        }
         Action::EnterBrowser => state.mode = Mode::Browser,
         Action::ExitToNormal { .. } => state.mode = Mode::Normal,
         Action::StartHints { new_tab, yank } => {
@@ -4088,25 +4358,24 @@ fn dispatch_action(
                 let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(s));
             }
         }
+        Action::JumpToLink { new_tab } => {
+            state.jump = Some(JumpSession::new(JumpDest::Link { new_tab }, Mode::Normal));
+            state.mode = Mode::Jump;
+            update_link_jump_highlights(state, chrome, "");
+            state.ui_dirty = true;
+        }
         Action::JumpToCaret => {
-            state.jump = Some(JumpSession {
-                dest: JumpDest::Caret {
+            state.jump = Some(JumpSession::new(
+                JumpDest::Caret {
                     extend_selection: false,
                 },
-                return_mode: Mode::Normal,
-                query: String::new(),
-                hints: None,
-            });
+                Mode::Normal,
+            ));
             state.mode = Mode::Jump;
             state.ui_dirty = true;
         }
         Action::JumpToVisual => {
-            state.jump = Some(JumpSession {
-                dest: JumpDest::Visual,
-                return_mode: Mode::Normal,
-                query: String::new(),
-                hints: None,
-            });
+            state.jump = Some(JumpSession::new(JumpDest::Visual, Mode::Normal));
             state.mode = Mode::Jump;
             state.ui_dirty = true;
         }
@@ -4314,6 +4583,72 @@ fn navigate_url(chrome: &mut ChromeClient, session_id: Option<&str>, url: &str, 
     }
 }
 
+const CHECK_ACTIVE_EDITABLE_JS: &str = r#"
+(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+  if (!el) return '0';
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA') return (!el.readOnly && !el.disabled) ? '1' : '0';
+  if (tag === 'INPUT') {
+    const t = (el.type || 'text').toLowerCase();
+    const ok = !['button','submit','reset','checkbox','radio','file','image','range','color'].includes(t) && !el.readOnly && !el.disabled;
+    return ok ? '1' : '0';
+  }
+  return el.isContentEditable ? '1' : '0';
+})()
+"#;
+
+const READ_ACTIVE_INPUT_JS: &str = r#"
+(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+  if (!el) return '';
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' && !el.readOnly && !el.disabled) {
+    return JSON.stringify({ kind: 'textarea', value: el.value || '' });
+  }
+  if (tag === 'INPUT' && !el.readOnly && !el.disabled) {
+    const t = (el.type || 'text').toLowerCase();
+    if (!['button','submit','reset','checkbox','radio','file','image','range','color'].includes(t)) {
+      return JSON.stringify({ kind: 'input', value: el.value || '' });
+    }
+  }
+  if (el.isContentEditable) {
+    return JSON.stringify({ kind: 'contenteditable', value: el.innerText || '' });
+  }
+  return '';
+})()
+"#;
+
+fn write_active_input_js(value: &str) -> String {
+    let val_js = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"
+(() => {{
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+  if (!el) return;
+  const val = {val_js};
+  const tag = (el.tagName || '').toUpperCase();
+  if ((tag === 'TEXTAREA' || tag === 'INPUT') && !el.readOnly && !el.disabled) {{
+    const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(el, val);
+    else el.value = val;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    el.focus();
+  }} else if (el.isContentEditable) {{
+    el.focus();
+    el.innerText = val;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  }}
+}})()
+"#
+    )
+}
+
 fn run_window_find(
     chrome: &mut ChromeClient,
     session_id: Option<&str>,
@@ -4506,11 +4841,12 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState) {
     };
     let pending = if state.mode == Mode::Jump {
         if let Some(ref js) = state.jump {
-            if let Some(ref hs) = js.hints {
-                format!("jump '{}' [{}]", js.query, hs.typed.to_ascii_uppercase())
-            } else {
-                format!("jump (2 chars): {}_", js.query)
-            }
+            let kind = match js.dest {
+                JumpDest::Link { new_tab: true } => "link+tab",
+                JumpDest::Link { new_tab: false } => "link",
+                _ => "jump",
+            };
+            format!("{kind}: {}_", js.query)
         } else {
             String::new()
         }

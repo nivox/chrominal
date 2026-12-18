@@ -109,7 +109,7 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
 
     let lines = vec![
         Line::styled(
-            "  h/j/k/l, d/u, gg/G    Scroll page (counts supported)",
+            "  h/j/k/l, Ctrl-d/u, gg/G Scroll page (counts supported)",
             Style::default().bg(bg),
         ),
         Line::styled(
@@ -121,11 +121,11 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  f / F / yf, gi, gl    Hints, focus input, fuzzy link picker",
+            "  f/F, d/D, yf, gi, gl  Link jump, all hints, focus input, link picker",
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  v / c, V / C          Visual / Caret, 2-char text-jump (f inside)",
+            "  v / c, V / C          Incremental jump Visual / Caret, direct V / C",
             Style::default().bg(bg),
         ),
         Line::styled(
@@ -137,7 +137,7 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  i / b                 Insert / Browser (Shift+Esc, Ctrl-] exit)",
+            "  i / b                 Insert (Ctrl-G $EDITOR) / Browser (Esc exit)",
             Style::default().bg(bg),
         ),
         Line::styled(

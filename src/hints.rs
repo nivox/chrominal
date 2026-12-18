@@ -240,8 +240,10 @@ pub fn text_jump_query_js(query: &str) -> String {
   if (!q || q.length < 1) return JSON.stringify({{ items: [], scrollX: 0, scrollY: 0 }});
   const vw = window.innerWidth || 800;
   const vh = window.innerHeight || 600;
+  const root = document.getElementById('__chrominal_reader') || document.body || document.documentElement;
+  if (!root) return JSON.stringify({{ items: [], scrollX: 0, scrollY: 0 }});
   const items = [];
-  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {{
     const text = node.nodeValue;
@@ -249,41 +251,215 @@ pub fn text_jump_query_js(query: &str) -> String {
     const parent = node.parentElement;
     if (!parent) continue;
     const tag = parent.tagName;
-    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
     const style = window.getComputedStyle(parent);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
     const lower = text.toLowerCase();
     let pos = 0;
     while ((pos = lower.indexOf(q, pos)) !== -1) {{
-      const range = document.createRange();
-      range.setStart(node, pos);
-      range.setEnd(node, pos + q.length);
-      const rects = range.getClientRects();
-      if (rects.length > 0) {{
-        const r = rects[0];
-        if (r.width >= 2 && r.height >= 2 && r.left >= 0 && r.top >= 0 && r.left < vw && r.top < vh) {{
-          const rx = Math.round(r.left + Math.min(r.width / 2, 4));
-          const ry = Math.round(r.top + r.height / 2);
-          if (!items.some((p) => Math.abs(p.x - rx) <= 6 && Math.abs(p.y - ry) <= 6)) {{
-            const inMain = !!(parent.closest && parent.closest('main,article,[role="main"]'));
-            const wordStart = pos === 0 || /\s/.test(lower[pos - 1]);
-            const priority = (inMain ? 100 : 0) + (wordStart ? 30 : 0);
-            items.push({{
-              x: rx,
-              y: ry,
-              left: Math.round(r.right),
-              top: Math.round(r.top),
-              editable: false,
-              href: '',
-              priority
-            }});
-            if (items.length >= 160) break;
+      if (pos === 0 || !/[a-z0-9]/.test(lower[pos - 1])) {{
+        let end = pos + q.length;
+        while (end < lower.length && /[a-z0-9_-]/.test(lower[end]) && end - pos < 32) end++;
+        const word = lower.slice(pos, end);
+        const range = document.createRange();
+        range.setStart(node, pos);
+        range.setEnd(node, Math.min(pos + q.length, text.length));
+        const rects = range.getClientRects();
+        if (rects.length > 0) {{
+          const r = rects[0];
+          if (r.width >= 2 && r.height >= 2 && r.left >= 0 && r.top >= 0 && r.left < vw && r.top < vh) {{
+            const rx = Math.round(r.left + Math.min(r.width / 2, 4));
+            const ry = Math.round(r.top + r.height / 2);
+            if (!items.some((p) => Math.abs(p.x - rx) <= 6 && Math.abs(p.y - ry) <= 6)) {{
+              const wr = document.createRange();
+              wr.setStart(node, pos);
+              wr.setEnd(node, Math.min(end, text.length));
+              const wb = wr.getClientRects()[0] || r;
+              const charW = word.length > 0 && wb.width > 0 ? wb.width / word.length : 8;
+              const inMain = !!(parent.closest && parent.closest('main,article,[role="main"]'));
+              const priority = inMain ? 100 : 0;
+              items.push({{
+                x: rx,
+                y: ry,
+                left: Math.round(wb.left),
+                top: Math.round(wb.top),
+                editable: false,
+                href: '',
+                priority,
+                words: [{{ text: word, left: Math.round(wb.left), top: Math.round(wb.top), charW }}]
+              }});
+              if (items.length >= 250) break;
+            }}
           }}
         }}
       }}
-      pos += q.length;
+      pos += 1;
     }}
-    if (items.length >= 160) break;
+    if (items.length >= 250) break;
+  }}
+  return JSON.stringify({{ items, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) }});
+}})()
+"#
+    )
+}
+
+const LINK_JUMP_SELECTOR: &str = r#"a[href],button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],summary,input[type="submit"],input[type="button"],[onclick]"#;
+
+pub const LINK_JUMP_CLEAR_HIGHLIGHT_JS: &str = r#"
+(() => {
+  const st = document.getElementById('__chrominal_link_hl_style');
+  if (st) st.remove();
+  for (const el of document.querySelectorAll('[data-chrominal-link-hl]')) {
+    el.removeAttribute('data-chrominal-link-hl');
+  }
+})()
+"#;
+
+pub fn link_jump_highlight_js(filter: &str) -> String {
+    let escaped = serde_json::to_string(&filter.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"
+(() => {{
+  const q = {escaped};
+  for (const el of document.querySelectorAll('[data-chrominal-link-hl]')) {{
+    el.removeAttribute('data-chrominal-link-hl');
+  }}
+  let st = document.getElementById('__chrominal_link_hl_style');
+  if (!st) {{
+    st = document.createElement('style');
+    st.id = '__chrominal_link_hl_style';
+    st.textContent = '[data-chrominal-link-hl="1"] {{ outline: 2px solid #f5cd41 !important; outline-offset: 1px !important; background-color: rgba(245, 205, 65, 0.22) !important; border-radius: 3px !important; }}';
+    (document.head || document.documentElement).appendChild(st);
+  }}
+  const matchesWordStart = (lower, q) => {{
+    if (!q) return true;
+    let p = lower.indexOf(q);
+    while (p !== -1) {{
+      if (p === 0 || !/[a-z0-9]/.test(lower[p - 1])) return true;
+      p = lower.indexOf(q, p + 1);
+    }}
+    return false;
+  }};
+  const vw = window.innerWidth || 800;
+  const vh = window.innerHeight || 600;
+  const root = document.getElementById('__chrominal_reader') || document.body || document.documentElement;
+  if (!root) return;
+  for (const el of root.querySelectorAll('{LINK_JUMP_SELECTOR}')) {{
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    if (r.right < 0 || r.bottom < 0 || r.left >= vw || r.top >= vh) continue;
+    const visibleText = (
+      el.innerText || (el.tagName === 'INPUT' ? el.value : '') || ''
+    ).replace(/\s+/g, ' ').trim();
+    if (!visibleText) continue;
+    if (q && !matchesWordStart(visibleText.toLowerCase(), q)) continue;
+    el.setAttribute('data-chrominal-link-hl', '1');
+  }}
+}})()
+"#
+    )
+}
+
+pub fn link_jump_query_js(query: &str) -> String {
+    let escaped = serde_json::to_string(&query.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"
+(() => {{
+  /* __chrominal_link_jump */
+  const q = {escaped};
+  if (!q || q.length < 1) return JSON.stringify({{ items: [], scrollX: 0, scrollY: 0 }});
+  const vw = window.innerWidth || 800;
+  const vh = window.innerHeight || 600;
+  const root = document.getElementById('__chrominal_reader') || document.body || document.documentElement;
+  if (!root) return JSON.stringify({{ items: [], scrollX: 0, scrollY: 0 }});
+  const items = [];
+  for (const el of root.querySelectorAll('{LINK_JUMP_SELECTOR}')) {{
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    if (r.right < 0 || r.bottom < 0 || r.left >= vw || r.top >= vh) continue;
+    const label = (
+      el.innerText || (el.tagName === 'INPUT' ? el.value : '') || ''
+    ).replace(/\s+/g, ' ').trim();
+    if (!label) continue;
+    const words = [];
+    const seen = new Set();
+    if (el.tagName === 'INPUT') {{
+      const lower = label.toLowerCase();
+      let pos = 0;
+      const charW = lower.length > 0 ? Math.min(12, Math.max(5, r.width / lower.length)) : 8;
+      while ((pos = lower.indexOf(q, pos)) !== -1) {{
+        if (pos === 0 || !/[a-z0-9]/.test(lower[pos - 1])) {{
+          const w = lower.slice(pos, pos + 32);
+          if (!seen.has(w)) {{
+            seen.add(w);
+            words.push({{ text: w, left: Math.round(r.left + pos * charW), top: Math.round(r.top), charW }});
+          }}
+        }}
+        pos += 1;
+      }}
+    }} else {{
+      const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let tn;
+      while ((tn = tw.nextNode())) {{
+        const raw = tn.nodeValue || '';
+        if (raw.length < q.length) continue;
+        const lower = raw.toLowerCase();
+        let pos = 0;
+        while ((pos = lower.indexOf(q, pos)) !== -1) {{
+          if (pos === 0 || !/[a-z0-9]/.test(lower[pos - 1])) {{
+            let end = pos + q.length;
+            while (end < lower.length && /[a-z0-9_-]/.test(lower[end]) && end - pos < 32) end++;
+            const w = lower.slice(pos, end);
+            if (!seen.has(w)) {{
+              const wr = document.createRange();
+              wr.setStart(tn, pos);
+              wr.setEnd(tn, Math.min(end, raw.length));
+              const wb = wr.getClientRects()[0] || el.getClientRects()[0] || r;
+              const charW = w.length > 0 && wb.width > 0 ? wb.width / w.length : 8;
+              seen.add(w);
+              words.push({{
+                text: w,
+                left: Math.round(wb.left),
+                top: Math.round(wb.top),
+                cx: Math.round(Math.max(0, Math.min(vw - 1, wb.left + wb.width / 2))),
+                cy: Math.round(Math.max(0, Math.min(vh - 1, wb.top + wb.height / 2))),
+                charW
+              }});
+            }}
+          }}
+          pos += 1;
+        }}
+      }}
+    }}
+    if (words.length === 0) continue;
+    const firstRect = el.getClientRects()[0] || r;
+    const rx = words[0].cx !== undefined
+      ? words[0].cx
+      : Math.round(Math.max(0, Math.min(vw - 1, firstRect.left + firstRect.width / 2)));
+    const ry = words[0].cy !== undefined
+      ? words[0].cy
+      : Math.round(Math.max(0, Math.min(vh - 1, firstRect.top + firstRect.height / 2)));
+    if (items.some((p) => Math.abs(p.x - rx) <= 6 && Math.abs(p.y - ry) <= 6)) continue;
+    const link = el.tagName === 'A' ? el : (el.closest ? el.closest('a[href]') : null);
+    const href = link && link.href ? String(link.href) : '';
+    const inMain = !!(el.closest && el.closest('main,article,[role="main"]'));
+    const startsLabel = label.toLowerCase().startsWith(q);
+    const priority = (inMain ? 100 : 0) + (startsLabel ? 30 : 0);
+    items.push({{
+      x: rx,
+      y: ry,
+      left: words[0].left,
+      top: words[0].top,
+      editable: false,
+      href,
+      priority,
+      words
+    }});
+    if (items.length >= 250) break;
   }}
   return JSON.stringify({{ items, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) }});
 }})()
@@ -1026,6 +1202,190 @@ fn find_free_slot(
     None
 }
 
+/// All 26 lowercase letters ordered home-row first for conflict-free 1-char jump hints.
+const JUMP_HINT_KEYS: &[char] = &[
+    's', 'a', 'd', 'f', 'j', 'k', 'l', 'g', 'h', 'e', 'w', 'c', 'm', 'p', 'r', 'u', 'i', 'o', 'q',
+    't', 'v', 'b', 'n', 'y', 'x', 'z',
+];
+
+#[derive(Debug, Clone)]
+pub struct JumpWord {
+    pub text: String,
+    pub left: i32,
+    pub top: i32,
+    pub char_w: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct JumpCandidate {
+    pub target: HintTarget,
+    pub words: Vec<JumpWord>,
+}
+
+#[derive(Debug)]
+pub enum JumpMatchResult {
+    NoMatches,
+    Single(HintTarget),
+    Hints(HintSession),
+    TooMany,
+}
+
+pub fn parse_jump_candidates_json(raw: &str) -> (Vec<JumpCandidate>, i32, i32) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (Vec::new(), 0, 0);
+    };
+    let scroll_x = val.get("scrollX").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let scroll_y = val.get("scrollY").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let Some(arr) = val.get("items").and_then(|v| v.as_array()) else {
+        return (Vec::new(), scroll_x, scroll_y);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(x) = item.get("x").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        let Some(y) = item.get("y").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        let left = item.get("left").and_then(|v| v.as_i64()).unwrap_or(x) as i32;
+        let top = item.get("top").and_then(|v| v.as_i64()).unwrap_or(y) as i32;
+        let editable = item
+            .get("editable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let href = item
+            .get("href")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let priority = item.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let words: Vec<JumpWord> = item
+            .get("words")
+            .and_then(|v| v.as_array())
+            .map(|ws| {
+                ws.iter()
+                    .filter_map(|w| {
+                        if let Some(s) = w.as_str() {
+                            return Some(JumpWord {
+                                text: s.to_lowercase(),
+                                left,
+                                top,
+                                char_w: 8.0,
+                            });
+                        }
+                        let text = w.get("text")?.as_str()?.to_lowercase();
+                        let wl = w
+                            .get("left")
+                            .and_then(|n| n.as_i64())
+                            .unwrap_or(left as i64) as i32;
+                        let wt = w.get("top").and_then(|n| n.as_i64()).unwrap_or(top as i64) as i32;
+                        let char_w = w
+                            .get("charW")
+                            .and_then(|n| n.as_f64())
+                            .filter(|&cw| cw.is_finite() && cw > 0.0)
+                            .unwrap_or(8.0);
+                        Some(JumpWord {
+                            text,
+                            left: wl,
+                            top: wt,
+                            char_w,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if words.is_empty() {
+            continue;
+        }
+        out.push(JumpCandidate {
+            target: HintTarget {
+                label: String::new(),
+                x: x as i32,
+                y: y as i32,
+                left,
+                top,
+                editable,
+                href,
+                priority,
+                col: 0,
+                row: 0,
+                visible: false,
+            },
+            words,
+        });
+    }
+    (out, scroll_x, scroll_y)
+}
+
+pub fn compute_jump_hints(
+    candidates: &[JumpCandidate],
+    query: &str,
+    scroll_x: i32,
+    scroll_y: i32,
+    grid: GridMetrics,
+) -> JumpMatchResult {
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return JumpMatchResult::TooMany;
+    }
+    let mut matching: Vec<&JumpCandidate> = candidates
+        .iter()
+        .filter(|c| c.words.iter().any(|w| w.text.starts_with(&q)))
+        .collect();
+    if matching.is_empty() {
+        return JumpMatchResult::NoMatches;
+    }
+    if matching.len() == 1 {
+        return JumpMatchResult::Single(matching[0].target.clone());
+    }
+
+    let mut successors: HashSet<char> = HashSet::new();
+    for c in &matching {
+        for w in &c.words {
+            if let Some(rest) = w.text.strip_prefix(&q) {
+                if let Some(next_ch) = rest.chars().next() {
+                    successors.insert(next_ch.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let available: Vec<char> = JUMP_HINT_KEYS
+        .iter()
+        .copied()
+        .filter(|ch| !successors.contains(ch))
+        .collect();
+
+    if matching.len() > available.len() {
+        return JumpMatchResult::TooMany;
+    }
+
+    let q_chars = q.chars().count() as f64;
+    matching.sort_by_key(|a| std::cmp::Reverse(a.target.priority));
+    let mut targets: Vec<HintTarget> = matching
+        .into_iter()
+        .zip(available)
+        .map(|(c, key)| {
+            let mut t = c.target.clone();
+            if let Some(w) = c.words.iter().find(|w| w.text.starts_with(&q)) {
+                t.left = w.left + (q_chars * w.char_w).round() as i32;
+                t.top = w.top;
+            }
+            t.label = key.to_string();
+            t
+        })
+        .collect();
+    assign_cells(&mut targets, grid);
+    JumpMatchResult::Hints(HintSession {
+        targets,
+        typed: String::new(),
+        new_tab: false,
+        yank: false,
+        scroll_x,
+        scroll_y,
+        grid,
+    })
+}
+
 pub fn render_hints(frame: &mut Frame, area: Rect, session: &HintSession) {
     let pill_bg = Color::Rgb(245, 205, 50);
     let matched_fg = Color::Rgb(120, 100, 30);
@@ -1226,5 +1586,94 @@ mod tests {
         let next_js = search_next_js("rust", false);
         assert!(next_js.contains("__chrominal_reader"));
         assert!(next_js.contains("reader.scrollBy"));
+    }
+
+    #[test]
+    fn incremental_jump_excludes_successor_chars_and_activates_on_single_match() {
+        let grid = GridMetrics {
+            cell_w: 8,
+            cell_h: 16,
+            row_offset: 1,
+            cols: 80,
+            rows: 30,
+            scale: 1.0,
+        };
+        let raw = serde_json::json!({
+            "items": [
+                { "x": 20, "y": 20, "left": 20, "top": 20, "priority": 100, "words": ["team"] },
+                { "x": 60, "y": 20, "left": 60, "top": 20, "priority": 100, "words": ["terms"] },
+                { "x": 100, "y": 20, "left": 100, "top": 20, "priority": 100, "words": ["testing"] },
+                { "x": 140, "y": 20, "left": 140, "top": 20, "priority": 100, "words": ["tools"] },
+                { "x": 180, "y": 20, "left": 180, "top": 20, "priority": 100, "words": ["top"] },
+                { "x": 220, "y": 20, "left": 220, "top": 20, "priority": 100, "words": ["tracking"] }
+            ],
+            "scrollX": 0,
+            "scrollY": 0
+        })
+        .to_string();
+        let (cands, sx, sy) = parse_jump_candidates_json(&raw);
+        assert_eq!(cands.len(), 6);
+
+        // Query "t": successors are {'e', 'o', 'r'} -> 23 available >= 6 -> shows hints without e/o/r.
+        match compute_jump_hints(&cands, "t", sx, sy, grid) {
+            JumpMatchResult::Hints(sess) => {
+                assert_eq!(sess.targets.len(), 6);
+                for t in &sess.targets {
+                    assert_eq!(t.label.len(), 1);
+                    let ch = t.label.chars().next().unwrap();
+                    assert!(
+                        !matches!(ch, 'e' | 'o' | 'r'),
+                        "label '{ch}' collided with successor"
+                    );
+                }
+            }
+            other => panic!("expected Hints, got {other:?}"),
+        }
+
+        // Query "te": 3 matches (team, terms, testing), successors {'a', 'r', 's'} excluded.
+        match compute_jump_hints(&cands, "te", sx, sy, grid) {
+            JumpMatchResult::Hints(sess) => {
+                assert_eq!(sess.targets.len(), 3);
+                // Pill sits right after "te": word.left (20) + 2 * char_w (8.0) = 36.
+                assert_eq!(sess.targets[0].left, 36);
+                for t in &sess.targets {
+                    let ch = t.label.chars().next().unwrap();
+                    assert!(
+                        !matches!(ch, 'a' | 'r' | 's'),
+                        "label '{ch}' collided with successor"
+                    );
+                }
+            }
+            other => panic!("expected Hints, got {other:?}"),
+        }
+
+        // Query "tea": 1 match -> Single("team").
+        match compute_jump_hints(&cands, "tea", sx, sy, grid) {
+            JumpMatchResult::Single(t) => assert_eq!(t.x, 20),
+            other => panic!("expected Single, got {other:?}"),
+        }
+
+        // Query "tz": 0 matches -> NoMatches.
+        assert!(matches!(
+            compute_jump_hints(&cands, "tz", sx, sy, grid),
+            JumpMatchResult::NoMatches
+        ));
+
+        // More matches than available keys -> TooMany.
+        let many: Vec<JumpCandidate> = (0..28)
+            .map(|i| JumpCandidate {
+                target: mk_target("", i * 10, 20),
+                words: vec![JumpWord {
+                    text: "the".into(),
+                    left: i * 10,
+                    top: 20,
+                    char_w: 8.0,
+                }],
+            })
+            .collect();
+        assert!(matches!(
+            compute_jump_hints(&many, "t", 0, 0, grid),
+            JumpMatchResult::TooMany
+        ));
     }
 }
