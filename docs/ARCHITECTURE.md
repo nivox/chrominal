@@ -94,10 +94,11 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
 * **Why `Page.startScreencast` over `Page.captureScreenshot`:** Benchmarked pull-based `Page.captureScreenshot` with `clip` (covering only `is_lossy` placements) and `optimizeForSpeed: true` against HN, Reddit, `docs.commercetools.com`, and YouTube (`2000×1060`). Chrome's `captureScreenshot` round-trip took `59–94 ms` (`28–53 ms` on YouTube idle) — 2–3× slower than `Page.startScreencast(png)` (`22–34 ms`) because it issues a separate compositor `CopyOutputRequest` rather than tapping the compositor frame sink. In addition, stacked scroll strips quickly expand the lossy bounding box to nearly full viewport, and small background animations re-dirty strips into repeated ping-pong captures. Native-resolution `Page.startScreencast` with `Layers` mixed-quality strip preservation is both faster and simpler.
 * **Stall recovery:** A 1.5 s post-load watchdog restarts the screencast if a page finishes loading without emitting a frame.
 * **Session-tagged FIFO ack queue:** Every `Page.screencastFrame` is acknowledged with `Page.screencastFrameAck` in order (dropping an ack stalls Chrome permanently). Pending acks are flushed before tab switches or screencast restarts.
-* **Adaptive pacing:** Active acks are gated on `writer.is_idle() && !decoder.is_busy()` with a minimum interval:
-  * Active (input/command within 500 ms): at most once every 33 ms (~30 fps).
-  * Idle: at most once every 100 ms.
-  * Terminal unfocused (mode `1004` focus-out): at most once every 500 ms.
+* **Adaptive pacing:** Active acks are gated on `writer.is_idle() && !decoder.is_busy()` and acknowledge **one frame per interval** (preventing Chrome's 3-frame in-flight buffer from bursting 3× encodes on subtle background animations):
+  * Active (input/command within 500 ms or substantial visual change `>= 16_000 px` within 1.5 s, e.g. video): at most once every 33 ms (~30 fps).
+  * Post-input settle (500 ms – 2 s): at most once every 100 ms (~10 fps).
+  * Idle static / subtle animation (> 2 s without input or substantial visual change): at most once every 400 ms (~2.5 fps).
+  * Terminal unfocused (mode `1004` focus-out): at most once every 500 ms (~2 fps).
 
 ### macOS Headless Window Tracker
 On macOS, `--headless=new` sizes screencast frames to the headless window minus a chrome frame margin (~143 px vertically), stops emitting frames after a window resize until the screencast restarts, and enforces a 500 px minimum window width:

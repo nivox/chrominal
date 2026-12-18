@@ -150,22 +150,21 @@ impl ChromeClient {
         }
     }
 
-    pub fn ack_all_for_session(&mut self, session_id: &str) -> Result<usize, String> {
-        let mut acked = 0usize;
-        while let Some((sid, frame_id)) = self.ack_queue.pop_front() {
-            let target_sid = if sid.is_empty() {
-                session_id.to_string()
-            } else {
-                sid
-            };
-            self.send(
-                "Page.screencastFrameAck",
-                json!({ "sessionId": frame_id }),
-                Some(&target_sid),
-            )?;
-            acked += 1;
-        }
-        Ok(acked)
+    pub fn ack_one_for_session(&mut self, session_id: &str) -> Result<bool, String> {
+        let Some((sid, frame_id)) = self.ack_queue.pop_front() else {
+            return Ok(false);
+        };
+        let target_sid = if sid.is_empty() {
+            session_id.to_string()
+        } else {
+            sid
+        };
+        self.send(
+            "Page.screencastFrameAck",
+            json!({ "sessionId": frame_id }),
+            Some(&target_sid),
+        )?;
+        Ok(true)
     }
 
     pub fn install_page_hooks(&mut self, session_id: &str) -> Result<(), String> {
@@ -206,12 +205,8 @@ impl ChromeClient {
         session_id: &str,
         raw_ua: &str,
     ) -> Result<(), String> {
-        let ua = raw_ua.replace("HeadlessChrome", "Chrome");
-        self.send(
-            "Emulation.setUserAgentOverride",
-            json!({ "userAgent": ua }),
-            Some(session_id),
-        )?;
+        let params = build_user_agent_override_params(raw_ua);
+        self.send("Emulation.setUserAgentOverride", params, Some(session_id))?;
         Ok(())
     }
 
@@ -275,6 +270,50 @@ impl ChromeClient {
     pub fn shutdown(&mut self) {
         let _ = self.writer.shutdown(Shutdown::Both);
     }
+}
+
+fn build_user_agent_override_params(raw_ua: &str) -> Value {
+    let ua = raw_ua.replace("HeadlessChrome", "Chrome");
+    let full_ver = ua
+        .split("Chrome/")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("134.0.0.0");
+    let major = full_ver.split('.').next().unwrap_or("134");
+    let (platform, platform_version) = if cfg!(target_os = "macos") || ua.contains("Macintosh") {
+        ("macOS", "15.0.0")
+    } else {
+        ("Linux", "6.0.0")
+    };
+    let architecture = if cfg!(target_arch = "aarch64") {
+        "arm"
+    } else {
+        "x86"
+    };
+    json!({
+        "userAgent": ua,
+        "platform": if platform == "macOS" { "MacIntel" } else { "Linux x86_64" },
+        "userAgentMetadata": {
+            "brands": [
+                { "brand": "Not:A-Brand", "version": "24" },
+                { "brand": "Chromium", "version": major },
+                { "brand": "Google Chrome", "version": major }
+            ],
+            "fullVersionList": [
+                { "brand": "Not:A-Brand", "version": "24.0.0.0" },
+                { "brand": "Chromium", "version": full_ver },
+                { "brand": "Google Chrome", "version": full_ver }
+            ],
+            "fullVersion": full_ver,
+            "platform": platform,
+            "platformVersion": platform_version,
+            "architecture": architecture,
+            "model": "",
+            "mobile": false,
+            "bitness": "64"
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1132,5 +1171,20 @@ mod tests {
             .iter()
             .all(|a| matches!(a, MuxAction::ToChrome(v) if v["method"] == "Target.closeTarget")));
         assert_eq!(mux.target_owner.get("T2"), Some(&2));
+    }
+
+    #[test]
+    fn user_agent_override_strips_headless_and_sets_client_hints() {
+        let raw = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/134.0.6998.89 Safari/537.36";
+        let params = build_user_agent_override_params(raw);
+        let ua = params["userAgent"].as_str().unwrap();
+        assert!(!ua.contains("HeadlessChrome"));
+        assert!(ua.contains("Chrome/134.0.6998.89"));
+        assert_eq!(params["userAgentMetadata"]["fullVersion"], "134.0.6998.89");
+        let brands = params["userAgentMetadata"]["brands"].as_array().unwrap();
+        assert!(brands
+            .iter()
+            .any(|b| b["brand"] == "Google Chrome" && b["version"] == "134"));
+        assert!(!brands.iter().any(|b| b["brand"] == "HeadlessChrome"));
     }
 }

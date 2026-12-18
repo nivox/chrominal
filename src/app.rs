@@ -596,6 +596,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
 
     let mut last_activity = Instant::now();
     let mut last_scroll_input = Instant::now() - Duration::from_secs(1);
+    let mut last_substantial_change = Instant::now();
     let mut last_mouse_hover = Instant::now() - Duration::from_secs(1);
     let mut last_ack = Instant::now() - Duration::from_secs(1);
     let mut last_resize_poll = Instant::now();
@@ -954,6 +955,9 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         &mut local_tx,
                         &mut frame_buf,
                     );
+                    if mode != "noop" && changed_px >= SUBSTANTIAL_PX {
+                        last_substantial_change = Instant::now();
+                    }
                     if let Some(new_fmt) = state.screencast.on_frame(
                         encoded_len,
                         decode_total_ms,
@@ -1042,10 +1046,14 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         if let Some(sid) = state.tabs.active_session_id() {
             let ack_interval = if !focused {
                 Duration::from_millis(500)
-            } else if last_activity.elapsed() <= Duration::from_millis(500) {
+            } else if last_activity.elapsed() <= Duration::from_millis(500)
+                || last_substantial_change.elapsed() <= Duration::from_millis(1500)
+            {
                 Duration::from_millis(33)
-            } else {
+            } else if last_activity.elapsed() <= Duration::from_secs(2) {
                 Duration::from_millis(100)
+            } else {
+                Duration::from_millis(400)
             };
             if writer.is_idle()
                 && !decoder.is_busy()
@@ -1053,12 +1061,12 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 && !chrome.ack_queue.is_empty()
                 && last_ack.elapsed() >= ack_interval
             {
-                if let Ok(acked) = chrome.ack_all_for_session(sid) {
-                    if acked > 0 && crate::trace::is_enabled() {
+                if let Ok(true) = chrome.ack_one_for_session(sid) {
+                    if crate::trace::is_enabled() {
                         crate::trace::log(
                             "ack",
                             json!({
-                                "count": acked,
+                                "count": 1,
                                 "interval_ms": ack_interval.as_millis() as u64,
                             }),
                         );
@@ -1170,8 +1178,7 @@ fn handle_cdp_message(
                     }
                 }
                 if !found {
-                    let url = state.initial_url.clone();
-                    chrome.send("Target.createTarget", json!({ "url": url }), None)?;
+                    chrome.send("Target.createTarget", json!({ "url": "about:blank" }), None)?;
                 }
             }
             return Ok(());
