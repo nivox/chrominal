@@ -438,7 +438,7 @@ enum EvalKind {
     LinkPicker,
     OutlinePicker,
     TextJump,
-    SearchIndex,
+    LiveSearch { gen: u64 },
     Reader { text_mode: bool },
     SnapCursor,
     CaretRect,
@@ -482,7 +482,8 @@ struct AppState {
     screencast: ScreencastController,
     profile_dir: std::path::PathBuf,
     open_picker_new_tab: Option<bool>,
-    search_nodes: Option<Vec<hints::SearchNode>>,
+    live_search_active: bool,
+    live_search_gen: u64,
     launch_chrome_on_exit: bool,
     reader_overlay_active: bool,
     last_reader_article: Option<ExtractedArticle>,
@@ -537,7 +538,8 @@ impl AppState {
             screencast: ScreencastController::new(format, quality),
             profile_dir,
             open_picker_new_tab: None,
-            search_nodes: None,
+            live_search_active: false,
+            live_search_gen: 0,
             launch_chrome_on_exit: false,
             reader_overlay_active: false,
             last_reader_article: None,
@@ -1491,19 +1493,36 @@ fn handle_cdp_message(
                             state.set_notice(format!("No matches for '{}'", js.query));
                         }
                     }
-                    EvalKind::SearchIndex => {
-                        let nodes = hints::parse_search_nodes_json(val_str);
-                        if nodes.is_empty() {
-                            state.set_notice("No searchable text on page");
-                        } else {
-                            state.search_nodes = Some(nodes);
-                            state.open_picker_new_tab = None;
-                            state.overlay = Overlay::Picker(
-                                PickerState::new("Find in Page", Vec::new())
-                                    .with_compact_list()
-                                    .with_preview_highlight(),
-                            );
-                            state.ui_dirty = true;
+                    EvalKind::LiveSearch { gen } => {
+                        if gen == state.live_search_gen && state.live_search_active {
+                            if let Overlay::Picker(ref mut p) = state.overlay {
+                                let matches = hints::parse_search_matches_json(val_str);
+                                let items: Vec<PickerItem<PickerPayload>> = matches
+                                    .into_iter()
+                                    .map(|m| {
+                                        let loc = if m.heading.is_empty() {
+                                            format!("§ Top of page ({}%)", m.pct)
+                                        } else {
+                                            format!("§ {} ({}%)", m.heading, m.pct)
+                                        };
+                                        let preview = format!("{loc}\n\n{}", m.para);
+                                        PickerItem {
+                                            id: PickerPayload::SearchMatch {
+                                                node_idx: m.node_idx,
+                                                utf16_start: m.utf16_start,
+                                                utf16_len: m.utf16_len,
+                                            },
+                                            title: format!("{:>3}%  {}", m.pct, m.word),
+                                            subtitle: String::new(),
+                                            active_marker: false,
+                                            thumbnail: None,
+                                            preview_text: Some(preview),
+                                        }
+                                    })
+                                    .collect();
+                                p.set_raw_items(items);
+                                state.ui_dirty = true;
+                            }
                         }
                     }
                     EvalKind::Reader { text_mode } => {
@@ -3105,7 +3124,7 @@ fn handle_picker_key(
                 p.cleanup_previews(extra_out);
             }
             state.open_picker_new_tab = None;
-            state.search_nodes = None;
+            state.live_search_active = false;
             state.overlay = Overlay::None;
         }
         (KeyCode::Tab, false) => {
@@ -3196,10 +3215,10 @@ fn handle_picker_key(
                             Some(&sid),
                         );
                     }
-                    state.search_nodes = None;
+                    state.live_search_active = false;
                 }
                 Some(PickerPayload::Cookie { .. }) | None => {
-                    state.search_nodes = None;
+                    state.live_search_active = false;
                     if let Some(new_tab) = open_new_tab {
                         if !raw_query.is_empty() {
                             open_url_from_picker(state, chrome, &raw_query, new_tab);
@@ -3325,13 +3344,13 @@ fn handle_picker_key(
             if let Overlay::Picker(ref mut p) = state.overlay {
                 p.backspace();
             }
-            refresh_live_search_picker(state);
+            refresh_live_search_picker(state, chrome);
         }
         (KeyCode::Char(ch), false) if !key.mods.alt => {
             if let Overlay::Picker(ref mut p) = state.overlay {
                 p.push_char(*ch);
             }
-            refresh_live_search_picker(state);
+            refresh_live_search_picker(state, chrome);
         }
         _ => {}
     }
@@ -3579,15 +3598,15 @@ fn dispatch_action(
             PromptKind::OpenCurrent => open_bookmark_picker(state, false),
             PromptKind::OpenNewTab => open_bookmark_picker(state, true),
             PromptKind::FindForward => {
-                if let Some(ref s) = sid {
-                    if let Ok(eid) = chrome.send(
-                        "Runtime.evaluate",
-                        json!({ "expression": hints::SEARCH_INDEX_JS, "returnByValue": true }),
-                        Some(s),
-                    ) {
-                        state.pending_evals.insert(eid, EvalKind::SearchIndex);
-                    }
-                }
+                state.live_search_active = true;
+                state.live_search_gen = state.live_search_gen.wrapping_add(1);
+                state.open_picker_new_tab = None;
+                state.overlay = Overlay::Picker(
+                    PickerState::new("Find in Page", Vec::new())
+                        .with_compact_list()
+                        .with_preview_highlight(),
+                );
+                state.ui_dirty = true;
             }
             other => state.overlay = Overlay::Prompt(PromptState::new(other, "")),
         },
@@ -3830,30 +3849,37 @@ fn open_url_from_picker(state: &mut AppState, chrome: &mut ChromeClient, raw: &s
     }
 }
 
-fn refresh_live_search_picker(state: &mut AppState) {
-    let Some(ref nodes) = state.search_nodes else {
+fn refresh_live_search_picker(state: &mut AppState, chrome: &mut ChromeClient) {
+    if !state.live_search_active {
         return;
+    }
+    state.live_search_gen = state.live_search_gen.wrapping_add(1);
+    let gen = state.live_search_gen;
+    let query = match state.overlay {
+        Overlay::Picker(ref mut p) => {
+            let q = p.query.trim().to_string();
+            if q.is_empty() {
+                p.set_raw_items(Vec::new());
+            }
+            q
+        }
+        _ => return,
     };
-    let Overlay::Picker(ref mut p) = state.overlay else {
+    if query.is_empty() {
         return;
-    };
-    let matches = hints::build_search_matches(nodes, &p.query);
-    let items: Vec<PickerItem<PickerPayload>> = matches
-        .into_iter()
-        .map(|m| PickerItem {
-            id: PickerPayload::SearchMatch {
-                node_idx: m.node_idx,
-                utf16_start: m.utf16_start,
-                utf16_len: m.utf16_len,
-            },
-            title: m.word,
-            subtitle: String::new(),
-            active_marker: false,
-            thumbnail: None,
-            preview_text: Some(m.para),
-        })
-        .collect();
-    p.set_raw_items(items);
+    }
+    if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+        let expr = hints::search_page_js(&query);
+        if let Ok(eid) = chrome.send(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+            Some(&sid),
+        ) {
+            state
+                .pending_evals
+                .insert(eid, EvalKind::LiveSearch { gen });
+        }
+    }
 }
 
 fn handle_paste(state: &mut AppState, chrome: &mut ChromeClient, text: &str) {
@@ -3868,7 +3894,7 @@ fn handle_paste(state: &mut AppState, chrome: &mut ChromeClient, text: &str) {
                 picker.push_char(ch);
             }
         }
-        refresh_live_search_picker(state);
+        refresh_live_search_picker(state, chrome);
         state.ui_dirty = true;
         return;
     }

@@ -430,17 +430,47 @@ pub fn jump_heading_js(backward: bool) -> String {
     )
 }
 
-pub const SEARCH_INDEX_JS: &str = r#"
-(() => {
-  /* __chrominal_search_index */
+pub fn search_page_js(query: &str) -> String {
+    let escaped = serde_json::to_string(&query.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"
+(() => {{
+  /* __chrominal_search_page */
+  const q = {escaped};
+  if (!q) return '[]';
   const blockSel = 'p,li,dd,dt,blockquote,h1,h2,h3,h4,h5,h6,pre,td,th,figcaption,summary,article,section';
+  const headings = [];
+  for (const h of document.querySelectorAll('h1,h2,h3,h4')) {{
+    const t = (h.innerText || '').replace(/\s+/g, ' ').trim();
+    if (t) headings.push({{ el: h, label: h.tagName.toUpperCase() + '  ' + t.slice(0, 90) }});
+  }}
+  const nearestHeading = (node) => {{
+    let best = '';
+    for (let i = headings.length - 1; i >= 0; i--) {{
+      const rel = headings[i].el.compareDocumentPosition(node);
+      if ((rel & Node.DOCUMENT_POSITION_FOLLOWING) || (rel & Node.DOCUMENT_POSITION_CONTAINED_BY)) {{
+        best = headings[i].label;
+        break;
+      }}
+    }}
+    return best;
+  }};
+  const docH = Math.max(
+    1,
+    document.documentElement ? document.documentElement.scrollHeight : 1,
+    document.body ? document.body.scrollHeight : 1
+  );
+  const sy = window.scrollY || 0;
   const nodes = [];
-  const items = [];
+  const out = [];
   const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
   let node;
-  while ((node = walker.nextNode())) {
+  while ((node = walker.nextNode())) {{
     const raw = node.nodeValue || '';
-    if (!raw.trim()) continue;
+    if (raw.length < q.length) continue;
+    const lower = raw.toLowerCase();
+    let pos = lower.indexOf(q);
+    if (pos === -1) continue;
     const parent = node.parentElement;
     if (!parent) continue;
     const tag = (parent.tagName || '').toUpperCase();
@@ -448,31 +478,59 @@ pub const SEARCH_INDEX_JS: &str = r#"
     if (parent.closest && parent.closest('[aria-hidden="true"]')) continue;
     const style = window.getComputedStyle(parent);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
-    const rect = parent.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) continue;
-    const block = (parent.closest && parent.closest(blockSel)) || parent;
-    let para = (block.innerText || raw).replace(/\s+/g, ' ').trim();
-    if (para.length > 520) {
-      const snippet = raw.replace(/\s+/g, ' ').trim().slice(0, 80);
-      const idxInPara = snippet ? para.indexOf(snippet) : -1;
-      const start = idxInPara > 140 ? idxInPara - 140 : 0;
-      para = (start > 0 ? '…' : '') + para.slice(start, start + 520) + (start + 520 < para.length ? '…' : '');
-    }
-    const idx = nodes.length;
-    nodes.push(node);
-    items.push({ idx, text: raw, para });
-    if (items.length >= 1500) break;
-  }
-  window.__chrominal_search_nodes = nodes;
-  return JSON.stringify(items);
-})()
-"#;
+    const prect = parent.getBoundingClientRect();
+    if (prect.width < 1 || prect.height < 1) continue;
 
-#[derive(Debug, Clone)]
-pub struct SearchNode {
-    pub idx: usize,
-    pub text: String,
-    pub para: String,
+    const block = (parent.closest && parent.closest(blockSel)) || parent;
+    const fullPara = (block.innerText || raw).replace(/\s+/g, ' ').trim();
+    const heading = nearestHeading(node);
+    const nodeIdx = nodes.length;
+    nodes.push(node);
+
+    while (pos !== -1) {{
+      let ws = pos;
+      while (ws > 0 && !/[\s()[\]{{}},;"']/.test(raw[ws - 1])) ws--;
+      let we = pos + q.length;
+      while (we < raw.length && !/[\s()[\]{{}},;"']/.test(raw[we])) we++;
+      const word = (raw.slice(ws, we).trim() || q).slice(0, 60);
+
+      let pct = Math.min(100, Math.max(0, Math.round(((prect.top + sy) / docH) * 100)));
+      try {{
+        const r = document.createRange();
+        r.setStart(node, pos);
+        r.setEnd(node, Math.min(pos + q.length, raw.length));
+        const b = r.getBoundingClientRect();
+        if (b && (b.width > 0 || b.height > 0)) {{
+          pct = Math.min(100, Math.max(0, Math.round(((b.top + sy) / docH) * 100)));
+        }}
+      }} catch (_) {{}}
+
+      let para = fullPara;
+      if (para.length > 520) {{
+        const idxInPara = para.toLowerCase().indexOf(word.toLowerCase());
+        const start = idxInPara > 140 ? idxInPara - 140 : 0;
+        para = (start > 0 ? '…' : '') + para.slice(start, start + 520) + (start + 520 < para.length ? '…' : '');
+      }}
+
+      out.push({{
+        idx: nodeIdx,
+        utf16Start: pos,
+        utf16Len: q.length,
+        word,
+        pct,
+        heading,
+        para
+      }});
+      if (out.length >= 200) break;
+      pos = lower.indexOf(q, pos + q.length);
+    }}
+    if (out.length >= 200) break;
+  }}
+  window.__chrominal_search_nodes = nodes;
+  return JSON.stringify(out);
+}})()
+"#
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -481,97 +539,39 @@ pub struct SearchMatch {
     pub utf16_start: usize,
     pub utf16_len: usize,
     pub word: String,
+    pub pct: u8,
+    pub heading: String,
     pub para: String,
 }
 
-pub fn parse_search_nodes_json(raw: &str) -> Vec<SearchNode> {
+pub fn parse_search_matches_json(raw: &str) -> Vec<SearchMatch> {
     let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
     arr.into_iter()
         .filter_map(|v| {
-            let idx = v.get("idx")?.as_u64()? as usize;
-            let text = v.get("text")?.as_str()?.to_string();
+            let node_idx = v.get("idx")?.as_u64()? as usize;
+            let utf16_start = v.get("utf16Start")?.as_u64()? as usize;
+            let utf16_len = v.get("utf16Len")?.as_u64()? as usize;
+            let word = v.get("word")?.as_str()?.to_string();
+            let pct = v.get("pct").and_then(|n| n.as_u64()).unwrap_or(0).min(100) as u8;
+            let heading = v
+                .get("heading")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
             let para = v.get("para")?.as_str()?.to_string();
-            Some(SearchNode { idx, text, para })
+            Some(SearchMatch {
+                node_idx,
+                utf16_start,
+                utf16_len,
+                word,
+                pct,
+                heading,
+                para,
+            })
         })
         .collect()
-}
-
-pub fn build_search_matches(nodes: &[SearchNode], query: &str) -> Vec<SearchMatch> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let q_lower = q.to_lowercase();
-    let q_utf16_len = q.encode_utf16().count();
-    let mut out = Vec::new();
-
-    for node in nodes {
-        let lower = node.text.to_lowercase();
-        let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(&q_lower) {
-            let byte_pos = search_from + rel;
-            // Expand to enclosing word boundaries for clean display in the list.
-            let word_start = lower[..byte_pos]
-                .rfind(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\''
-                        )
-                })
-                .map(|i| i + lower[i..].chars().next().map_or(1, char::len_utf8))
-                .unwrap_or(0);
-            let after_match = (byte_pos + q_lower.len()).min(lower.len());
-            let word_end = lower[after_match..]
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\''
-                        )
-                })
-                .map(|i| after_match + i)
-                .unwrap_or(lower.len());
-
-            // Map byte_pos in `lower` safely to char index in `node.text`.
-            let char_idx = lower[..byte_pos].chars().count();
-            let utf16_start: usize = node.text.chars().take(char_idx).map(char::len_utf16).sum();
-            let word_char_start = lower[..word_start].chars().count();
-            let word_char_end = lower[..word_end].chars().count();
-            let word: String = node
-                .text
-                .chars()
-                .skip(word_char_start)
-                .take(word_char_end.saturating_sub(word_char_start))
-                .collect();
-            let display_word = if word.trim().is_empty() {
-                q.to_string()
-            } else {
-                word.trim().chars().take(60).collect()
-            };
-
-            out.push(SearchMatch {
-                node_idx: node.idx,
-                utf16_start,
-                utf16_len: q_utf16_len,
-                word: display_word,
-                para: node.para.clone(),
-            });
-            if out.len() >= 200 {
-                return out;
-            }
-            search_from = after_match.max(byte_pos + 1);
-            while search_from < lower.len() && !lower.is_char_boundary(search_from) {
-                search_from += 1;
-            }
-            if search_from >= lower.len() {
-                break;
-            }
-        }
-    }
-    out
 }
 
 pub fn search_jump_js(node_idx: usize, utf16_start: usize, utf16_len: usize) -> String {

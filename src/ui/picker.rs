@@ -383,7 +383,12 @@ impl<T: Clone> PickerState<T> {
                         .lines()
                         .enumerate()
                         .map(|(i, l)| {
-                            let base_style = if q_hl.is_some() {
+                            let base_style = if l.starts_with("§ ") {
+                                Style::default()
+                                    .fg(Color::Rgb(120, 195, 245))
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else if q_hl.is_some() {
                                 Style::default().fg(Color::Rgb(215, 220, 232)).bg(bg)
                             } else if i == 0 {
                                 Style::default()
@@ -396,7 +401,7 @@ impl<T: Clone> PickerState<T> {
                                 Style::default().fg(Color::Rgb(205, 212, 224)).bg(bg)
                             };
                             let clean = sanitize(l);
-                            if let Some(q) = q_hl {
+                            if let Some(q) = q_hl.filter(|_| !l.starts_with("§ ")) {
                                 highlight_line_spans(&clean, q, base_style)
                             } else {
                                 Line::styled(clean, base_style)
