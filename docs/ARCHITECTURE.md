@@ -210,8 +210,8 @@ src/
     ├── bars.rs        # Optional 1-row top bar & 1-row bottom status bar
     ├── context_menu.rs # Contextual right-click menu overlay
     ├── prompt.rs      # Inline line editor (o/O, /?, :)
-    ├── picker.rs      # Generic Telescope-style floating 2-pane picker (Tabs, Links, Outline)
-    ├── reader.rs      # Dual Reader Mode (HTML overlay + ratatui text reader + $EDITOR handoff)
+    ├── picker.rs      # Generic Telescope-style floating 2-pane picker (Tabs, Links, Outline, Bookmarks, Cookies, Live Search)
+    ├── reader.rs      # Dual Reader Mode (HTML overlay + ratatui text reader + viewport sync + $EDITOR handoff)
     └── fuzzy.rs       # Built-in subsequence fuzzy scorer
 ```
 

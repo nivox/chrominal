@@ -77,14 +77,14 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `H` / `L` | History back / forward |
 | `r` / `R` | Reload / hard reload (bypass cache) |
 | `o` / `O` | Open URL or search in current tab / new tab |
-| `/` / `?` | Find in page forward / backward |
-| `n` / `N` | Next / previous find match |
+| `/` / `?` | Live **Find in Page** picker (`/` — works in main page, HTML reader overlay, and text reader with per-paragraph match counts and highlighted preview) / backward find prompt (`?`) |
+| `n` / `N` | Next / previous find match (scoped to active view) |
 | `f` / `F` / `yf` | Semantic Hints: click in current tab / open in new tab / yank link URL (main-content links get 1-char home-row keys) |
 | `gi` | Focus visible input / search box (immediately enters Insert if 1 input, or shows input-only hints) |
 | `gl` | Open Telescope **Fuzzy Link Picker** (all page links & buttons; `Enter` clicks, `Ctrl-T` opens in new tab) |
 | `gO` | Open Telescope **Outline Picker** (headings `h1`–`h4` and ARIA landmarks) |
 | `]h` / `[h` | Jump to next / previous heading (`h1`–`h4`) |
-| `gr` / `gR` | Toggle **Reader Mode** in-page HTML overlay (`gr`) / open native `ratatui` **Text Reader** (`gR`; `Tab` switches views, `Ctrl-G` opens in `$EDITOR`) |
+| `gr` / `gR` | Toggle **Reader Mode** in-page HTML overlay (`gr`) / open native `ratatui` **Text Reader** (`gR`; `Tab` switches views with synchronized viewport, `Ctrl-G` opens in `$EDITOR`) |
 | `v` / `V` | Enter **Visual** (cursor) mode at mouse pointer (`v`) or via 2-char **Text-Jump** (`V`) |
 | `c` / `C` | Enter **Caret** (text) mode at active selection/mouse (`c`) or via 2-char **Text-Jump** (`C`) |
 | `i` | Enter **Insert** mode |
@@ -189,7 +189,8 @@ Pressing `T` opens a centered floating overlay (collapsing to a single list pane
 
 ## 8. Search, URL Prompt, Clipboard & Dialogs
 
-* **Find in page (`/` / `?`):** Uses `window.find` in v1 (selects and scrolls to the match; `n`/`N` steps forward/backward). Upgrading to `CSS.highlights` for all-match highlighting and `3/12` counts is tracked as a post-v1 enhancement.
+* **Find in page (`/` / `?`):** `/` opens a live search-as-you-type Telescope picker showing `%` position, matched word (collapsing multiple occurrences in the same paragraph with a `(×N)` match count), nearest section heading, and a highlighted paragraph preview. In HTML Reader mode, search, jumping, and `n`/`N` stay scoped to `#__chrominal_reader`; in Text Reader mode, `/` opens the same live search picker locally over the article and highlights all visible matches (with a distinct active-line highlight) while `n`/`N` steps through them. `?` opens the backward find prompt (`window.find`).
+* **Reader Mode viewport sync (`gr` / `gR` / `Tab`):** Switching between the main page, HTML reader overlay, and `ratatui` text reader preserves reading position using text-anchor matching (with Markdown inline stripping and tie-breaking by scroll ratio) and a scroll-ratio fallback.
 * **URL normalization (CLI `[URL]`, `o` / `O`, `:open`, `:tabnew`):** Recognizes full URLs (`https://...`, `file://...`), `localhost` / IP / bare hosts with dots (prepends `https://` or `http://` for local), and falls back to a web search query for plain terms.
 * **Clipboard:** Page copies (`copy`/`cut` or `navigator.clipboard.writeText`) and `yy`/`yf`/`y` emit **OSC 52** so copying works seamlessly over SSH. Pasting uses terminal bracketed paste (`CSI 200 ~ ... CSI 201 ~`) forwarded via `Input.insertText`.
 * **JS dialogs & headless notices:** `alert`, `confirm`, and `prompt` render as a small centered `ratatui` modal (`Enter` accepts, `Esc` dismisses) so Chrome never hangs. Refused passkey prompts and intercepted file choosers display a non-blocking notice in the bottom bar.
