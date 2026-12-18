@@ -84,10 +84,9 @@ impl VisualCursor {
         height_css: i32,
         out: &mut Vec<u8>,
     ) {
-        let w = (3.0 * scale).round().clamp(3.0, 8.0) as u32;
-        let h = ((height_css.max(10) as f64) * scale)
-            .round()
-            .clamp(10.0, 96.0) as u32;
+        let h_css = height_css.max(10) as f64;
+        let h = (h_css * scale).round().clamp(10.0, 96.0) as u32;
+        let w = (h_css * 0.55 * scale).round().clamp(8.0, 36.0) as u32;
         let kind = SpriteKind::Caret(w, h);
         if self.uploaded != Some(kind) {
             let rgba = caret_sprite_rgba(w, h);
@@ -136,17 +135,22 @@ fn scaled_sprite_size(scale: f64) -> u32 {
     ((SPRITE_SIZE as f64) * scale).round().clamp(8.0, 128.0) as u32
 }
 
-/// High-contrast vertical bar (1px black border, bright cyan-white core) for Caret mode.
+/// Terminal-style translucent block cursor (dark outer outline, bright cyan inner frame,
+/// semi-transparent cyan fill) so the character underneath stays legible on light and dark pages.
 fn caret_sprite_rgba(w: u32, h: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
-        let border_y = y == 0 || y + 1 == h;
+        let outer_y = y == 0 || y + 1 == h;
+        let inner_y = y == 1 || y + 2 == h;
         for x in 0..w {
-            let border_x = x == 0 || x + 1 == w;
-            if border_x || border_y {
-                out.extend_from_slice(&[0, 0, 0, 255]);
+            let outer_x = x == 0 || x + 1 == w;
+            let inner_x = x == 1 || x + 2 == w;
+            if outer_x || outer_y {
+                out.extend_from_slice(&[15, 20, 28, 235]);
+            } else if inner_x || inner_y {
+                out.extend_from_slice(&[75, 230, 255, 255]);
             } else {
-                out.extend_from_slice(&[80, 235, 255, 255]);
+                out.extend_from_slice(&[75, 230, 255, 115]);
             }
         }
     }
@@ -243,7 +247,7 @@ mod tests {
         let mut out = Vec::new();
         c.encode_show_caret(8, 16, 1, 1.0, 18, &mut out);
         let s = String::from_utf8_lossy(&out);
-        assert!(s.contains("a=t,f=32,t=d,s=3,v=18,i=950000"));
+        assert!(s.contains("a=t,f=32,t=d,s=10,v=18,i=950000"));
         assert!(s.contains("a=p,i=950000,p=1,"));
 
         out.clear();
