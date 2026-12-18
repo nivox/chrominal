@@ -17,22 +17,32 @@ pub struct FrameDecoder {
 }
 
 impl FrameDecoder {
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<Result<Value, String>> {
+    pub fn push_raw(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(rel) = self.buf[self.scan_pos..].iter().position(|&b| b == 0) {
             let pos = self.scan_pos + rel;
             if pos > 0 {
-                match serde_json::from_slice::<Value>(&self.buf[..pos]) {
-                    Ok(v) => out.push(Ok(v)),
-                    Err(e) => out.push(Err(format!("CDP decode error: {e}"))),
-                }
+                let mut frame = self.buf.split_off(pos + 1);
+                std::mem::swap(&mut self.buf, &mut frame);
+                frame.pop(); // strip trailing NUL
+                out.push(frame);
+            } else {
+                self.buf.drain(..=pos);
             }
-            self.buf.drain(..=pos);
             self.scan_pos = 0;
         }
         self.scan_pos = self.buf.len();
         out
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Result<Value, String>> {
+        self.push_raw(chunk)
+            .into_iter()
+            .map(|raw| {
+                serde_json::from_slice::<Value>(&raw).map_err(|e| format!("CDP decode error: {e}"))
+            })
+            .collect()
     }
 }
 
@@ -125,8 +135,12 @@ pub unsafe fn setup_child_fds(child_read_fd: RawFd, child_write_fd: RawFd) -> io
 
 pub fn write_frame<W: Write>(writer: &mut W, msg: &Value) -> Result<(), String> {
     let bytes = encode_frame(msg)?;
+    write_raw_frame(writer, &bytes)
+}
+
+pub fn write_raw_frame<W: Write>(writer: &mut W, frame_with_nul: &[u8]) -> Result<(), String> {
     writer
-        .write_all(&bytes)
+        .write_all(frame_with_nul)
         .map_err(|e| format!("CDP write error: {e}"))?;
     writer
         .flush()

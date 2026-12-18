@@ -633,6 +633,10 @@ enum HostEvent {
         client_id: ClientId,
     },
     ChromeMsg(Value),
+    ChromeRawSessionEvent {
+        session_id: String,
+        raw_with_nul: Vec<u8>,
+    },
     ChromeClosed,
 }
 
@@ -797,6 +801,18 @@ fn handle_host_event(
             dispatch_actions(actions, chrome, writers);
             false
         }
+        HostEvent::ChromeRawSessionEvent {
+            session_id,
+            raw_with_nul,
+        } => {
+            chrome.disarm_watchdog();
+            if let Some(&client_id) = mux.session_owner.get(&session_id) {
+                if let Some(writer) = writers.get_mut(&client_id) {
+                    let _ = cdp::write_raw_frame(writer, &raw_with_nul);
+                }
+            }
+            false
+        }
         HostEvent::ChromeClosed => true,
     }
 }
@@ -820,6 +836,34 @@ fn dispatch_actions(
     }
 }
 
+fn extract_screencast_session_id(raw: &[u8]) -> Option<String> {
+    let head_len = raw.len().min(128);
+    let head = &raw[..head_len];
+    if !head
+        .windows(b"\"method\":\"Page.screencastFrame\"".len())
+        .any(|w| w == b"\"method\":\"Page.screencastFrame\"")
+    {
+        return None;
+    }
+    let needle = b"\"sessionId\":\"";
+    // Chrome puts top-level sessionId near the start or end of the JSON object;
+    // check the tail first so we never scan megabytes of base64 image data.
+    let tail_start = raw.len().saturating_sub(512);
+    for slice in [&raw[tail_start..], head] {
+        if let Some(pos) = slice.windows(needle.len()).position(|w| w == needle) {
+            let start = pos + needle.len();
+            if let Some(rel_end) = slice[start..].iter().position(|&b| b == b'"') {
+                if let Ok(sid) = std::str::from_utf8(&slice[start..start + rel_end]) {
+                    if !sid.is_empty() {
+                        return Some(sid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn spawn_chrome_reader(mut reader: fs::File, tx: mpsc::Sender<HostEvent>) {
     thread::spawn(move || {
         let mut decoder = FrameDecoder::default();
@@ -831,9 +875,24 @@ fn spawn_chrome_reader(mut reader: fs::File, tx: mpsc::Sender<HostEvent>) {
                     break;
                 }
                 Ok(n) => {
-                    for val in decoder.push(&buf[..n]).into_iter().flatten() {
-                        if tx.send(HostEvent::ChromeMsg(val)).is_err() {
-                            return;
+                    for mut raw in decoder.push_raw(&buf[..n]) {
+                        if let Some(session_id) = extract_screencast_session_id(&raw) {
+                            raw.push(0);
+                            if tx
+                                .send(HostEvent::ChromeRawSessionEvent {
+                                    session_id,
+                                    raw_with_nul: raw,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+                            if tx.send(HostEvent::ChromeMsg(val)).is_err() {
+                                return;
+                            }
                         }
                     }
                 }

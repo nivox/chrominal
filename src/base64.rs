@@ -1,77 +1,133 @@
 const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+const INVALID: u8 = 0xFF;
+const WHITESPACE: u8 = 0xFE;
+const PAD: u8 = 0xFD;
+
+const DECODE_LUT: [u8; 256] = {
+    let mut lut = [INVALID; 256];
+    let mut i = 0;
+    while i < 26 {
+        lut[(b'A' as usize) + i] = i as u8;
+        lut[(b'a' as usize) + i] = (i + 26) as u8;
+        i += 1;
+    }
+    let mut d = 0;
+    while d < 10 {
+        lut[(b'0' as usize) + d] = (d + 52) as u8;
+        d += 1;
+    }
+    lut[b'+' as usize] = 62;
+    lut[b'/' as usize] = 63;
+    lut[b'=' as usize] = PAD;
+    lut[b' ' as usize] = WHITESPACE;
+    lut[b'\n' as usize] = WHITESPACE;
+    lut[b'\r' as usize] = WHITESPACE;
+    lut[b'\t' as usize] = WHITESPACE;
+    lut[0x0C] = WHITESPACE;
+    lut
+};
+
 pub fn encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
     let (chunks, rem) = input.as_chunks::<3>();
     for chunk in chunks {
         let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(n & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
+        out.push(TABLE[(n & 0x3f) as usize]);
     }
     match rem.len() {
         1 => {
             let n = (rem[0] as u32) << 16;
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
+            out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+            out.push(b'=');
+            out.push(b'=');
         }
         2 => {
             let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-            out.push('=');
+            out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize]);
+            out.push(b'=');
         }
         _ => {}
     }
-    out
+    // Safety: `TABLE` and `b'='` are strictly ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut vals = Vec::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+
+    // Fast path: 4-byte aligned chunks with no whitespace or padding.
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = DECODE_LUT[bytes[i] as usize];
+        let b = DECODE_LUT[bytes[i + 1] as usize];
+        let c = DECODE_LUT[bytes[i + 2] as usize];
+        let d = DECODE_LUT[bytes[i + 3] as usize];
+        if (a | b | c | d) < 64 {
+            let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+            out.push(n as u8);
+            i += 4;
+        } else {
+            break;
+        }
+    }
+
+    if i == bytes.len() {
+        return Ok(out);
+    }
+
+    // Slow path for tail, padding, or inputs containing whitespace.
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
     let mut padding = 0usize;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
+    for &raw in &bytes[i..] {
+        let v = DECODE_LUT[raw as usize];
+        if v == WHITESPACE {
             continue;
         }
-        if b == b'=' {
+        if v == PAD {
             padding += 1;
-            vals.push(0u8);
-            continue;
+            quad[qlen] = 0;
+            qlen += 1;
+        } else if v < 64 {
+            if padding > 0 {
+                return Err("unexpected data after base64 padding".to_string());
+            }
+            quad[qlen] = v;
+            qlen += 1;
+        } else {
+            return Err(format!("invalid base64 byte: 0x{raw:02x}"));
         }
-        if padding > 0 {
-            return Err("unexpected data after base64 padding".to_string());
+        if qlen == 4 {
+            if padding > 2 {
+                return Err("invalid base64 length or padding".to_string());
+            }
+            let n = ((quad[0] as u32) << 18)
+                | ((quad[1] as u32) << 12)
+                | ((quad[2] as u32) << 6)
+                | (quad[3] as u32);
+            out.push((n >> 16) as u8);
+            if padding < 2 {
+                out.push((n >> 8) as u8);
+            }
+            if padding < 1 {
+                out.push(n as u8);
+            }
+            qlen = 0;
         }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
-        };
-        vals.push(v);
     }
-    if vals.len() % 4 != 0 || padding > 2 {
+
+    if qlen != 0 || padding > 2 {
         return Err("invalid base64 length or padding".to_string());
-    }
-    let mut out = Vec::with_capacity(vals.len() / 4 * 3);
-    for (idx, chunk) in vals.as_chunks::<4>().0.iter().enumerate() {
-        let n = ((chunk[0] as u32) << 18)
-            | ((chunk[1] as u32) << 12)
-            | ((chunk[2] as u32) << 6)
-            | (chunk[3] as u32);
-        let is_last = (idx + 1) * 4 == vals.len();
-        out.push(((n >> 16) & 0xff) as u8);
-        if !(is_last && padding >= 2) {
-            out.push(((n >> 8) & 0xff) as u8);
-        }
-        if !(is_last && padding >= 1) {
-            out.push((n & 0xff) as u8);
-        }
     }
     Ok(out)
 }
