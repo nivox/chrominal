@@ -105,6 +105,7 @@ pub fn render_bottom_bar(frame: &mut Frame, area: Rect, info: &BottomBarInfo<'_>
         Mode::Visual => (" VISUAL ", Color::Rgb(165, 65, 195)),
         Mode::Caret => (" CARET ", Color::Rgb(45, 175, 195)),
         Mode::Hints => (" HINTS ", Color::Rgb(210, 165, 35)),
+        Mode::Jump => (" JUMP ", Color::Rgb(220, 125, 40)),
         Mode::Insert => (" INSERT ", Color::Rgb(45, 160, 85)),
         Mode::Browser => (" BROWSER ", Color::Rgb(200, 55, 65)),
     };

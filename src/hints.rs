@@ -221,6 +221,167 @@ pub fn parse_links_json(raw: &str) -> Vec<LinkEntry> {
         .collect()
 }
 
+pub fn text_jump_query_js(query: &str) -> String {
+    let escaped = serde_json::to_string(&query.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"
+(() => {{
+  const q = {escaped};
+  if (!q || q.length < 1) return JSON.stringify({{ items: [], scrollX: 0, scrollY: 0 }});
+  const vw = window.innerWidth || 800;
+  const vh = window.innerHeight || 600;
+  const items = [];
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {{
+    const text = node.nodeValue;
+    if (!text || text.length < q.length) continue;
+    const parent = node.parentElement;
+    if (!parent) continue;
+    const tag = parent.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+    const style = window.getComputedStyle(parent);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+    const lower = text.toLowerCase();
+    let pos = 0;
+    while ((pos = lower.indexOf(q, pos)) !== -1) {{
+      const range = document.createRange();
+      range.setStart(node, pos);
+      range.setEnd(node, pos + q.length);
+      const rects = range.getClientRects();
+      if (rects.length > 0) {{
+        const r = rects[0];
+        if (r.width >= 2 && r.height >= 2 && r.left >= 0 && r.top >= 0 && r.left < vw && r.top < vh) {{
+          const rx = Math.round(r.left + Math.min(r.width / 2, 6));
+          const ry = Math.round(r.top + r.height / 2);
+          if (!items.some((p) => Math.abs(p.x - rx) <= 6 && Math.abs(p.y - ry) <= 6)) {{
+            const inMain = !!(parent.closest && parent.closest('main,article,[role="main"]'));
+            const wordStart = pos === 0 || /\s/.test(lower[pos - 1]);
+            const priority = (inMain ? 100 : 0) + (wordStart ? 30 : 0);
+            items.push({{
+              x: rx,
+              y: ry,
+              left: Math.round(r.left),
+              top: Math.round(r.top),
+              editable: false,
+              href: '',
+              priority
+            }});
+            if (items.length >= 160) break;
+          }}
+        }}
+      }}
+      pos += q.length;
+    }}
+    if (items.length >= 160) break;
+  }}
+  return JSON.stringify({{ items, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) }});
+}})()
+"#
+    )
+}
+
+pub const OUTLINE_QUERY_JS: &str = r#"
+(() => {
+  /* __chrominal_outline */
+  const selector = 'h1,h2,h3,h4,main,nav,aside,[role="main"],[role="navigation"],[role="search"],[role="complementary"]';
+  const els = [];
+  const items = [];
+  for (const el of document.querySelectorAll(selector)) {
+    if (el.closest && el.closest('[aria-hidden="true"]')) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    const tag = (el.tagName || '').toUpperCase();
+    const isHeading = tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'H4';
+    let title = '';
+    let subtitle = '';
+    if (isHeading) {
+      const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
+      const indent = '  '.repeat(parseInt(tag[1], 10) - 1);
+      title = `${indent}${tag}  ${txt}`.slice(0, 120);
+      subtitle = el.id ? `#${el.id}` : tag;
+    } else {
+      const role = (el.getAttribute('role') || tag.toLowerCase()).toLowerCase();
+      const label = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      title = label ? `[${role}] ${label}` : `[${role}]`;
+      subtitle = 'landmark';
+    }
+    const idx = els.length;
+    els.push(el);
+    items.push({ idx, title, subtitle });
+    if (items.length >= 250) break;
+  }
+  window.__chrominal_outline = els;
+  return JSON.stringify(items);
+})()
+"#;
+
+#[derive(Debug, Clone)]
+pub struct OutlineEntry {
+    pub idx: usize,
+    pub title: String,
+    pub subtitle: String,
+}
+
+pub fn parse_outline_json(raw: &str) -> Vec<OutlineEntry> {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            let idx = v.get("idx")?.as_u64()? as usize;
+            let title = v.get("title")?.as_str()?.to_string();
+            let subtitle = v
+                .get("subtitle")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(OutlineEntry {
+                idx,
+                title,
+                subtitle,
+            })
+        })
+        .collect()
+}
+
+pub fn jump_heading_js(backward: bool) -> String {
+    let dir = if backward { "true" } else { "false" };
+    format!(
+        r#"
+(() => {{
+  const backward = {dir};
+  const sy = window.scrollY;
+  const ys = [];
+  for (const el of document.querySelectorAll('h1,h2,h3,h4')) {{
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    ys.push(Math.round(r.top + sy));
+  }}
+  ys.sort((a, b) => a - b);
+  let target = null;
+  if (backward) {{
+    for (let i = ys.length - 1; i >= 0; i--) {{
+      if (ys[i] < sy - 24) {{ target = ys[i]; break; }}
+    }}
+  }} else {{
+    for (let i = 0; i < ys.length; i++) {{
+      if (ys[i] > sy + 24) {{ target = ys[i]; break; }}
+    }}
+  }}
+  if (target !== null) {{
+    window.scrollTo({{ top: Math.max(0, target - 16), behavior: 'instant' }});
+  }}
+}})()
+"#
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct HintTarget {
     pub label: String,

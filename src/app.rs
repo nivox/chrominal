@@ -412,11 +412,26 @@ fn decode_request(req: DecodeRequest) -> Option<DecodedFrame> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpDest {
+    Caret { extend_selection: bool },
+    Visual,
+}
+
+struct JumpSession {
+    dest: JumpDest,
+    return_mode: Mode,
+    query: String,
+    hints: Option<HintSession>,
+}
+
 enum EvalKind {
     Title,
     Hints { new_tab: bool, yank: bool },
     FocusInput,
     LinkPicker,
+    OutlinePicker,
+    TextJump,
     SnapCursor,
     CaretRect,
     YankUnderCursor,
@@ -429,6 +444,7 @@ struct AppState {
     keymap: NormalKeymap,
     tabs: TabManager,
     hints: Option<HintSession>,
+    jump: Option<JumpSession>,
     cursor: VisualCursor,
     show_top_bar: bool,
     spinner_tick: usize,
@@ -469,6 +485,7 @@ impl AppState {
             keymap: NormalKeymap::default(),
             tabs: TabManager::new(),
             hints: None,
+            jump: None,
             cursor: VisualCursor::new(),
             show_top_bar,
             spinner_tick: 0,
@@ -668,7 +685,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                                 &mut extra_out,
                             );
                         } else if matches!(state.overlay, Overlay::None)
-                            && !matches!(state.mode, Mode::Visual | Mode::Caret | Mode::Hints)
+                            && !matches!(
+                                state.mode,
+                                Mode::Visual | Mode::Caret | Mode::Hints | Mode::Jump
+                            )
                         {
                             match m.kind {
                                 MouseKind::Move(buttons) => {
@@ -1304,6 +1324,53 @@ fn handle_cdp_message(
                             state.ui_dirty = true;
                         }
                     }
+                    EvalKind::OutlinePicker => {
+                        let outline = hints::parse_outline_json(val_str);
+                        if outline.is_empty() {
+                            state.set_notice("No headings or landmarks found");
+                        } else {
+                            let items: Vec<PickerItem<PickerPayload>> = outline
+                                .into_iter()
+                                .map(|o| PickerItem {
+                                    id: PickerPayload::Outline { idx: o.idx },
+                                    title: o.title,
+                                    subtitle: o.subtitle,
+                                    active_marker: false,
+                                    thumbnail: None,
+                                })
+                                .collect();
+                            state.overlay = Overlay::Picker(PickerState::new("Outline", items));
+                            state.ui_dirty = true;
+                        }
+                    }
+                    EvalKind::TextJump => {
+                        let (cw, ch) = term_size.cell_px();
+                        let grid = hints::GridMetrics {
+                            cell_w: cw,
+                            cell_h: ch,
+                            row_offset: state.row_offset(),
+                            cols: term_size.cols,
+                            rows: term_size.rows,
+                            scale: effective_scale(scale, state.zoom_pct),
+                        };
+                        if let Some(sess) = HintSession::from_json(val_str, false, false, grid) {
+                            if sess.targets.len() == 1 {
+                                let t = sess.targets[0].clone();
+                                if let Some(js) = state.jump.take() {
+                                    complete_text_jump(
+                                        state, js.dest, t.x, t.y, chrome, term_size, scale,
+                                        extra_out,
+                                    );
+                                }
+                            } else if let Some(ref mut js) = state.jump {
+                                js.hints = Some(sess);
+                                state.ui_dirty = true;
+                            }
+                        } else if let Some(js) = state.jump.take() {
+                            state.mode = js.return_mode;
+                            state.set_notice(format!("No matches for '{}'", js.query));
+                        }
+                    }
                     EvalKind::SnapCursor => {
                         if let Ok(v) = serde_json::from_str::<Value>(val_str) {
                             if let (Some(x), Some(y)) = (
@@ -1903,6 +1970,9 @@ fn handle_key(
         Mode::Hints => {
             handle_hints_key(state, key, chrome, extra_out);
         }
+        Mode::Jump => {
+            handle_jump_key(state, key, chrome, term_size, scale, extra_out);
+        }
         Mode::Visual => {
             handle_visual_key(state, key, chrome, term_size, scale, extra_out);
         }
@@ -1918,6 +1988,187 @@ fn handle_key(
                 state, action, chrome, term_size, scale, wt, layers, extra_out,
             );
         }
+    }
+}
+
+fn handle_jump_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeClient,
+    term_size: TermSize,
+    scale: f64,
+    extra_out: &mut Vec<u8>,
+) {
+    state.ui_dirty = true;
+    if key.code == KeyCode::Esc {
+        if let Some(js) = state.jump.take() {
+            state.mode = js.return_mode;
+        } else {
+            state.mode = Mode::Normal;
+        }
+        return;
+    }
+
+    let in_hints = state.jump.as_ref().is_some_and(|js| js.hints.is_some());
+
+    if in_hints {
+        match key.code {
+            KeyCode::Backspace => {
+                if let Some(ref mut js) = state.jump {
+                    if let Some(ref mut hs) = js.hints {
+                        if hs.typed.is_empty() {
+                            js.hints = None;
+                            js.query.pop();
+                        } else {
+                            hs.backspace();
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
+                let picked = state
+                    .jump
+                    .as_mut()
+                    .and_then(|js| js.hints.as_mut())
+                    .and_then(|hs| hs.push_char(ch));
+                if let Some(target) = picked {
+                    if let Some(js) = state.jump.take() {
+                        complete_text_jump(
+                            state, js.dest, target.x, target.y, chrome, term_size, scale, extra_out,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Backspace => {
+            if let Some(ref mut js) = state.jump {
+                js.query.pop();
+            }
+        }
+        KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
+            let ready_query = if let Some(ref mut js) = state.jump {
+                js.query.push(ch);
+                if js.query.chars().count() >= 2 {
+                    Some(js.query.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(q) = ready_query {
+                if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                    let expr = hints::text_jump_query_js(&q);
+                    if let Ok(eid) = chrome.send(
+                        "Runtime.evaluate",
+                        json!({ "expression": expr, "returnByValue": true }),
+                        Some(&sid),
+                    ) {
+                        state.pending_evals.insert(eid, EvalKind::TextJump);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_text_jump(
+    state: &mut AppState,
+    dest: JumpDest,
+    x: i32,
+    y: i32,
+    chrome: &mut ChromeClient,
+    term_size: TermSize,
+    scale: f64,
+    extra_out: &mut Vec<u8>,
+) {
+    state.cursor.x = x;
+    state.cursor.y = y;
+    match dest {
+        JumpDest::Visual => {
+            state.mode = Mode::Visual;
+            state.cursor.anchor = None;
+            state.caret_selecting = false;
+            let (cw, ch) = term_size.cell_px();
+            state.cursor.encode_show(
+                cw,
+                ch,
+                state.row_offset(),
+                effective_scale(scale, state.zoom_pct),
+                extra_out,
+            );
+        }
+        JumpDest::Caret { extend_selection } => {
+            state.mode = Mode::Caret;
+            state.cursor.anchor = None;
+            state.caret_count = None;
+            if extend_selection {
+                extend_caret_to(state, chrome, x, y);
+            } else {
+                state.caret_selecting = false;
+                snap_caret_at(state, chrome, x, y);
+            }
+        }
+    }
+    state.ui_dirty = true;
+}
+
+fn extend_caret_to(state: &mut AppState, chrome: &mut ChromeClient, x: i32, y: i32) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    let expr = format!(
+        "(() => {{ \
+            let r = null; \
+            if (document.caretRangeFromPoint) r = document.caretRangeFromPoint({x}, {y}); \
+            else if (document.caretPositionFromPoint) {{ \
+                const p = document.caretPositionFromPoint({x}, {y}); \
+                if (p) {{ r = document.createRange(); r.setStart(p.offsetNode, p.offset); r.collapse(true); }} \
+            }} \
+            const sel = window.getSelection(); \
+            if (!r || !sel) return ''; \
+            if (sel.rangeCount > 0 && sel.extend) sel.extend(r.startContainer, r.startOffset); \
+            else {{ sel.removeAllRanges(); sel.addRange(r); }} \
+            const b = r.getBoundingClientRect(); \
+            return JSON.stringify({{ x: Math.round(b.left || {x}), y: Math.round(b.top || {y}), h: Math.round(b.height || 18) }}); \
+        }})()"
+    );
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+        Some(&sid),
+    ) {
+        state.pending_evals.insert(eid, EvalKind::CaretRect);
+    }
+}
+
+fn snap_caret_to_active_selection(state: &mut AppState, chrome: &mut ChromeClient) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    let expr = "(() => { \
+        const sel = window.getSelection(); \
+        if (!sel || sel.rangeCount === 0) return ''; \
+        const r = sel.getRangeAt(0).cloneRange(); \
+        r.collapse(true); \
+        sel.removeAllRanges(); sel.addRange(r); \
+        let b = r.getBoundingClientRect(); \
+        if ((!b || (b.width === 0 && b.height === 0)) && r.getClientRects().length > 0) b = r.getClientRects()[0]; \
+        return b ? JSON.stringify({ x: Math.round(b.left), y: Math.round(b.top), h: Math.round(b.height || 18) }) : ''; \
+    })()";
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+        Some(&sid),
+    ) {
+        state.pending_evals.insert(eid, EvalKind::CaretRect);
     }
 }
 
@@ -1994,6 +2245,16 @@ fn handle_visual_key(
             }
             state.cursor.encode_hide(extra_out);
             state.mode = Mode::Normal;
+            return;
+        }
+        (KeyCode::Char('f'), false) => {
+            state.jump = Some(JumpSession {
+                dest: JumpDest::Visual,
+                return_mode: Mode::Visual,
+                query: String::new(),
+                hints: None,
+            });
+            state.mode = Mode::Jump;
             return;
         }
         (KeyCode::Char('h'), false) => {
@@ -2223,6 +2484,17 @@ fn handle_caret_key(
             }
             state.cursor.encode_hide(extra_out);
             state.mode = Mode::Normal;
+        }
+        (KeyCode::Char('f'), false) => {
+            state.jump = Some(JumpSession {
+                dest: JumpDest::Caret {
+                    extend_selection: state.caret_selecting,
+                },
+                return_mode: Mode::Caret,
+                query: String::new(),
+                hints: None,
+            });
+            state.mode = Mode::Jump;
         }
         (KeyCode::Char('v'), false) => {
             state.caret_selecting = false;
@@ -2465,6 +2737,18 @@ fn handle_picker_key(
                     if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
                         let expr = format!(
                             "(() => {{ const el = (window.__chrominal_links || [])[{idx}]; if (!el) return; el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); el.click(); }})()"
+                        );
+                        let _ = chrome.send(
+                            "Runtime.evaluate",
+                            json!({ "expression": expr }),
+                            Some(&sid),
+                        );
+                    }
+                }
+                Some(PickerPayload::Outline { idx }) => {
+                    if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                        let expr = format!(
+                            "(() => {{ const el = (window.__chrominal_outline || [])[{idx}]; if (!el) return; el.scrollIntoView({{ block: 'start', inline: 'nearest', behavior: 'instant' }}); }})()"
                         );
                         let _ = chrome.send(
                             "Runtime.evaluate",
@@ -2890,6 +3174,45 @@ fn dispatch_action(
                 }
             }
         }
+        Action::OpenOutlinePicker => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": hints::OUTLINE_QUERY_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::OutlinePicker);
+                }
+            }
+        }
+        Action::JumpHeading { backward } => {
+            if let Some(ref s) = sid {
+                let expr = hints::jump_heading_js(backward);
+                let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(s));
+            }
+        }
+        Action::JumpToCaret => {
+            state.jump = Some(JumpSession {
+                dest: JumpDest::Caret {
+                    extend_selection: false,
+                },
+                return_mode: Mode::Normal,
+                query: String::new(),
+                hints: None,
+            });
+            state.mode = Mode::Jump;
+            state.ui_dirty = true;
+        }
+        Action::JumpToVisual => {
+            state.jump = Some(JumpSession {
+                dest: JumpDest::Visual,
+                return_mode: Mode::Normal,
+                query: String::new(),
+                hints: None,
+            });
+            state.mode = Mode::Jump;
+            state.ui_dirty = true;
+        }
         Action::EnterVisual => {
             seed_cursor_from_mouse(state, term_size, scale);
             state.mode = Mode::Visual;
@@ -2911,7 +3234,11 @@ fn dispatch_action(
             state.cursor.anchor = None;
             state.caret_selecting = false;
             state.caret_count = None;
-            snap_caret_at(state, chrome, state.cursor.x, state.cursor.y);
+            if state.has_selection {
+                snap_caret_to_active_selection(state, chrome);
+            } else {
+                snap_caret_at(state, chrome, state.cursor.x, state.cursor.y);
+            }
             state.ui_dirty = true;
         }
         Action::ZoomIn => {
@@ -3113,7 +3440,19 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
     } else {
         format!("{}%", state.scroll_pct)
     };
-    let pending = state.keymap.pending_display();
+    let pending = if state.mode == Mode::Jump {
+        if let Some(ref js) = state.jump {
+            if let Some(ref hs) = js.hints {
+                format!("jump '{}' [{}]", js.query, hs.typed.to_ascii_uppercase())
+            } else {
+                format!("jump (2 chars): {}_", js.query)
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        state.keymap.pending_display()
+    };
 
     let _ = terminal.draw(|frame| {
         let area = frame.area();
@@ -3155,6 +3494,8 @@ fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &AppState) {
         );
 
         if let Some(ref hs) = state.hints {
+            hints::render_hints(frame, area, hs);
+        } else if let Some(hs) = state.jump.as_ref().and_then(|j| j.hints.as_ref()) {
             hints::render_hints(frame, area, hs);
         }
 

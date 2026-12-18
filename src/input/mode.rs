@@ -12,12 +12,14 @@ pub enum Mode {
     Visual,
     Caret,
     Hints,
+    Jump,
 }
 
 #[derive(Debug, Clone)]
 pub enum PickerPayload {
     Tab(String),
     Link { idx: usize, href: String },
+    Outline { idx: usize },
 }
 
 pub enum Overlay {

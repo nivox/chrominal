@@ -30,6 +30,10 @@ pub enum Action {
     StartHints { new_tab: bool, yank: bool },
     FocusInput,
     OpenLinkPicker,
+    OpenOutlinePicker,
+    JumpHeading { backward: bool },
+    JumpToCaret,
+    JumpToVisual,
     EnterVisual,
     EnterCaret,
     ZoomIn,
@@ -122,6 +126,9 @@ impl NormalKeymap {
                 ('g', 'T') => Action::PrevTab,
                 ('g', 'i') => Action::FocusInput,
                 ('g', 'l') => Action::OpenLinkPicker,
+                ('g', 'O') => Action::OpenOutlinePicker,
+                (']', 'h') => Action::JumpHeading { backward: false },
+                ('[', 'h') => Action::JumpHeading { backward: true },
                 ('y', 'y') => Action::YankUrl,
                 ('y', 'f') => Action::StartHints {
                     new_tab: false,
@@ -132,7 +139,7 @@ impl NormalKeymap {
         }
 
         match ch {
-            'g' | 'y' => {
+            'g' | 'y' | '[' | ']' => {
                 self.pending = Some(ch);
                 if count > 1 {
                     self.count = Some(count as u32);
@@ -175,7 +182,9 @@ impl NormalKeymap {
             'P' => Action::OpenClipboard { new_tab: true },
             'i' => Action::EnterInsert,
             'v' => Action::EnterVisual,
+            'V' => Action::JumpToVisual,
             'c' => Action::EnterCaret,
+            'C' => Action::JumpToCaret,
             'f' => Action::StartHints {
                 new_tab: false,
                 yank: false,
