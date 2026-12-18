@@ -242,27 +242,35 @@ impl ScreencastController {
         }
     }
 
-    fn every_nth_frame(&self) -> u8 {
+    fn every_nth_for_tier(&self, tier: usize) -> u8 {
         match self.render_scale {
             RenderScale::Fixed(_) => 1,
-            RenderScale::Auto => RENDER_TIER_EVERY_NTH.get(self.tier).copied().unwrap_or(1),
+            RenderScale::Auto => RENDER_TIER_EVERY_NTH.get(tier).copied().unwrap_or(1),
         }
     }
 
-    fn render_dpr(&self, layout_scale: f64, zoom_pct: u16) -> f64 {
+    fn every_nth_frame(&self) -> u8 {
+        self.every_nth_for_tier(self.tier)
+    }
+
+    fn render_dpr_for_tier(&self, tier: usize, layout_scale: f64, zoom_pct: u16) -> f64 {
         let eff_layout = effective_scale(layout_scale, zoom_pct);
         match self.render_scale {
             RenderScale::Fixed(fixed) => {
                 (fixed * (zoom_pct as f64 / 100.0)).clamp(0.25, eff_layout.max(fixed))
             }
             RenderScale::Auto => {
-                let ratio = RENDER_TIER_RATIOS.get(self.tier).copied().unwrap_or(1.0);
+                let ratio = RENDER_TIER_RATIOS.get(tier).copied().unwrap_or(1.0);
                 // Never drop below 1.0 DPR automatically: sub-1x rendering makes text
                 // blurry on 1x displays; only manual --render-scale can go below 1.0.
                 let floor = eff_layout.min(1.0);
                 (eff_layout * ratio).clamp(floor, eff_layout)
             }
         }
+    }
+
+    fn render_dpr(&self, layout_scale: f64, zoom_pct: u16) -> f64 {
+        self.render_dpr_for_tier(self.tier, layout_scale, zoom_pct)
     }
 
     fn ack_pacing(
@@ -296,6 +304,45 @@ impl ScreencastController {
         (target_interval, Duration::from_millis(cooldown_ms as u64))
     }
 
+    fn step_tier(
+        &mut self,
+        dir: isize,
+        layout_scale: f64,
+        zoom_pct: u16,
+        now: Instant,
+    ) -> Option<ScreencastAction> {
+        let old_dpr = self.render_dpr(layout_scale, zoom_pct);
+        let old_nth = self.every_nth_frame();
+        let max_tier = RENDER_TIER_RATIOS.len() - 1;
+        let mut candidate = self.tier;
+        loop {
+            let next = if dir > 0 {
+                if candidate >= max_tier {
+                    return None;
+                }
+                candidate + 1
+            } else {
+                if candidate == 0 {
+                    return None;
+                }
+                candidate - 1
+            };
+            candidate = next;
+            let new_dpr = self.render_dpr_for_tier(candidate, layout_scale, zoom_pct);
+            let new_nth = self.every_nth_for_tier(candidate);
+            let dpr_changed = (new_dpr - old_dpr).abs() > 1e-6;
+            if dpr_changed || new_nth != old_nth {
+                self.tier = candidate;
+                self.last_tier_change = Some(now);
+                return Some(if dpr_changed {
+                    ScreencastAction::UpdateMetricsAndScreencast
+                } else {
+                    ScreencastAction::RestartScreencast
+                });
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn on_frame(
         &mut self,
@@ -305,6 +352,8 @@ impl ScreencastController {
         is_noop: bool,
         changed_px: usize,
         force_whole: bool,
+        layout_scale: f64,
+        zoom_pct: u16,
         now: Instant,
     ) -> Option<ScreencastAction> {
         if now.saturating_duration_since(self.last_frame_at) > Duration::from_secs(2) {
@@ -365,16 +414,13 @@ impl ScreencastController {
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500));
             let is_overloaded = client_ms >= 30.0 || self.cdp_rtt_ms_ewma >= 80.0;
             let is_very_fast = client_ms <= 12.0 && self.cdp_rtt_ms_ewma <= 30.0;
-            let max_tier = RENDER_TIER_RATIOS.len() - 1;
 
             if format_settled && tier_cooldown_ok && is_overloaded {
                 self.slow_streak = self.slow_streak.saturating_add(1);
                 self.fast_streak = 0;
-                if self.slow_streak >= 3 && self.tier < max_tier {
-                    self.tier += 1;
+                if self.slow_streak >= 3 {
                     self.slow_streak = 0;
-                    self.last_tier_change = Some(now);
-                    return Some(ScreencastAction::UpdateMetricsAndScreencast);
+                    return self.step_tier(1, layout_scale, zoom_pct, now);
                 }
             } else if is_very_fast && self.tier > 0 {
                 self.fast_streak = self.fast_streak.saturating_add(1);
@@ -383,10 +429,8 @@ impl ScreencastController {
                     .last_tier_change
                     .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5));
                 if self.fast_streak >= 5 && upgrade_cooldown_ok {
-                    self.tier -= 1;
                     self.fast_streak = 0;
-                    self.last_tier_change = Some(now);
-                    return Some(ScreencastAction::UpdateMetricsAndScreencast);
+                    return self.step_tier(-1, layout_scale, zoom_pct, now);
                 }
             } else {
                 self.slow_streak = 0;
@@ -1210,6 +1254,8 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         mode == "noop",
                         changed_px,
                         effective_force_whole,
+                        layout_scale,
+                        state.zoom_pct,
                         now,
                     ) {
                         if let Some(sid) = state.tabs.active_session_id() {
@@ -5052,14 +5098,17 @@ mod tests {
         // Tiny fast deltas in Png mode never trigger burst downgrade.
         for i in 0..6 {
             let now = t0 + Duration::from_millis(i * 40);
-            assert_eq!(sc.on_frame(50_000, 5.0, 2.0, false, 500, false, now), None);
+            assert_eq!(
+                sc.on_frame(50_000, 5.0, 2.0, false, 500, false, 2.0, 100, now),
+                None
+            );
         }
         assert_eq!(sc.active, ActiveFormat::Png);
 
         // One or two heavy frames do not switch yet.
         let t1 = t0 + Duration::from_millis(300);
         assert_eq!(
-            sc.on_frame(600_000, 10.0, 4.0, false, 100_000, false, t1),
+            sc.on_frame(600_000, 10.0, 4.0, false, 100_000, false, 2.0, 100, t1),
             None
         );
         assert_eq!(
@@ -5070,6 +5119,8 @@ mod tests {
                 false,
                 100_000,
                 false,
+                2.0,
+                100,
                 t1 + Duration::from_millis(40)
             ),
             None
@@ -5079,7 +5130,7 @@ mod tests {
         // Third consecutive heavy frame switches to Jpeg.
         let t_down = t1 + Duration::from_millis(80);
         assert_eq!(
-            sc.on_frame(600_000, 10.0, 4.0, false, 100_000, false, t_down),
+            sc.on_frame(600_000, 10.0, 4.0, false, 100_000, false, 2.0, 100, t_down),
             Some(ScreencastAction::RestartScreencast)
         );
         assert_eq!(sc.active, ActiveFormat::Jpeg);
@@ -5093,7 +5144,7 @@ mod tests {
         // Active small animation blocks idle upgrade back to Png (prevents N100 PNG trap).
         let t_anim = t_down + Duration::from_secs(2);
         assert_eq!(
-            sc.on_frame(60_000, 4.0, 2.0, false, 500, false, t_anim),
+            sc.on_frame(60_000, 4.0, 2.0, false, 500, false, 2.0, 100, t_anim),
             None
         );
         assert_eq!(
@@ -5111,7 +5162,7 @@ mod tests {
         // Small animation with heavy PNGs still downgrades to Jpeg (fixes N100 PNG trap).
         let t_png = t_anim + Duration::from_secs(1);
         assert_eq!(
-            sc.on_frame(2_800_000, 45.0, 5.0, false, 500, false, t_png),
+            sc.on_frame(2_800_000, 45.0, 5.0, false, 500, false, 2.0, 100, t_png),
             None
         );
         assert_eq!(
@@ -5122,6 +5173,8 @@ mod tests {
                 false,
                 500,
                 false,
+                2.0,
+                100,
                 t_png + Duration::from_millis(100)
             ),
             None
@@ -5134,6 +5187,8 @@ mod tests {
                 false,
                 500,
                 false,
+                2.0,
+                100,
                 t_png + Duration::from_millis(200)
             ),
             Some(ScreencastAction::RestartScreencast)
@@ -5152,6 +5207,8 @@ mod tests {
                     false,
                     100_000,
                     false,
+                    2.0,
+                    100,
                     t0 + Duration::from_millis(i * 100)
                 ),
                 None
@@ -5163,7 +5220,7 @@ mod tests {
         let mut decay =
             ScreencastController::new(ScreencastFormat::Auto, 75, RenderScale::Auto, 30);
         assert_eq!(
-            decay.on_frame(600_000, 10.0, 4.0, false, 100_000, false, t0),
+            decay.on_frame(600_000, 10.0, 4.0, false, 100_000, false, 2.0, 100, t0),
             None
         );
         assert_eq!(
@@ -5174,6 +5231,8 @@ mod tests {
                 false,
                 100_000,
                 false,
+                2.0,
+                100,
                 t0 + Duration::from_millis(50)
             ),
             None
@@ -5186,6 +5245,8 @@ mod tests {
                 false,
                 100_000,
                 false,
+                2.0,
+                100,
                 t0 + Duration::from_secs(4)
             ),
             None
@@ -5209,7 +5270,7 @@ mod tests {
             sc.on_ack_sent(ack_t);
             sc.on_cdp_frame_arrived(frame_t);
             assert_eq!(
-                sc.on_frame(100_000, 6.0, 2.0, false, 50_000, false, frame_t),
+                sc.on_frame(100_000, 6.0, 2.0, false, 50_000, false, 2.0, 100, frame_t),
                 None
             );
         }
@@ -5226,6 +5287,8 @@ mod tests {
                     false,
                     50_000,
                     false,
+                    2.0,
+                    100,
                     t_slow + Duration::from_millis(i * 100)
                 ),
                 None
@@ -5239,6 +5302,8 @@ mod tests {
                 false,
                 50_000,
                 false,
+                2.0,
+                100,
                 t_slow + Duration::from_millis(200)
             ),
             Some(ScreencastAction::UpdateMetricsAndScreencast)
@@ -5259,6 +5324,8 @@ mod tests {
                     false,
                     50_000,
                     false,
+                    2.0,
+                    100,
                     t1 + Duration::from_millis(i * 100)
                 ),
                 None
@@ -5272,6 +5339,8 @@ mod tests {
                 false,
                 50_000,
                 false,
+                2.0,
+                100,
                 t1 + Duration::from_millis(200)
             ),
             Some(ScreencastAction::UpdateMetricsAndScreencast)
@@ -5280,6 +5349,44 @@ mod tests {
         assert!((sc.render_dpr(2.0, 100) - 1.0).abs() < 1e-6);
         assert!((sc.render_dpr(1.0, 100) - 1.0).abs() < 1e-6);
         assert_eq!(sc.every_nth_frame(), 2);
+
+        // On a 1x display, stepping down skips no-op tier 1 straight to tier 2 (everyNthFrame=2)
+        // and restarts screencast without redundant setDeviceMetricsOverride.
+        let mut sc_1x =
+            ScreencastController::new(ScreencastFormat::Jpeg, 85, RenderScale::Auto, 30);
+        for i in 0..2 {
+            assert_eq!(
+                sc_1x.on_frame(
+                    300_000,
+                    28.0,
+                    10.0,
+                    false,
+                    50_000,
+                    false,
+                    1.0,
+                    100,
+                    t0 + Duration::from_millis(i * 100)
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            sc_1x.on_frame(
+                300_000,
+                28.0,
+                10.0,
+                false,
+                50_000,
+                false,
+                1.0,
+                100,
+                t0 + Duration::from_millis(200)
+            ),
+            Some(ScreencastAction::RestartScreencast)
+        );
+        assert_eq!(sc_1x.tier, 2);
+        assert_eq!(sc_1x.every_nth_frame(), 2);
+        assert!((sc_1x.render_dpr(1.0, 100) - 1.0).abs() < 1e-6);
 
         // Duty-cycle cooldown kicks in after slow frames, and overlay throttles ACKs.
         let (interval_active, cooldown_slow) = sc.ack_pacing(true, false, t1, t1, t1);
