@@ -170,13 +170,12 @@ pub const LINKS_QUERY_JS: &str = r#"
     if (style.visibility === 'hidden' || style.display === 'none') continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
-    const name = (
-      el.getAttribute('aria-label')
-      || el.innerText
-      || el.getAttribute('title')
-      || (el.querySelector && el.querySelector('img[alt]') ? el.querySelector('img[alt]').getAttribute('alt') : '')
-      || ''
-    ).replace(/\s+/g, ' ').trim();
+    const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const imgAlt = (el.querySelector && el.querySelector('img[alt]') ? el.querySelector('img[alt]').getAttribute('alt') : '').replace(/\s+/g, ' ').trim();
+    const titleAttr = (el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+    const inner = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    const name = inner || aria || titleAttr || imgAlt;
+    const alt = [aria, imgAlt, titleAttr].find((s) => s && s !== name) || '';
     const href = el.href || '';
     if (!name && !href) continue;
     const title = (name || href).slice(0, 120);
@@ -187,7 +186,7 @@ pub const LINKS_QUERY_JS: &str = r#"
     const inMain = !inChrome && !!(el.closest && el.closest('main,article,[role="main"]'));
     const idx = els.length;
     els.push(el);
-    items.push({ idx, title, href, inMain });
+    items.push({ idx, title, href, alt, inMain });
     if (items.length >= 400) break;
   }
   window.__chrominal_links = els;
@@ -201,6 +200,7 @@ pub struct LinkEntry {
     pub idx: usize,
     pub title: String,
     pub href: String,
+    pub alt: String,
 }
 
 pub fn parse_links_json(raw: &str) -> Vec<LinkEntry> {
@@ -216,7 +216,17 @@ pub fn parse_links_json(raw: &str) -> Vec<LinkEntry> {
                 .and_then(|s| s.as_str())
                 .unwrap_or("")
                 .to_string();
-            Some(LinkEntry { idx, title, href })
+            let alt = v
+                .get("alt")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(LinkEntry {
+                idx,
+                title,
+                href,
+                alt,
+            })
         })
         .collect()
 }
@@ -252,7 +262,7 @@ pub fn text_jump_query_js(query: &str) -> String {
       if (rects.length > 0) {{
         const r = rects[0];
         if (r.width >= 2 && r.height >= 2 && r.left >= 0 && r.top >= 0 && r.left < vw && r.top < vh) {{
-          const rx = Math.round(r.left + Math.min(r.width / 2, 6));
+          const rx = Math.round(r.left + Math.min(r.width / 2, 4));
           const ry = Math.round(r.top + r.height / 2);
           if (!items.some((p) => Math.abs(p.x - rx) <= 6 && Math.abs(p.y - ry) <= 6)) {{
             const inMain = !!(parent.closest && parent.closest('main,article,[role="main"]'));
@@ -261,7 +271,7 @@ pub fn text_jump_query_js(query: &str) -> String {
             items.push({{
               x: rx,
               y: ry,
-              left: Math.round(r.left),
+              left: Math.round(r.right),
               top: Math.round(r.top),
               editable: false,
               href: '',
@@ -287,6 +297,36 @@ pub const OUTLINE_QUERY_JS: &str = r#"
   const selector = 'h1,h2,h3,h4,main,nav,aside,[role="main"],[role="navigation"],[role="search"],[role="complementary"]';
   const els = [];
   const items = [];
+  const firstParagraphAfter = (el, isHeading) => {
+    if (!isHeading) {
+      const p = el.querySelector && el.querySelector('p,li,blockquote');
+      const txt = p ? (p.innerText || '').replace(/\s+/g, ' ').trim() : '';
+      return txt.slice(0, 480);
+    }
+    let cur = el.nextElementSibling;
+    let steps = 0;
+    while (cur && steps < 6) {
+      const t = (cur.tagName || '').toUpperCase();
+      if (t === 'H1' || t === 'H2' || t === 'H3' || t === 'H4') break;
+      const p = t === 'P' ? cur : (cur.querySelector && cur.querySelector('p'));
+      const txt = ((p || cur).innerText || '').replace(/\s+/g, ' ').trim();
+      if (txt.length >= 20) return txt.slice(0, 480);
+      cur = cur.nextElementSibling;
+      steps++;
+    }
+    if (el.parentElement) {
+      let pcur = el.parentElement.nextElementSibling;
+      let psteps = 0;
+      while (pcur && psteps < 3) {
+        const p = pcur.tagName === 'P' ? pcur : (pcur.querySelector && pcur.querySelector('p'));
+        const txt = ((p || pcur).innerText || '').replace(/\s+/g, ' ').trim();
+        if (txt.length >= 20) return txt.slice(0, 480);
+        pcur = pcur.nextElementSibling;
+        psteps++;
+      }
+    }
+    return '';
+  };
   for (const el of document.querySelectorAll(selector)) {
     if (el.closest && el.closest('[aria-hidden="true"]')) continue;
     const style = window.getComputedStyle(el);
@@ -309,9 +349,10 @@ pub const OUTLINE_QUERY_JS: &str = r#"
       title = label ? `[${role}] ${label}` : `[${role}]`;
       subtitle = 'landmark';
     }
+    const preview = firstParagraphAfter(el, isHeading);
     const idx = els.length;
     els.push(el);
-    items.push({ idx, title, subtitle });
+    items.push({ idx, title, subtitle, preview });
     if (items.length >= 250) break;
   }
   window.__chrominal_outline = els;
@@ -324,6 +365,7 @@ pub struct OutlineEntry {
     pub idx: usize,
     pub title: String,
     pub subtitle: String,
+    pub preview: String,
 }
 
 pub fn parse_outline_json(raw: &str) -> Vec<OutlineEntry> {
@@ -339,10 +381,16 @@ pub fn parse_outline_json(raw: &str) -> Vec<OutlineEntry> {
                 .and_then(|s| s.as_str())
                 .unwrap_or("")
                 .to_string();
+            let preview = v
+                .get("preview")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
             Some(OutlineEntry {
                 idx,
                 title,
                 subtitle,
+                preview,
             })
         })
         .collect()

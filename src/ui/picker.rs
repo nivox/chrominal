@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::tabs::CachedThumb;
@@ -21,6 +21,7 @@ pub struct PickerItem<T> {
     pub subtitle: String,
     pub active_marker: bool,
     pub thumbnail: Option<CachedThumb>,
+    pub preview_text: Option<String>,
 }
 
 pub struct PickerState<T> {
@@ -29,6 +30,7 @@ pub struct PickerState<T> {
     pub items: Vec<PickerItem<T>>,
     pub filtered: Vec<(usize, Vec<usize>)>,
     pub selected: usize,
+    pub show_subtitle_in_list: bool,
     uploaded_previews: HashMap<usize, u32>,
     next_preview_id: u32,
     last_placed_item: Option<usize>,
@@ -42,12 +44,18 @@ impl<T: Clone> PickerState<T> {
             items,
             filtered: Vec::new(),
             selected: 0,
+            show_subtitle_in_list: true,
             uploaded_previews: HashMap::new(),
             next_preview_id: PREVIEW_IMAGE_ID_BASE,
             last_placed_item: None,
         };
         s.refilter();
         s
+    }
+
+    pub fn with_compact_list(mut self) -> Self {
+        self.show_subtitle_in_list = false;
+        self
     }
 
     pub fn refilter(&mut self) {
@@ -280,11 +288,15 @@ impl<T: Clone> PickerState<T> {
                     };
                     spans.push(Span::styled(ch.to_string(), st));
                 }
-                let sub = Line::styled(
-                    format!("   {}", sanitize(&item.subtitle)),
-                    Style::default().fg(Color::Rgb(135, 145, 165)).bg(row_bg),
-                );
-                ListItem::new(vec![Line::from(spans), sub])
+                if self.show_subtitle_in_list {
+                    let sub = Line::styled(
+                        format!("   {}", sanitize(&item.subtitle)),
+                        Style::default().fg(Color::Rgb(135, 145, 165)).bg(row_bg),
+                    );
+                    ListItem::new(vec![Line::from(spans), sub])
+                } else {
+                    ListItem::new(vec![Line::from(spans)])
+                }
             })
             .collect();
 
@@ -300,7 +312,35 @@ impl<T: Clone> PickerState<T> {
                 .border_type(BorderType::Rounded)
                 .style(Style::default().bg(bg))
                 .border_style(border_style);
+            let preview_inner = preview_block.inner(panes[1]);
             frame.render_widget(preview_block, panes[1]);
+            if let Some(item) = self.selected_item() {
+                if let Some(ref text) = item.preview_text {
+                    let lines: Vec<Line<'static>> = text
+                        .lines()
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let st = if i == 0 {
+                                Style::default()
+                                    .fg(Color::Rgb(240, 244, 252))
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else if l.starts_with("Target: ") || l.starts_with("Alt: ") {
+                                Style::default().fg(Color::Rgb(125, 195, 250)).bg(bg)
+                            } else {
+                                Style::default().fg(Color::Rgb(205, 212, 224)).bg(bg)
+                            };
+                            Line::styled(sanitize(l), st)
+                        })
+                        .collect();
+                    frame.render_widget(
+                        Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .style(Style::default().bg(bg)),
+                        preview_inner,
+                    );
+                }
+            }
         }
     }
 }
@@ -342,6 +382,7 @@ mod tests {
                 subtitle: "https://doc.rust-lang.org".into(),
                 active_marker: true,
                 thumbnail: None,
+                preview_text: None,
             },
             PickerItem {
                 id: 2,
@@ -349,6 +390,7 @@ mod tests {
                 subtitle: "https://sw.kovidgoyal.net".into(),
                 active_marker: false,
                 thumbnail: None,
+                preview_text: None,
             },
         ];
         let mut p = PickerState::new("Tabs", items);

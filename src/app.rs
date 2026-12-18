@@ -474,6 +474,7 @@ struct AppState {
     caret_count: Option<u32>,
     screencast: ScreencastController,
     reader_overlay_active: bool,
+    last_reader_article: Option<ExtractedArticle>,
     pending_editor: bool,
     last_cdp_frame_at: Instant,
     pending_load_check: Option<Instant>,
@@ -517,6 +518,7 @@ impl AppState {
             caret_count: None,
             screencast: ScreencastController::new(format, quality),
             reader_overlay_active: false,
+            last_reader_article: None,
             pending_editor: false,
             last_cdp_frame_at: Instant::now(),
             pending_load_check: None,
@@ -1353,18 +1355,32 @@ fn handle_cdp_message(
                         } else {
                             let items: Vec<PickerItem<PickerPayload>> = links
                                 .into_iter()
-                                .map(|l| PickerItem {
-                                    id: PickerPayload::Link {
-                                        idx: l.idx,
-                                        href: l.href.clone(),
-                                    },
-                                    title: l.title,
-                                    subtitle: l.href,
-                                    active_marker: false,
-                                    thumbnail: None,
+                                .map(|l| {
+                                    let mut preview = l.title.clone();
+                                    if !l.href.is_empty() {
+                                        preview.push_str("\n\nTarget: ");
+                                        preview.push_str(&l.href);
+                                    }
+                                    if !l.alt.is_empty() {
+                                        preview.push_str("\n\nAlt: ");
+                                        preview.push_str(&l.alt);
+                                    }
+                                    PickerItem {
+                                        id: PickerPayload::Link {
+                                            idx: l.idx,
+                                            href: l.href.clone(),
+                                        },
+                                        title: l.title,
+                                        subtitle: l.href,
+                                        active_marker: false,
+                                        thumbnail: None,
+                                        preview_text: Some(preview),
+                                    }
                                 })
                                 .collect();
-                            state.overlay = Overlay::Picker(PickerState::new("Links", items));
+                            state.overlay = Overlay::Picker(
+                                PickerState::new("Links", items).with_compact_list(),
+                            );
                             state.ui_dirty = true;
                         }
                     }
@@ -1375,15 +1391,29 @@ fn handle_cdp_message(
                         } else {
                             let items: Vec<PickerItem<PickerPayload>> = outline
                                 .into_iter()
-                                .map(|o| PickerItem {
-                                    id: PickerPayload::Outline { idx: o.idx },
-                                    title: o.title,
-                                    subtitle: o.subtitle,
-                                    active_marker: false,
-                                    thumbnail: None,
+                                .map(|o| {
+                                    let mut preview = o.title.trim().to_string();
+                                    if !o.subtitle.is_empty() {
+                                        preview.push('\n');
+                                        preview.push_str(&o.subtitle);
+                                    }
+                                    if !o.preview.is_empty() {
+                                        preview.push_str("\n\n");
+                                        preview.push_str(&o.preview);
+                                    }
+                                    PickerItem {
+                                        id: PickerPayload::Outline { idx: o.idx },
+                                        title: o.title,
+                                        subtitle: o.subtitle,
+                                        active_marker: false,
+                                        thumbnail: None,
+                                        preview_text: Some(preview),
+                                    }
                                 })
                                 .collect();
-                            state.overlay = Overlay::Picker(PickerState::new("Outline", items));
+                            state.overlay = Overlay::Picker(
+                                PickerState::new("Outline", items).with_compact_list(),
+                            );
                             state.ui_dirty = true;
                         }
                     }
@@ -1417,6 +1447,7 @@ fn handle_cdp_message(
                     }
                     EvalKind::Reader { text_mode } => {
                         if let Some(article) = ExtractedArticle::from_json(val_str) {
+                            state.last_reader_article = Some(article.clone());
                             if text_mode {
                                 if state.reader_overlay_active {
                                     if let Some(sid) = state.tabs.active_session_id() {
@@ -1443,7 +1474,9 @@ fn handle_cdp_message(
                                     Some(sid),
                                 );
                                 state.reader_overlay_active = true;
-                                state.set_notice("Reader overlay (gr: exit, gR: text reader)");
+                                state.set_notice(
+                                    "Reader overlay (Esc/gr: exit, Tab/gR: text reader)",
+                                );
                             }
                         } else {
                             state.set_notice("Could not extract readable article");
@@ -1692,6 +1725,7 @@ fn handle_cdp_message(
                         state.last_scroll_y = None;
                         state.has_selection = false;
                         state.reader_overlay_active = false;
+                        state.last_reader_article = None;
                         state.screencast.clear_streak();
                     }
                 }
@@ -1911,6 +1945,7 @@ fn open_tab_picker(state: &mut AppState) {
                 subtitle: t.url.clone(),
                 active_marker: i == state.tabs.active_idx,
                 thumbnail: t.thumbnail.clone(),
+                preview_text: None,
             }
         })
         .collect();
@@ -2073,6 +2108,40 @@ fn handle_key(
             handle_caret_key(state, key, chrome, term_size, scale, extra_out);
         }
         Mode::Normal => {
+            if state.reader_overlay_active && !key.mods.ctrl && !key.mods.alt {
+                if key.code == KeyCode::Esc {
+                    state.keymap.clear();
+                    if let Some(sid) = state.tabs.active_session_id() {
+                        let _ = chrome.send(
+                            "Runtime.evaluate",
+                            json!({ "expression": reader::READER_OVERLAY_REMOVE_JS }),
+                            Some(sid),
+                        );
+                    }
+                    state.reader_overlay_active = false;
+                    state.set_notice("Exited reader mode");
+                    state.ui_dirty = true;
+                    return;
+                }
+                if key.code == KeyCode::Tab {
+                    state.keymap.clear();
+                    if let Some(sid) = state.tabs.active_session_id() {
+                        let _ = chrome.send(
+                            "Runtime.evaluate",
+                            json!({ "expression": reader::READER_OVERLAY_REMOVE_JS }),
+                            Some(sid),
+                        );
+                    }
+                    state.reader_overlay_active = false;
+                    if let Some(art) = state.last_reader_article.clone() {
+                        state.overlay = Overlay::Reader(ReaderState::new(art));
+                    } else {
+                        trigger_reader(state, chrome, true);
+                    }
+                    state.ui_dirty = true;
+                    return;
+                }
+            }
             let action = state
                 .keymap
                 .handle_key_with_selection(key, state.has_selection);
@@ -2438,6 +2507,8 @@ fn handle_hints_key(
                     } else {
                         state.set_notice("Element has no href");
                     }
+                } else if new_tab && !target.href.is_empty() {
+                    let _ = chrome.send("Target.createTarget", json!({ "url": target.href }), None);
                 } else if let Some(sid) = state.tabs.active_session_id() {
                     let button = if new_tab { "middle" } else { "left" };
                     click_at(chrome, sid, target.x, target.y, button);
