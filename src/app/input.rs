@@ -546,7 +546,7 @@ pub(super) fn dispatch_action(
             state.mode = Mode::Caret;
             state.cursor.anchor = None;
             state.caret_selecting = false;
-            state.caret_count = None;
+            state.caret_keymap.clear();
             if state.has_selection {
                 snap_caret_to_active_selection(state, chrome);
             } else {

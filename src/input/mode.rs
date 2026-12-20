@@ -45,6 +45,7 @@ pub enum PickerPayload {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Overlay {
     None,
     Prompt(PromptState),

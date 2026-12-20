@@ -40,6 +40,7 @@ use viewport::{
     zoomed_css_dims,
 };
 
+use crate::app::viewport::activate_current_tab_screencast;
 use crate::cli::{self, CliArgs};
 use crate::engine::chrome;
 use crate::engine::host::ChromeClient;
@@ -117,6 +118,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let mut layers = Layers::new();
     let mut window_tracker = WindowTracker::new(cfg!(target_os = "macos"));
     let mut state = AppState::new(&args, profile_dir.clone());
+    state.term_colors = caps.colors;
 
     let version_id = chrome.send("Browser.getVersion", json!({}), None)?;
     chrome.send(
@@ -134,6 +136,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let mut last_resize_poll = Instant::now();
     let mut last_spinner = Instant::now();
     let mut focused = true;
+    let mut reader_graphics_hidden = false;
 
     loop {
         if tty::exit_requested() || state.quit {
@@ -445,8 +448,33 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             state.ui_dirty = true;
         }
 
+        let mut frame_buf = extra_out;
+        let reader_visible =
+            matches!(state.overlay, Overlay::Reader(_)) || state.suspended_reader.is_some();
+        if reader_visible && !reader_graphics_hidden {
+            reader_graphics_hidden = true;
+            layers.reset(&mut frame_buf);
+            state.ready_frame = None;
+            newest_frame = None;
+            state.ui_dirty = true;
+        } else if !reader_visible && reader_graphics_hidden {
+            reader_graphics_hidden = false;
+            activate_current_tab_screencast(
+                &mut state,
+                &mut chrome,
+                term_size,
+                layout_scale,
+                &mut window_tracker,
+                &mut layers,
+                &mut frame_buf,
+            );
+            state.ui_dirty = true;
+        }
+
         let effective_force_whole = force_whole;
-        if let Some((gen, sid, data_b64, scroll_y)) = newest_frame.take() {
+        if reader_visible {
+            state.ready_frame = None;
+        } else if let Some((gen, sid, data_b64, scroll_y)) = newest_frame.take() {
             if gen == state.frame_gen && Some(sid.as_str()) == state.tabs.active_session_id() {
                 decoder.submit(DecodeRequest {
                     gen,
@@ -459,11 +487,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             }
         }
 
-        let mut frame_buf = extra_out;
         let row_offset = state.row_offset();
         let vp_rows = state.viewport_rows(term_size.rows);
 
-        if writer.is_idle() {
+        if writer.is_idle() && !reader_visible {
             if let Some(df) = state.ready_frame.take() {
                 if df.gen == state.frame_gen
                     && Some(df.session_id.as_str()) == state.tabs.active_session_id()

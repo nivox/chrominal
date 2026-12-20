@@ -133,7 +133,7 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  gr / gR               Reader HTML overlay / TUI text (Ctrl-G $EDITOR)",
+            "  gr / gR               TUI text reader / HTML overlay (Ctrl-G $EDITOR)",
             Style::default().bg(bg),
         ),
         Line::styled(

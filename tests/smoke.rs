@@ -651,8 +651,8 @@ fn real_reader_viewport_sync() {
     }
     std::thread::sleep(Duration::from_millis(400));
 
-    // Normal -> HTML Reader (gr)
-    sess.send_str("gr");
+    // Normal -> HTML Reader (gR)
+    sess.send_str("gR");
     assert!(sess.wait_for_text("Reader overlay", Duration::from_secs(10)));
     std::thread::sleep(Duration::from_millis(400));
 

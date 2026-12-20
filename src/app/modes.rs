@@ -6,6 +6,7 @@ use super::viewport::{effective_scale, zoomed_css_dims};
 use crate::cli::ClickBehavior;
 use crate::engine::host::ChromeClient;
 use crate::hints;
+use crate::input::caret::{CaretCommand, CaretDir, CaretUnit};
 use crate::input::mode::Mode;
 use crate::term::input::{KeyCode, KeyEvent};
 use crate::term::size::TermSize;
@@ -247,7 +248,7 @@ pub(super) fn complete_text_jump(
         JumpDest::Caret { extend_selection } => {
             state.mode = Mode::Caret;
             state.cursor.anchor = None;
-            state.caret_count = None;
+            state.caret_keymap.clear();
             if extend_selection {
                 extend_caret_to(state, chrome, x, y);
             } else {
@@ -456,7 +457,7 @@ pub(super) fn handle_visual_key(
             state.cursor.anchor = None;
             state.mode = Mode::Caret;
             state.caret_selecting = false;
-            state.caret_count = None;
+            state.caret_keymap.clear();
             snap_caret_at(state, chrome, state.cursor.x, state.cursor.y);
             return;
         }
@@ -601,34 +602,16 @@ pub(super) fn handle_caret_key(
     extra_out: &mut Vec<u8>,
 ) {
     state.ui_dirty = true;
-    if let KeyCode::Char(ch) = key.code {
-        if !key.mods.ctrl
-            && !key.mods.alt
-            && ch.is_ascii_digit()
-            && (ch != '0' || state.caret_count.is_some())
-        {
-            let digit = (ch as u8 - b'0') as u32;
-            state.caret_count = Some(
-                state
-                    .caret_count
-                    .unwrap_or(0)
-                    .saturating_mul(10)
-                    .saturating_add(digit)
-                    .min(200),
-            );
-            return;
-        }
-    }
-
-    let count = state.caret_count.take().unwrap_or(1);
+    let cmd = state.caret_keymap.handle_key(key);
     let alter = if state.caret_selecting {
         "extend"
     } else {
         "move"
     };
 
-    match (&key.code, key.mods.ctrl) {
-        (KeyCode::Esc, _) => {
+    match cmd {
+        CaretCommand::None => {}
+        CaretCommand::Exit => {
             if state.caret_selecting {
                 state.caret_selecting = false;
                 return;
@@ -636,7 +619,7 @@ pub(super) fn handle_caret_key(
             state.cursor.encode_hide(extra_out);
             state.mode = Mode::Normal;
         }
-        (KeyCode::Char('f'), false) => {
+        CaretCommand::StartJump => {
             state.jump = Some(JumpSession::new(
                 JumpDest::Caret {
                     extend_selection: state.caret_selecting,
@@ -645,7 +628,7 @@ pub(super) fn handle_caret_key(
             ));
             state.mode = Mode::Jump;
         }
-        (KeyCode::Char('v'), false) => {
+        CaretCommand::SwitchToVisual => {
             state.caret_selecting = false;
             state.cursor.anchor = None;
             state.mode = Mode::Visual;
@@ -658,39 +641,29 @@ pub(super) fn handle_caret_key(
                 extra_out,
             );
         }
-        (KeyCode::Char('s'), false) => {
+        CaretCommand::ToggleSelect => {
             state.caret_selecting = !state.caret_selecting;
         }
-        (KeyCode::Enter, _) | (KeyCode::Char(' '), false) => {
+        CaretCommand::Activate { new_tab } => {
             state.caret_selecting = false;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
+            let button = if new_tab { "middle" } else { "left" };
             if let Some(sid) = state.tabs.active_session_id() {
-                click_at(chrome, sid, cx, cy, "left");
+                click_at(chrome, sid, cx, cy, button);
             }
             if state.after_click == ClickBehavior::Normal {
                 state.cursor.encode_hide(extra_out);
                 state.mode = Mode::Normal;
             }
         }
-        (KeyCode::Char('m'), false) => {
-            state.caret_selecting = false;
-            let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
-            if let Some(sid) = state.tabs.active_session_id() {
-                click_at(chrome, sid, cx, cy, "middle");
-            }
-            if state.after_click == ClickBehavior::Normal {
-                state.cursor.encode_hide(extra_out);
-                state.mode = Mode::Normal;
-            }
-        }
-        (KeyCode::Char('R'), false) => {
+        CaretCommand::RightClick => {
             state.caret_selecting = false;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
             if let Some(sid) = state.tabs.active_session_id() {
                 click_at(chrome, sid, cx, cy, "right");
             }
         }
-        (KeyCode::Char('i'), false) => {
+        CaretCommand::InsertClick => {
             state.caret_selecting = false;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
             if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
@@ -704,7 +677,7 @@ pub(super) fn handle_caret_key(
                 }
             }
         }
-        (KeyCode::Char('y'), false) => {
+        CaretCommand::Yank => {
             state.caret_selecting = false;
             if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
                 if let Ok(eid) = chrome.send(
@@ -719,37 +692,20 @@ pub(super) fn handle_caret_key(
                 }
             }
         }
-        (KeyCode::Char('h'), false) | (KeyCode::Left, false) => {
-            move_caret(state, chrome, alter, "backward", "character", count);
+        CaretCommand::Move { dir, unit, count } => {
+            let dir_str = match dir {
+                CaretDir::Forward => "forward",
+                CaretDir::Backward => "backward",
+            };
+            let unit_str = match unit {
+                CaretUnit::Character => "character",
+                CaretUnit::Word => "word",
+                CaretUnit::Line => "line",
+                CaretUnit::LineBoundary => "lineboundary",
+                CaretUnit::ParagraphBoundary => "paragraphboundary",
+            };
+            move_caret(state, chrome, alter, dir_str, unit_str, count);
         }
-        (KeyCode::Char('l'), false) | (KeyCode::Right, false) => {
-            move_caret(state, chrome, alter, "forward", "character", count);
-        }
-        (KeyCode::Char('j'), false) | (KeyCode::Down, false) => {
-            move_caret(state, chrome, alter, "forward", "line", count);
-        }
-        (KeyCode::Char('k'), false) | (KeyCode::Up, false) => {
-            move_caret(state, chrome, alter, "backward", "line", count);
-        }
-        (KeyCode::Char('w'), false) => {
-            move_caret(state, chrome, alter, "forward", "word", count);
-        }
-        (KeyCode::Char('b'), false) => {
-            move_caret(state, chrome, alter, "backward", "word", count);
-        }
-        (KeyCode::Char('^'), false) | (KeyCode::Char('0'), false) | (KeyCode::Home, false) => {
-            move_caret(state, chrome, alter, "backward", "lineboundary", 1);
-        }
-        (KeyCode::Char('$'), false) | (KeyCode::End, false) => {
-            move_caret(state, chrome, alter, "forward", "lineboundary", 1);
-        }
-        (KeyCode::Char('{'), false) => {
-            move_caret(state, chrome, alter, "backward", "paragraphboundary", count);
-        }
-        (KeyCode::Char('}'), false) => {
-            move_caret(state, chrome, alter, "forward", "paragraphboundary", count);
-        }
-        _ => {}
     }
 }
 

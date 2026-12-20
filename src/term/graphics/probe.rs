@@ -10,6 +10,14 @@ use base64::Engine as _;
 use super::transfer::{LocalTransfer, ShmWriter, TempFrameDir, TransferMode};
 use crate::term::tty;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TermColors {
+    pub fg: Option<(u8, u8, u8)>,
+    pub bg: Option<(u8, u8, u8)>,
+    pub blue: Option<(u8, u8, u8)>,
+    pub cyan: Option<(u8, u8, u8)>,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct TerminalCaps {
@@ -17,6 +25,7 @@ pub struct TerminalCaps {
     pub force_whole_frame: bool,
     pub pixel_mouse: bool,
     pub xtversion: String,
+    pub colors: TermColors,
 }
 
 fn write_probe_queries(
@@ -40,7 +49,9 @@ fn write_probe_queries(
     }
     // 4. SGR pixel-mouse (mode 1016) DECRQM query
     query.extend_from_slice(b"\x1b[?1016$p");
-    // 5. XTVERSION + DA1 sentinel
+    // 5. Terminal default fg/bg and ANSI blue/cyan colors (OSC 10/11/4)
+    query.extend_from_slice(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]4;4;?\x1b\\\x1b]4;6;?\x1b\\");
+    // 6. XTVERSION + DA1 sentinel
     query.extend_from_slice(b"\x1b[>q\x1b[c");
 
     let mut out = io::stdout().lock();
@@ -160,15 +171,55 @@ pub fn probe_terminal_caps() -> Result<(TerminalCaps, LocalTransfer), String> {
         );
     }
 
+    let colors = parse_osc_colors(&text);
+
     Ok((
         TerminalCaps {
             transfer,
             force_whole_frame,
             pixel_mouse,
             xtversion,
+            colors,
         },
         local_tx,
     ))
+}
+
+fn parse_osc_component(hex: &str) -> Option<u8> {
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    match hex.len() {
+        1 => Some((val * 17) as u8),
+        2 => Some(val as u8),
+        3 => Some((val >> 4) as u8),
+        4 => Some((val >> 8) as u8),
+        _ => None,
+    }
+}
+
+fn parse_osc_rgb(text: &str, prefix: &str) -> Option<(u8, u8, u8)> {
+    let start = text.find(prefix)?;
+    let rest = &text[start + prefix.len()..];
+    let end = rest
+        .find('\x07')
+        .into_iter()
+        .chain(rest.find("\x1b\\"))
+        .min()?;
+    let payload = &rest[..end];
+    let rgb = payload.strip_prefix("rgb:")?;
+    let mut parts = rgb.split('/');
+    let r = parse_osc_component(parts.next()?)?;
+    let g = parse_osc_component(parts.next()?)?;
+    let b = parse_osc_component(parts.next()?)?;
+    Some((r, g, b))
+}
+
+pub fn parse_osc_colors(text: &str) -> TermColors {
+    TermColors {
+        fg: parse_osc_rgb(text, "\x1b]10;"),
+        bg: parse_osc_rgb(text, "\x1b]11;"),
+        blue: parse_osc_rgb(text, "\x1b]4;4;"),
+        cyan: parse_osc_rgb(text, "\x1b]4;6;"),
+    }
 }
 
 pub fn is_wezterm(xtversion: &str, term_program: &str) -> bool {
@@ -248,5 +299,15 @@ mod tests {
         assert!(!parse_decrqm_supported("\x1b[?1016;0$y", 1016));
         assert!(!parse_decrqm_supported("\x1b[?1016;4$y", 1016));
         assert!(!parse_decrqm_supported("\x1b[?62;c", 1016));
+    }
+
+    #[test]
+    fn parses_osc_color_replies() {
+        let reply = "\x1b]10;rgb:e2e2/e5e5/ecec\x1b\\\x1b]11;rgb:16/18/1d\x07\x1b]4;4;rgb:7cc4/fafa/ffff\x1b\\";
+        let c = parse_osc_colors(reply);
+        assert_eq!(c.fg, Some((0xe2, 0xe5, 0xec)));
+        assert_eq!(c.bg, Some((0x16, 0x18, 0x1d)));
+        assert_eq!(c.blue, Some((0x7c, 0xfa, 0xff)));
+        assert_eq!(c.cyan, None);
     }
 }

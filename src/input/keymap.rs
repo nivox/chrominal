@@ -130,8 +130,8 @@ impl NormalKeymap {
                 ('g', 'i') => Action::FocusInput,
                 ('g', 'l') => Action::OpenLinkPicker,
                 ('g', 'O') => Action::OpenOutlinePicker,
-                ('g', 'r') => Action::ToggleReaderOverlay,
-                ('g', 'R') => Action::OpenTextReader,
+                ('g', 'r') => Action::OpenTextReader,
+                ('g', 'R') => Action::ToggleReaderOverlay,
                 (']', 'h') => Action::JumpHeading { backward: false },
                 ('[', 'h') => Action::JumpHeading { backward: true },
                 ('y', 'y') => Action::YankUrl,
@@ -320,6 +320,10 @@ mod tests {
         assert_eq!(km.handle_key(&ch('c')), Action::JumpToCaret);
         assert_eq!(km.handle_key(&ch('C')), Action::EnterCaret);
         assert_eq!(km.handle_key(&ch('T')), Action::OpenTabPicker);
+        assert_eq!(km.handle_key(&ch('g')), Action::None);
+        assert_eq!(km.handle_key(&ch('r')), Action::OpenTextReader);
+        assert_eq!(km.handle_key(&ch('g')), Action::None);
+        assert_eq!(km.handle_key(&ch('R')), Action::ToggleReaderOverlay);
 
         let shift_esc = KeyEvent {
             code: KeyCode::Esc,

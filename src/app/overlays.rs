@@ -4,12 +4,13 @@ use serde_json::{json, Value};
 use super::mouse::mouse_to_cell;
 use super::picker::handle_cookies_command;
 use super::state::{AppState, PendingEditor};
-use super::ui::{emit_osc52, navigate_url, run_window_find, trigger_reader};
+use super::ui::{emit_osc52, navigate_url, open_url_from_picker, run_window_find, trigger_reader};
 use super::viewport::{
     effective_scale, reset_viewport_graphics, resize_viewport_zoomed, send_stuck_probe,
 };
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
+use crate::input::caret::CaretCommand;
 use crate::input::keymap;
 use crate::input::mode::Overlay;
 use crate::profile;
@@ -20,7 +21,7 @@ use crate::ui::context_menu::{ContextMenuAction, ContextMenuState};
 use crate::ui::dialog::DialogState;
 use crate::ui::picker::PickerState;
 use crate::ui::prompt::PromptKind;
-use crate::ui::reader;
+use crate::ui::reader::{self, ReaderCaret, ReaderJumpDest, ReaderJumpOutcome, ReaderMode};
 
 pub(super) fn handle_reader_key(
     state: &mut AppState,
@@ -32,6 +33,27 @@ pub(super) fn handle_reader_key(
     state.ui_dirty = true;
     let page_h = term_size.rows.saturating_sub(2).max(1) as usize;
     let half = (page_h / 2).max(1) as isize;
+
+    let current_mode = match state.overlay {
+        Overlay::Reader(ref mut r) => {
+            r.ensure_wrapped_default(term_size.cols);
+            match r.mode {
+                ReaderMode::Jump(_) => 2,
+                ReaderMode::Caret(_) => 1,
+                ReaderMode::Normal => 0,
+            }
+        }
+        _ => return,
+    };
+
+    if current_mode == 2 {
+        handle_reader_jump_key(state, key, chrome);
+        return;
+    }
+    if current_mode == 1 {
+        handle_reader_caret_key(state, key, chrome, page_h, extra_out);
+        return;
+    }
 
     match (&key.code, key.mods.ctrl) {
         (KeyCode::Esc, _) | (KeyCode::Char('q'), false) => {
@@ -75,6 +97,32 @@ pub(super) fn handle_reader_key(
         (KeyCode::Char('G'), false) | (KeyCode::End, _) => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.scroll_bottom(page_h);
+            }
+        }
+        (KeyCode::Char('f'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.start_jump(ReaderJumpDest::Link { new_tab: false }, page_h, false);
+            }
+        }
+        (KeyCode::Char('F'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.start_jump(ReaderJumpDest::Link { new_tab: true }, page_h, false);
+            }
+        }
+        (KeyCode::Char('c'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.start_jump(
+                    ReaderJumpDest::Caret {
+                        extend_selection: false,
+                    },
+                    page_h,
+                    false,
+                );
+            }
+        }
+        (KeyCode::Char('C'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.enter_caret_at_viewport(page_h);
             }
         }
         (KeyCode::Char('/'), false) => {
@@ -129,16 +177,184 @@ pub(super) fn handle_reader_key(
                 }
             };
             if let (Some((art, pos)), Some(sid)) = (switch, state.tabs.active_session_id()) {
-                let expr = reader::reader_overlay_mount_js(&art, Some(&pos));
+                let expr = reader::reader_overlay_mount_js(&art, Some(&pos), &state.term_colors);
                 let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
                 state.reader_overlay_active = true;
-                state.set_notice("Reader overlay (gr: exit, gR: text reader)");
+                state.set_notice("Reader overlay (Esc/gR: exit, Tab/gr: text reader)");
             }
         }
         (KeyCode::Char('g'), true) => {
             state.pending_editor = Some(PendingEditor::Reader);
         }
         _ => {}
+    }
+}
+
+fn handle_reader_jump_key(state: &mut AppState, key: &KeyEvent, chrome: &mut ChromeClient) {
+    let (outcome, return_to_caret) = match state.overlay {
+        Overlay::Reader(ref mut r) => {
+            let (out, rtc) = match r.mode {
+                ReaderMode::Jump(ref mut j) => (
+                    j.handle_key(&key.code, key.mods.ctrl, key.mods.alt),
+                    j.return_to_caret,
+                ),
+                _ => return,
+            };
+            (out, rtc)
+        }
+        _ => return,
+    };
+
+    match outcome {
+        ReaderJumpOutcome::Continue => {}
+        ReaderJumpOutcome::Cancelled => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.restore_after_jump(return_to_caret);
+            }
+        }
+        ReaderJumpOutcome::Notice(msg) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.restore_after_jump(return_to_caret);
+            }
+            state.set_notice(msg);
+        }
+        ReaderJumpOutcome::ActivatedLink { url, new_tab } => {
+            if new_tab {
+                if let Overlay::Reader(ref mut r) = state.overlay {
+                    r.restore_after_jump(false);
+                }
+                open_url_from_picker(state, chrome, &url, true);
+                state.set_notice(format!("Opened in new tab: {url}"));
+            } else {
+                state.overlay = Overlay::None;
+                open_url_from_picker(state, chrome, &url, false);
+            }
+        }
+        ReaderJumpOutcome::ActivatedCaret {
+            line,
+            col,
+            extend_selection,
+        } => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                let mut caret = if extend_selection {
+                    r.saved_caret
+                        .take()
+                        .unwrap_or_else(|| ReaderCaret::new(line, col))
+                } else {
+                    r.saved_caret = None;
+                    ReaderCaret::new(line, col)
+                };
+                caret.line = line;
+                caret.col = col;
+                caret.desired_col = col;
+                caret.keymap.clear();
+                r.mode = ReaderMode::Caret(caret);
+            }
+        }
+    }
+}
+
+fn handle_reader_caret_key(
+    state: &mut AppState,
+    key: &KeyEvent,
+    chrome: &mut ChromeClient,
+    page_h: usize,
+    extra_out: &mut Vec<u8>,
+) {
+    let cmd = match state.overlay {
+        Overlay::Reader(ref mut r) => match r.mode {
+            ReaderMode::Caret(ref mut c) => c.keymap.handle_key(key),
+            _ => return,
+        },
+        _ => return,
+    };
+
+    match cmd {
+        CaretCommand::None
+        | CaretCommand::SwitchToVisual
+        | CaretCommand::RightClick
+        | CaretCommand::InsertClick => {}
+        CaretCommand::Exit => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                let clear_only = match r.mode {
+                    ReaderMode::Caret(ref mut c) => c.anchor.take().is_some(),
+                    _ => false,
+                };
+                if !clear_only {
+                    r.mode = ReaderMode::Normal;
+                }
+            }
+        }
+        CaretCommand::ToggleSelect => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                if let ReaderMode::Caret(ref mut c) = r.mode {
+                    c.toggle_select();
+                }
+            }
+        }
+        CaretCommand::StartJump => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                let selecting = matches!(r.mode, ReaderMode::Caret(ref c) if c.is_selecting());
+                r.start_jump(
+                    ReaderJumpDest::Caret {
+                        extend_selection: selecting,
+                    },
+                    page_h,
+                    true,
+                );
+            }
+        }
+        CaretCommand::Activate { new_tab } => {
+            let url = match state.overlay {
+                Overlay::Reader(ref r) => match r.mode {
+                    ReaderMode::Caret(ref c) => c
+                        .link_at_caret(&r.wrapped_lines, &r.links)
+                        .map(|l| l.url.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(url) = url {
+                if new_tab {
+                    open_url_from_picker(state, chrome, &url, true);
+                    state.set_notice(format!("Opened in new tab: {url}"));
+                } else {
+                    state.overlay = Overlay::None;
+                    open_url_from_picker(state, chrome, &url, false);
+                }
+            }
+        }
+        CaretCommand::Yank => {
+            let result = match state.overlay {
+                Overlay::Reader(ref mut r) => match r.mode {
+                    ReaderMode::Caret(ref mut c) => {
+                        if let Some(sel) = c.selected_text(&r.wrapped_lines) {
+                            c.anchor = None;
+                            Some((sel, "Copied selection"))
+                        } else {
+                            c.link_at_caret(&r.wrapped_lines, &r.links)
+                                .map(|l| (l.url.clone(), "Copied link URL"))
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((text, notice)) = result {
+                emit_osc52(extra_out, &text);
+                state.last_yank = Some(text);
+                state.set_notice(notice);
+            }
+        }
+        CaretCommand::Move { dir, unit, count } => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                let scroll = &mut r.scroll;
+                if let ReaderMode::Caret(ref mut c) = r.mode {
+                    c.move_caret(&r.wrapped_lines, dir, unit, count);
+                    c.ensure_visible(scroll, page_h);
+                }
+            }
+        }
     }
 }
 
@@ -252,7 +468,7 @@ pub(super) fn submit_prompt(
                     }
                 }
                 "reader" => {
-                    let text_mode = matches!(arg.trim(), "text" | "tui" | "md");
+                    let text_mode = !matches!(arg.trim(), "html" | "overlay");
                     trigger_reader(state, chrome, text_mode);
                 }
                 "bm" | "bookmark" => {

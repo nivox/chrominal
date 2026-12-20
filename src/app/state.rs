@@ -8,10 +8,12 @@ use super::mouse::ClickTracker;
 use super::screencast::ScreencastController;
 use crate::cli::{CliArgs, ClickBehavior};
 use crate::hints::{self, HintSession};
+use crate::input::caret::CaretKeymap;
 use crate::input::keymap::NormalKeymap;
 use crate::input::mode::{Mode, Overlay};
 use crate::tabs::TabManager;
 use crate::term::cursor::VisualCursor;
+use crate::term::graphics::TermColors;
 use crate::term::input::TermEvent;
 use crate::ui::reader::{ExtractedArticle, ReaderState};
 
@@ -131,9 +133,10 @@ pub(super) struct AppState {
     pub(super) has_selection: bool,
     pub(super) caret_selecting: bool,
     pub(super) caret_height: i32,
-    pub(super) caret_count: Option<u32>,
+    pub(super) caret_keymap: CaretKeymap,
     pub(super) after_click: ClickBehavior,
     pub(super) hint_scale: f64,
+    pub(super) term_colors: TermColors,
     pub(super) screencast: ScreencastController,
     pub(super) profile_dir: std::path::PathBuf,
     pub(super) open_picker_new_tab: Option<bool>,
@@ -187,9 +190,10 @@ impl AppState {
             has_selection: false,
             caret_selecting: false,
             caret_height: 18,
-            caret_count: None,
+            caret_keymap: CaretKeymap::default(),
             after_click: args.after_click,
             hint_scale: args.hint_scale,
+            term_colors: TermColors::default(),
             screencast: ScreencastController::new(
                 args.format,
                 args.quality,

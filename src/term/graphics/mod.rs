@@ -9,5 +9,5 @@ pub use encode::{
     encode_png_upload_and_place, encode_rgb_upload_and_place, encode_whole_png_frame, CellRect,
     ImageSpec, PlaceRect, PAGE_BASE_Z,
 };
-pub use probe::probe_terminal_caps;
+pub use probe::{probe_terminal_caps, TermColors};
 pub use transfer::LocalTransfer;

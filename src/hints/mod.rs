@@ -6,8 +6,8 @@ use layout::assign_cells_subset;
 #[cfg(test)]
 use layout::JumpWord;
 pub use layout::{
-    assign_cells, compute_jump_hints, generate_labels, parse_jump_candidates_json, JumpCandidate,
-    JumpMatchResult, HINT_ALPHABET,
+    assign_cells, compute_jump_hints, generate_labels, parse_jump_candidates_json,
+    resolve_prefix_jump, JumpCandidate, JumpMatchResult, PrefixJumpMatch, HINT_ALPHABET,
 };
 pub use scripts::{
     jump_heading_js, link_jump_highlight_js, link_jump_query_js, search_jump_js, search_next_js,

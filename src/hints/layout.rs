@@ -359,32 +359,53 @@ pub fn parse_jump_candidates_json(raw: &str) -> (Vec<JumpCandidate>, i32, i32) {
     (out, scroll_x, scroll_y)
 }
 
-pub fn compute_jump_hints(
-    candidates: &[JumpCandidate],
+pub enum PrefixJumpMatch {
+    NoMatches,
+    Single(usize),
+    Hints(Vec<(usize, char)>),
+    TooMany,
+}
+
+/// Shared conflict-free 1-char prefix-jump resolver used by both the HTML view
+/// and the native Text Reader.
+///
+/// For each candidate index `i` in `0..count`, `words_at(i)` returns its
+/// lowercase word tokens and `priority_at(i)` returns its tie-break priority
+/// (higher sorts first).
+pub fn resolve_prefix_jump<F, P>(
+    count: usize,
     query: &str,
-    scroll_x: i32,
-    scroll_y: i32,
-    grid: GridMetrics,
-) -> JumpMatchResult {
+    words_at: F,
+    priority_at: P,
+) -> PrefixJumpMatch
+where
+    F: Fn(usize) -> Vec<String>,
+    P: Fn(usize) -> i32,
+{
     let q = query.to_lowercase();
     if q.is_empty() {
-        return JumpMatchResult::TooMany;
+        return PrefixJumpMatch::TooMany;
     }
-    let mut matching: Vec<&JumpCandidate> = candidates
-        .iter()
-        .filter(|c| c.words.iter().any(|w| w.text.starts_with(&q)))
+    let mut matching: Vec<(usize, Vec<String>)> = (0..count)
+        .filter_map(|i| {
+            let words = words_at(i);
+            words
+                .iter()
+                .any(|w| w.starts_with(&q))
+                .then_some((i, words))
+        })
         .collect();
     if matching.is_empty() {
-        return JumpMatchResult::NoMatches;
+        return PrefixJumpMatch::NoMatches;
     }
     if matching.len() == 1 {
-        return JumpMatchResult::Single(matching[0].target.clone());
+        return PrefixJumpMatch::Single(matching[0].0);
     }
 
     let mut successors: HashSet<char> = HashSet::new();
-    for c in &matching {
-        for w in &c.words {
-            if let Some(rest) = w.text.strip_prefix(&q) {
+    for (_, words) in &matching {
+        for w in words {
+            if let Some(rest) = w.strip_prefix(&q) {
                 if let Some(next_ch) = rest.chars().next() {
                     successors.insert(next_ch.to_ascii_lowercase());
                 }
@@ -398,35 +419,63 @@ pub fn compute_jump_hints(
         .collect();
 
     if matching.len() > available.len() {
-        return JumpMatchResult::TooMany;
+        return PrefixJumpMatch::TooMany;
     }
 
-    let q_chars = q.chars().count();
-    matching.sort_by_key(|a| std::cmp::Reverse(a.target.priority));
-    let mut targets: Vec<HintTarget> = matching
+    matching.sort_by_key(|(i, _)| std::cmp::Reverse(priority_at(*i)));
+    let pairs = matching
         .into_iter()
         .zip(available)
-        .map(|(c, key)| {
-            let mut t = c.target.clone();
-            if let Some(w) = c.words.iter().find(|w| w.text.starts_with(&q)) {
-                let pr = w.prefix_right(q_chars);
-                t.anchor_x = pr;
-                t.anchor_y = w.cy;
-                t.left = pr.round() as i32;
-                t.top = w.cy.round() as i32;
-            }
-            t.label = key.to_string();
-            t
-        })
+        .map(|((i, _), key)| (i, key))
         .collect();
-    assign_cells(&mut targets, grid);
-    JumpMatchResult::Hints(HintSession {
-        targets,
-        typed: String::new(),
-        new_tab: false,
-        yank: false,
-        scroll_x,
-        scroll_y,
-        grid,
-    })
+    PrefixJumpMatch::Hints(pairs)
+}
+
+pub fn compute_jump_hints(
+    candidates: &[JumpCandidate],
+    query: &str,
+    scroll_x: i32,
+    scroll_y: i32,
+    grid: GridMetrics,
+) -> JumpMatchResult {
+    let q = query.to_lowercase();
+    match resolve_prefix_jump(
+        candidates.len(),
+        &q,
+        |i| candidates[i].words.iter().map(|w| w.text.clone()).collect(),
+        |i| candidates[i].target.priority,
+    ) {
+        PrefixJumpMatch::NoMatches => JumpMatchResult::NoMatches,
+        PrefixJumpMatch::Single(idx) => JumpMatchResult::Single(candidates[idx].target.clone()),
+        PrefixJumpMatch::TooMany => JumpMatchResult::TooMany,
+        PrefixJumpMatch::Hints(pairs) => {
+            let q_chars = q.chars().count();
+            let mut targets: Vec<HintTarget> = pairs
+                .into_iter()
+                .map(|(idx, key)| {
+                    let c = &candidates[idx];
+                    let mut t = c.target.clone();
+                    if let Some(w) = c.words.iter().find(|w| w.text.starts_with(&q)) {
+                        let pr = w.prefix_right(q_chars);
+                        t.anchor_x = pr;
+                        t.anchor_y = w.cy;
+                        t.left = pr.round() as i32;
+                        t.top = w.cy.round() as i32;
+                    }
+                    t.label = key.to_string();
+                    t
+                })
+                .collect();
+            assign_cells(&mut targets, grid);
+            JumpMatchResult::Hints(HintSession {
+                targets,
+                typed: String::new(),
+                new_tab: false,
+                yank: false,
+                scroll_x,
+                scroll_y,
+                grid,
+            })
+        }
+    }
 }

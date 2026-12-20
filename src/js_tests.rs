@@ -111,11 +111,19 @@ fn all_reader_js_builders_parse_cleanly() {
         };
         assert_valid_js(
             "reader_overlay_mount_js(None)",
-            &reader::reader_overlay_mount_js(&art, None),
+            &reader::reader_overlay_mount_js(
+                &art,
+                None,
+                &crate::term::graphics::TermColors::default(),
+            ),
         );
         assert_valid_js(
             "reader_overlay_mount_js(Some)",
-            &reader::reader_overlay_mount_js(&art, Some(&pos)),
+            &reader::reader_overlay_mount_js(
+                &art,
+                Some(&pos),
+                &crate::term::graphics::TermColors::default(),
+            ),
         );
     }
 }

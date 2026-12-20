@@ -522,13 +522,13 @@ fn handle_reader_eval(ctx: &mut CdpCtx<'_>, text_mode: bool, val_str: &str) {
         ctx.state.overlay = Overlay::Reader(ReaderState::new_at(article, pos));
         ctx.state.ui_dirty = true;
     } else if let Some(sid) = ctx.state.tabs.active_session_id() {
-        let expr = reader::reader_overlay_mount_js(&article, Some(&pos));
+        let expr = reader::reader_overlay_mount_js(&article, Some(&pos), &ctx.state.term_colors);
         let _ = ctx
             .chrome
             .send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
         ctx.state.reader_overlay_active = true;
         ctx.state
-            .set_notice("Reader overlay (Esc/gr: exit, Tab/gR: text reader)");
+            .set_notice("Reader overlay (Esc/gR: exit, Tab/gr: text reader)");
     }
 }
 
