@@ -1,9 +1,10 @@
 mod app;
-mod base64;
 mod cli;
 mod engine;
 mod hints;
 mod input;
+#[cfg(test)]
+mod js_tests;
 mod profile;
 mod tabs;
 mod term;
