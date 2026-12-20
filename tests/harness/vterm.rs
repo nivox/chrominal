@@ -653,8 +653,11 @@ fn decode_kitty_image(
     };
 
     let data = if params.get("o").map(|s| s.as_str()) == Some("z") {
-        miniz_oxide::inflate::decompress_to_vec_zlib(&raw_bytes)
-            .map_err(|e| format!("zlib error: {e:?}"))?
+        let mut decoder = flate2::read::ZlibDecoder::new(&raw_bytes[..]);
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut out)
+            .map_err(|e| format!("zlib error: {e}"))?;
+        out
     } else {
         raw_bytes
     };

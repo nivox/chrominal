@@ -1,3 +1,14 @@
+mod diff;
+mod scroll;
+
+use diff::{copy_rects_into_prev, find_changed_rects, ChangedRect, ExposedBand};
+#[cfg(test)]
+use scroll::detect_scroll_regions;
+use scroll::{
+    detect_scroll_regions_tol, dominant_scroll_band, shift_prev_rgb_band, verify_scroll_hint,
+    ScrollRegion,
+};
+
 use std::time::Instant;
 
 use crate::term::graphics::{self, ImageSpec, LocalTransfer, PlaceRect, PAGE_BASE_Z};
@@ -28,19 +39,6 @@ struct PlacedRect {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ExposedBand {
-    x0: u32,
-    x1: u32,
-    y0: u32,
-    y1: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScrollRegion {
-    pub x: u32,
-    pub w: u32,
-    pub dy: i32,
-}
 
 pub struct FrameView<'a> {
     pub rgb: &'a [u8],
@@ -58,14 +56,7 @@ pub struct FrameView<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChangedRect {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-}
 
-#[derive(Debug, Clone, Copy)]
 pub struct UpdateStats {
     pub mode: &'static str,
     pub strips: usize,
@@ -231,7 +222,7 @@ impl Layers {
             && !self.prev_rgb.is_empty()
             && self.last_update.elapsed().as_millis() >= 1000
         {
-            let snapshot = self.prev_rgb.clone();
+            let snapshot = std::mem::take(&mut self.prev_rgb);
             let view = FrameView {
                 rgb: &snapshot,
                 png_bytes: None,
@@ -247,6 +238,7 @@ impl Layers {
                 scroll_dy_hint: None,
             };
             self.emit_whole(&view, local_tx, out);
+            self.prev_rgb = snapshot;
             return true;
         }
         false
@@ -363,13 +355,7 @@ impl Layers {
             }
 
             if !reused_orig_pid {
-                out.extend_from_slice(
-                    format!(
-                        "\x1b_Ga=d,d=i,i={},p={},q=2;\x1b\\",
-                        p.image_id, p.placement_id
-                    )
-                    .as_bytes(),
-                );
+                graphics::encode_delete_placement(out, p.image_id, p.placement_id);
             }
         }
         self.placed = next_placed;
@@ -493,13 +479,7 @@ impl Layers {
         for p in self.placed.drain(..) {
             let covered = p.x >= rx0 && p.y >= ry0 && p.x + p.w <= rx1 && p.y + p.h as i32 <= ry1;
             if covered {
-                out.extend_from_slice(
-                    format!(
-                        "\x1b_Ga=d,d=i,i={},p={},q=2;\x1b\\",
-                        p.image_id, p.placement_id
-                    )
-                    .as_bytes(),
-                );
+                graphics::encode_delete_placement(out, p.image_id, p.placement_id);
                 if !evicted_ids.contains(&p.image_id) {
                     evicted_ids.push(p.image_id);
                 }
@@ -561,7 +541,7 @@ impl Layers {
         };
 
         // On SSH (inline transfer), pass through Chrome's already-compressed PNG
-        // instead of re-compressing 6-10 MB of raw RGB with miniz_oxide.
+        // instead of re-compressing 6-10 MB of raw RGB with flate2.
         let mode = if !local_tx.is_local() {
             if let Some(png) = view.png_bytes {
                 graphics::encode_png_upload_and_place(out, png, spec, place);
@@ -676,460 +656,6 @@ fn snap_rect_to_cells(
         c1 - c0,
         r1 - r0,
     )
-}
-
-fn dominant_scroll_band(regions: &[ScrollRegion], total_w: u32) -> Option<(u32, u32, i32)> {
-    let best = regions.iter().filter(|r| r.dy != 0).max_by_key(|r| r.w)?;
-    if best.w * 3 >= total_w {
-        Some((best.x, best.x + best.w, best.dy))
-    } else {
-        None
-    }
-}
-
-fn shift_prev_rgb_band(prev_rgb: &mut [u8], w: u32, h: u32, sx0: u32, sx1: u32, dy: i32) {
-    let row_bytes = (w * 3) as usize;
-    let shift_rows = dy.unsigned_abs() as usize;
-    if sx0 == 0 && sx1 == w {
-        if dy > 0 {
-            prev_rgb.copy_within(shift_rows * row_bytes.., 0);
-        } else {
-            let keep = (h as usize - shift_rows) * row_bytes;
-            prev_rgb.copy_within(0..keep, shift_rows * row_bytes);
-        }
-        return;
-    }
-    let x0_b = (sx0 * 3) as usize;
-    let x1_b = (sx1 * 3) as usize;
-    let h = h as usize;
-    if dy > 0 {
-        for y in 0..(h - shift_rows) {
-            let src_off = (y + shift_rows) * row_bytes;
-            let dst_off = y * row_bytes;
-            prev_rgb.copy_within(src_off + x0_b..src_off + x1_b, dst_off + x0_b);
-        }
-    } else {
-        for y in (shift_rows..h).rev() {
-            let src_off = (y - shift_rows) * row_bytes;
-            let dst_off = y * row_bytes;
-            prev_rgb.copy_within(src_off + x0_b..src_off + x1_b, dst_off + x0_b);
-        }
-    }
-}
-
-fn copy_rects_into_prev(prev: &mut [u8], curr: &[u8], w: u32, rects: &[ChangedRect]) {
-    let row_bytes = (w * 3) as usize;
-    for r in rects {
-        if r.x == 0 && r.w == w {
-            let start = (r.y as usize) * row_bytes;
-            let end = ((r.y + r.h) as usize) * row_bytes;
-            prev[start..end].copy_from_slice(&curr[start..end]);
-        } else {
-            let x0_b = (r.x * 3) as usize;
-            let len = (r.w * 3) as usize;
-            for y in r.y..(r.y + r.h) {
-                let off = (y as usize) * row_bytes + x0_b;
-                prev[off..off + len].copy_from_slice(&curr[off..off + len]);
-            }
-        }
-    }
-}
-
-fn slices_within_tol(a: &[u8], b: &[u8], tol: u8) -> bool {
-    if tol == 0 || a == b {
-        return a == b;
-    }
-    let (ac, ar) = a.as_chunks::<16>();
-    let (bc, br) = b.as_chunks::<16>();
-    for (x, y) in ac.iter().zip(bc.iter()) {
-        if chunk16_differs(x, y, tol) {
-            return false;
-        }
-    }
-    ar.iter()
-        .zip(br.iter())
-        .all(|(&x, &y)| x.abs_diff(y) <= tol)
-}
-
-#[inline]
-fn chunk16_differs(a: &[u8; 16], b: &[u8; 16], tol: u8) -> bool {
-    let mut any = false;
-    for i in 0..16 {
-        any |= a[i].abs_diff(b[i]) > tol;
-    }
-    any
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_scroll_hint(
-    prev: &[u8],
-    curr: &[u8],
-    w: u32,
-    h: u32,
-    col_w: u32,
-    dy: i32,
-    tol: u8,
-) -> Vec<ScrollRegion> {
-    let overlap = (h as i32 - dy.abs()).max(0) as u32;
-    if overlap < 16 {
-        return Vec::new();
-    }
-    let (src_y0, dst_y0) = if dy > 0 {
-        (dy as u32, 0u32)
-    } else {
-        (0u32, (-dy) as u32)
-    };
-    let step = (overlap / 24).max(1);
-    let num_cols = w.div_ceil(col_w);
-    let col_step = (num_cols / 32).max(1);
-
-    let mut shifts = Vec::with_capacity(num_cols as usize);
-    for ci in 0..num_cols {
-        let matched = if ci % col_step == 0 {
-            let x0 = ci * col_w;
-            let cw = col_w.min(w - x0);
-            let mut hits = 0u32;
-            let mut total = 0u32;
-            let mut y = 0;
-            while y < overlap {
-                let s0 = (((src_y0 + y) * w + x0) * 3) as usize;
-                let d0 = (((dst_y0 + y) * w + x0) * 3) as usize;
-                let len = (cw * 3) as usize;
-                if slices_within_tol(&prev[s0..s0 + len], &curr[d0..d0 + len], tol) {
-                    hits += 1;
-                }
-                total += 1;
-                y += step;
-            }
-            total > 0 && hits * 4 >= total * 3
-        } else {
-            shifts.last().copied().unwrap_or(0) == dy
-        };
-        shifts.push(if matched { dy } else { 0 });
-    }
-    merge_column_shifts(&shifts, w, col_w)
-}
-
-#[cfg(test)]
-pub fn detect_scroll_regions(
-    prev: &[u8],
-    curr: &[u8],
-    w: u32,
-    h: u32,
-    col_w: u32,
-) -> Vec<ScrollRegion> {
-    detect_scroll_regions_tol(prev, curr, w, h, col_w, 0)
-}
-
-fn detect_scroll_regions_tol(
-    prev: &[u8],
-    curr: &[u8],
-    w: u32,
-    h: u32,
-    col_w: u32,
-    tol: u8,
-) -> Vec<ScrollRegion> {
-    if w == 0 || h < 8 || col_w == 0 {
-        return Vec::new();
-    }
-    let num_cols = w.div_ceil(col_w);
-    let col_step = (num_cols / 16).max(4);
-    let mut shifts = Vec::with_capacity(num_cols as usize);
-
-    for ci in 0..num_cols {
-        let dy = if ci % col_step == 0 {
-            let x0 = ci * col_w;
-            let cw = col_w.min(w - x0);
-            detect_column_shift(prev, curr, w, h, x0, cw, tol)
-        } else {
-            shifts.last().copied().unwrap_or(0)
-        };
-        shifts.push(dy);
-    }
-    merge_column_shifts(&shifts, w, col_w)
-}
-
-fn merge_column_shifts(shifts: &[i32], w: u32, col_w: u32) -> Vec<ScrollRegion> {
-    let mut regions: Vec<ScrollRegion> = Vec::new();
-    for (ci, &dy) in shifts.iter().enumerate() {
-        let x0 = (ci as u32) * col_w;
-        let cw = col_w.min(w - x0);
-        if let Some(last) = regions.last_mut() {
-            if last.dy == dy {
-                last.w += cw;
-                continue;
-            }
-        }
-        regions.push(ScrollRegion { x: x0, w: cw, dy });
-    }
-    regions
-}
-
-#[allow(clippy::too_many_arguments)]
-fn detect_column_shift(prev: &[u8], curr: &[u8], w: u32, h: u32, x0: u32, cw: u32, tol: u8) -> i32 {
-    let mut prev_hashes: Vec<(u64, u32)> = (0..h)
-        .map(|y| (hash_row_slice(prev, w, y, x0, cw, tol), y))
-        .collect();
-    prev_hashes.sort_unstable_by_key(|&(hash, _)| hash);
-
-    // Keep only unique hashes in prev.
-    let mut unique: Vec<(u64, u32)> = Vec::with_capacity(h as usize);
-    let mut i = 0;
-    while i < prev_hashes.len() {
-        let mut j = i + 1;
-        while j < prev_hashes.len() && prev_hashes[j].0 == prev_hashes[i].0 {
-            j += 1;
-        }
-        if j == i + 1 {
-            unique.push(prev_hashes[i]);
-        }
-        i = j;
-    }
-
-    let mut deltas: Vec<i32> = Vec::new();
-    for y in 0..h {
-        let hash = hash_row_slice(curr, w, y, x0, cw, tol);
-        if let Ok(idx) = unique.binary_search_by_key(&hash, |&(h, _)| h) {
-            deltas.push(unique[idx].1 as i32 - y as i32);
-        }
-    }
-    if deltas.is_empty() {
-        return 0;
-    }
-    deltas.sort_unstable();
-
-    let mut best_dy = 0i32;
-    let mut best_votes = 0u32;
-    let mut k = 0;
-    while k < deltas.len() {
-        let mut m = k + 1;
-        while m < deltas.len() && deltas[m] == deltas[k] {
-            m += 1;
-        }
-        let votes = (m - k) as u32;
-        if votes > best_votes {
-            best_votes = votes;
-            best_dy = deltas[k];
-        }
-        k = m;
-    }
-
-    if best_votes >= (h / 6).max(4) {
-        best_dy
-    } else {
-        0
-    }
-}
-
-fn hash_row_slice(rgb: &[u8], w: u32, y: u32, x0: u32, cw: u32, tol: u8) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    let start = ((y * w + x0) * 3) as usize;
-    let end = start + (cw * 3) as usize;
-    let slice = &rgb[start..end];
-    if tol > 0 {
-        for &b in slice {
-            h ^= (b >> 3) as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        return h;
-    }
-    let mut i = 0;
-    while i + 8 <= slice.len() {
-        let word = u64::from_ne_bytes(slice[i..i + 8].try_into().unwrap());
-        h ^= word;
-        h = h.wrapping_mul(0x100000001b3);
-        i += 8;
-    }
-    while i < slice.len() {
-        h ^= slice[i] as u64;
-        h = h.wrapping_mul(0x100000001b3);
-        i += 1;
-    }
-    h
-}
-
-fn find_changed_rects(
-    prev: &[u8],
-    curr: &[u8],
-    w: u32,
-    h: u32,
-    exposed: Option<ExposedBand>,
-    tol: u8,
-) -> (usize, Vec<ChangedRect>) {
-    let row_bytes = (w * 3) as usize;
-    let mut changed_px = 0usize;
-    let mut rects = Vec::new();
-    // (y0, min_x, max_x, is_exposed)
-    let mut active: Option<(u32, u32, u32, bool)> = None;
-
-    for y in 0..h {
-        let off = (y as usize) * row_bytes;
-        let exp_x = exposed.and_then(|e| {
-            if y >= e.y0 && y < e.y1 {
-                Some((e.x0, e.x1))
-            } else {
-                None
-            }
-        });
-        let in_exposed = exp_x.is_some();
-        let row_span = match exp_x {
-            Some((0, x1)) if x1 == w => Some((0, w)),
-            Some((ex0, ex1)) => {
-                match diff_row_x_span(
-                    &prev[off..off + row_bytes],
-                    &curr[off..off + row_bytes],
-                    tol,
-                ) {
-                    Some((dx0, dx1)) => Some((ex0.min(dx0), ex1.max(dx1))),
-                    None => Some((ex0, ex1)),
-                }
-            }
-            None => diff_row_x_span(
-                &prev[off..off + row_bytes],
-                &curr[off..off + row_bytes],
-                tol,
-            ),
-        };
-        if let Some((rx0, rx1)) = row_span {
-            let row_w = rx1 - rx0;
-            let should_flush = match active {
-                Some((_, min_x, max_x, act_exp)) => {
-                    let old_w = max_x - min_x;
-                    let merged_w = max_x.max(rx1) - min_x.min(rx0);
-                    in_exposed != act_exp || merged_w > old_w * 2 || old_w > row_w * 2
-                }
-                None => false,
-            };
-            if should_flush {
-                if let Some((y0, min_x, max_x, _)) = active.take() {
-                    let rw = max_x - min_x;
-                    let rh = y - y0;
-                    changed_px += (rw as usize) * (rh as usize);
-                    rects.push(ChangedRect {
-                        x: min_x,
-                        y: y0,
-                        w: rw,
-                        h: rh,
-                    });
-                }
-            }
-            match active {
-                Some((y0, min_x, max_x, act_exp)) => {
-                    active = Some((y0, min_x.min(rx0), max_x.max(rx1), act_exp));
-                }
-                None => {
-                    active = Some((y, rx0, rx1, in_exposed));
-                }
-            }
-        } else if let Some((y0, min_x, max_x, _)) = active.take() {
-            let rw = max_x - min_x;
-            let rh = y - y0;
-            changed_px += (rw as usize) * (rh as usize);
-            rects.push(ChangedRect {
-                x: min_x,
-                y: y0,
-                w: rw,
-                h: rh,
-            });
-        }
-    }
-    if let Some((y0, min_x, max_x, _)) = active {
-        let rw = max_x - min_x;
-        let rh = h - y0;
-        rects.push(ChangedRect {
-            x: min_x,
-            y: y0,
-            w: rw,
-            h: rh,
-        });
-    }
-    let _ = changed_px;
-    coalesce_changed_rects(rects, 8)
-}
-
-fn coalesce_changed_rects(rects: Vec<ChangedRect>, max_gap: u32) -> (usize, Vec<ChangedRect>) {
-    let mut merged: Vec<ChangedRect> = Vec::with_capacity(rects.len());
-    for r in rects {
-        if let Some(last) = merged.last_mut() {
-            let v_gap = r.y.saturating_sub(last.y + last.h);
-            let nx0 = last.x.min(r.x);
-            let nx1 = (last.x + last.w).max(r.x + r.w);
-            let nw = nx1 - nx0;
-            let max_w = last.w.max(r.w);
-            if v_gap <= max_gap && nw * 2 <= max_w * 3 {
-                last.x = nx0;
-                last.w = nw;
-                last.h = (r.y + r.h) - last.y;
-                continue;
-            }
-        }
-        merged.push(r);
-    }
-    let changed_px = merged.iter().map(|r| (r.w as usize) * (r.h as usize)).sum();
-    (changed_px, merged)
-}
-
-fn first_diff_byte_tol(prev_row: &[u8], curr_row: &[u8], tol: u8) -> Option<usize> {
-    let (ac, ar) = prev_row.as_chunks::<16>();
-    let (bc, br) = curr_row.as_chunks::<16>();
-    for (ci, (x, y)) in ac.iter().zip(bc.iter()).enumerate() {
-        if chunk16_differs(x, y, tol) {
-            let rel = x
-                .iter()
-                .zip(y.iter())
-                .position(|(&a, &b)| a.abs_diff(b) > tol)?;
-            return Some(ci * 16 + rel);
-        }
-    }
-    let rel = ar
-        .iter()
-        .zip(br.iter())
-        .position(|(&a, &b)| a.abs_diff(b) > tol)?;
-    Some(ac.len() * 16 + rel)
-}
-
-fn last_diff_byte_tol(prev_row: &[u8], curr_row: &[u8], tol: u8, first: usize) -> usize {
-    let (ac, ar) = prev_row.as_chunks::<16>();
-    let (bc, br) = curr_row.as_chunks::<16>();
-    if let Some(rel) = ar
-        .iter()
-        .zip(br.iter())
-        .rposition(|(&a, &b)| a.abs_diff(b) > tol)
-    {
-        return ac.len() * 16 + rel;
-    }
-    for ci in (first / 16..ac.len()).rev() {
-        if chunk16_differs(&ac[ci], &bc[ci], tol) {
-            if let Some(rel) = ac[ci]
-                .iter()
-                .zip(bc[ci].iter())
-                .rposition(|(&a, &b)| a.abs_diff(b) > tol)
-            {
-                return ci * 16 + rel;
-            }
-        }
-    }
-    first
-}
-
-fn diff_row_x_span(prev_row: &[u8], curr_row: &[u8], tol: u8) -> Option<(u32, u32)> {
-    if prev_row == curr_row {
-        return None;
-    }
-    if tol == 0 {
-        let first = prev_row
-            .iter()
-            .zip(curr_row.iter())
-            .position(|(a, b)| a != b)?;
-        let last = prev_row
-            .iter()
-            .zip(curr_row.iter())
-            .rposition(|(a, b)| a != b)?;
-        return Some(((first / 3) as u32, (last / 3) as u32 + 1));
-    }
-    let first = first_diff_byte_tol(prev_row, curr_row, tol)?;
-    let last = last_diff_byte_tol(prev_row, curr_row, tol, first);
-    Some(((first / 3) as u32, (last / 3) as u32 + 1))
 }
 
 #[cfg(test)]

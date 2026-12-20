@@ -1,4 +1,5 @@
-use crate::base64;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Modifiers {
@@ -64,12 +65,8 @@ enum State {
     Ground,
     Esc,
     Csi(Vec<u8>),
-    Osc(Vec<u8>),
-    OscEsc(Vec<u8>),
-    Apc(Vec<u8>),
-    ApcEsc(Vec<u8>),
-    Dcs(Vec<u8>),
-    DcsEsc(Vec<u8>),
+    Osc { buf: Vec<u8>, saw_esc: bool },
+    IgnoreUntilSt { saw_esc: bool },
     Paste(Vec<u8>),
 }
 
@@ -117,57 +114,33 @@ impl InputParser {
                         self.state = State::Csi(buf);
                     }
                 }
-                State::Osc(mut buf) => {
-                    if b == 0x07 {
+                State::Osc { mut buf, saw_esc } => {
+                    if saw_esc {
+                        if b == b'\\' {
+                            self.handle_osc(&buf, &mut out);
+                        } else {
+                            buf.push(0x1b);
+                            buf.push(b);
+                            self.state = State::Osc {
+                                buf,
+                                saw_esc: false,
+                            };
+                        }
+                    } else if b == 0x07 {
                         self.handle_osc(&buf, &mut out);
                     } else if b == 0x1b {
-                        self.state = State::OscEsc(buf);
+                        self.state = State::Osc { buf, saw_esc: true };
                     } else {
                         buf.push(b);
-                        self.state = State::Osc(buf);
+                        self.state = State::Osc {
+                            buf,
+                            saw_esc: false,
+                        };
                     }
                 }
-                State::OscEsc(mut buf) => {
-                    if b == b'\\' {
-                        self.handle_osc(&buf, &mut out);
-                    } else {
-                        buf.push(0x1b);
-                        buf.push(b);
-                        self.state = State::Osc(buf);
-                    }
-                }
-                State::Apc(mut buf) => {
-                    if b == 0x1b {
-                        self.state = State::ApcEsc(buf);
-                    } else {
-                        buf.push(b);
-                        self.state = State::Apc(buf);
-                    }
-                }
-                State::ApcEsc(mut buf) => {
-                    if b == b'\\' {
-                        // Ignore async APC replies during runtime.
-                    } else {
-                        buf.push(0x1b);
-                        buf.push(b);
-                        self.state = State::Apc(buf);
-                    }
-                }
-                State::Dcs(mut buf) => {
-                    if b == 0x1b {
-                        self.state = State::DcsEsc(buf);
-                    } else {
-                        buf.push(b);
-                        self.state = State::Dcs(buf);
-                    }
-                }
-                State::DcsEsc(mut buf) => {
-                    if b == b'\\' {
-                        // Ignore DCS replies during runtime.
-                    } else {
-                        buf.push(0x1b);
-                        buf.push(b);
-                        self.state = State::Dcs(buf);
+                State::IgnoreUntilSt { saw_esc } => {
+                    if !(saw_esc && b == b'\\') {
+                        self.state = State::IgnoreUntilSt { saw_esc: b == 0x1b };
                     }
                 }
                 State::Paste(mut buf) => {
@@ -188,9 +161,13 @@ impl InputParser {
     fn handle_esc(&mut self, b: u8, out: &mut Vec<TermEvent>) {
         match b {
             b'[' => self.state = State::Csi(Vec::new()),
-            b']' => self.state = State::Osc(Vec::new()),
-            b'_' => self.state = State::Apc(Vec::new()),
-            b'P' => self.state = State::Dcs(Vec::new()),
+            b']' => {
+                self.state = State::Osc {
+                    buf: Vec::new(),
+                    saw_esc: false,
+                }
+            }
+            b'_' | b'P' => self.state = State::IgnoreUntilSt { saw_esc: false },
             0x1b => {
                 out.push(TermEvent::Key(KeyEvent {
                     code: KeyCode::Esc,
@@ -329,7 +306,8 @@ impl InputParser {
         let s = String::from_utf8_lossy(buf);
         if let Some(rest) = s.strip_prefix("52;") {
             if let Some((_sel, b64)) = rest.split_once(';') {
-                if let Ok(bytes) = base64::decode(b64) {
+                let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                if let Ok(bytes) = BASE64.decode(cleaned) {
                     out.push(TermEvent::ClipboardRead(
                         String::from_utf8_lossy(&bytes).into_owned(),
                     ));
@@ -385,18 +363,14 @@ fn parse_kitty_key(s: &str) -> Option<KeyEvent> {
         9 => KeyCode::Tab,
         127 => KeyCode::Backspace,
         _ => {
-            let cp = if mods.shift && !mods.ctrl && !mods.alt {
+            let shift_only = mods.shift && !mods.ctrl && !mods.alt;
+            let cp = if shift_only {
                 shifted_cp.unwrap_or(base_cp)
             } else {
                 base_cp
             };
             let mut ch = char::from_u32(cp)?;
-            if mods.shift
-                && !mods.ctrl
-                && !mods.alt
-                && shifted_cp.is_none()
-                && ch.is_ascii_lowercase()
-            {
+            if shift_only && shifted_cp.is_none() && ch.is_ascii_lowercase() {
                 ch = ch.to_ascii_uppercase();
             }
             KeyCode::Char(ch)

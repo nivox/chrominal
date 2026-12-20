@@ -9,16 +9,21 @@ pub struct TermSize {
     pub height_px: u16,
 }
 
+fn ioctl_winsize() -> Result<libc::winsize, String> {
+    let mut ws = unsafe { std::mem::zeroed::<libc::winsize>() };
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if rc != 0 || ws.ws_col == 0 || ws.ws_row == 0 {
+        return Err(format!(
+            "TIOCGWINSZ failed or returned 0 size: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(ws)
+}
+
 impl TermSize {
     pub fn query() -> Result<Self, String> {
-        let mut ws = unsafe { std::mem::zeroed::<libc::winsize>() };
-        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-        if rc != 0 || ws.ws_col == 0 || ws.ws_row == 0 {
-            return Err(format!(
-                "TIOCGWINSZ failed or returned 0 size: {}",
-                io::Error::last_os_error()
-            ));
-        }
+        let ws = ioctl_winsize()?;
         let mut size = Self {
             cols: ws.ws_col,
             rows: ws.ws_row,
@@ -39,14 +44,7 @@ impl TermSize {
 
     /// Non-blocking resize check via `TIOCGWINSZ` only (never queries stdin).
     pub fn poll_ioctl(cached_cell_px: (u16, u16)) -> Result<Self, String> {
-        let mut ws = unsafe { std::mem::zeroed::<libc::winsize>() };
-        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-        if rc != 0 || ws.ws_col == 0 || ws.ws_row == 0 {
-            return Err(format!(
-                "TIOCGWINSZ failed or returned 0 size: {}",
-                io::Error::last_os_error()
-            ));
-        }
+        let ws = ioctl_winsize()?;
         let width_px = if ws.ws_xpixel > 0 {
             ws.ws_xpixel
         } else {

@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use crate::base64;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 
 pub const CURSOR_IMAGE_ID: u32 = 950_000;
 pub const CURSOR_Z: i32 = -1;
@@ -53,6 +54,22 @@ impl VisualCursor {
         }
     }
 
+    fn ensure_sprite_uploaded(&mut self, kind: SpriteKind, w: u32, h: u32, out: &mut Vec<u8>) {
+        if self.uploaded == Some(kind) {
+            return;
+        }
+        let rgba = match kind {
+            SpriteKind::Pointer(size) => pointer_sprite_rgba(size),
+            SpriteKind::Caret(cw, ch) => caret_sprite_rgba(cw, ch),
+        };
+        let b64 = BASE64.encode(&rgba);
+        out.extend_from_slice(
+            format!("\x1b_Ga=t,f=32,t=d,s={w},v={h},i={CURSOR_IMAGE_ID},q=2;{b64}\x1b\\")
+                .as_bytes(),
+        );
+        self.uploaded = Some(kind);
+    }
+
     pub fn encode_show(
         &mut self,
         cell_w: u16,
@@ -62,16 +79,7 @@ impl VisualCursor {
         out: &mut Vec<u8>,
     ) {
         let size = scaled_sprite_size(scale);
-        let kind = SpriteKind::Pointer(size);
-        if self.uploaded != Some(kind) {
-            let rgba = pointer_sprite_rgba(size);
-            let b64 = base64::encode(&rgba);
-            out.extend_from_slice(
-                format!("\x1b_Ga=t,f=32,t=d,s={size},v={size},i={CURSOR_IMAGE_ID},q=2;{b64}\x1b\\")
-                    .as_bytes(),
-            );
-            self.uploaded = Some(kind);
-        }
+        self.ensure_sprite_uploaded(SpriteKind::Pointer(size), size, size, out);
         self.encode_place(cell_w, cell_h, row_offset, scale, out);
     }
 
@@ -87,16 +95,7 @@ impl VisualCursor {
         let h_css = height_css.max(10) as f64;
         let h = (h_css * scale).round().clamp(10.0, 96.0) as u32;
         let w = (h_css * 0.55 * scale).round().clamp(8.0, 36.0) as u32;
-        let kind = SpriteKind::Caret(w, h);
-        if self.uploaded != Some(kind) {
-            let rgba = caret_sprite_rgba(w, h);
-            let b64 = base64::encode(&rgba);
-            out.extend_from_slice(
-                format!("\x1b_Ga=t,f=32,t=d,s={w},v={h},i={CURSOR_IMAGE_ID},q=2;{b64}\x1b\\")
-                    .as_bytes(),
-            );
-            self.uploaded = Some(kind);
-        }
+        self.ensure_sprite_uploaded(SpriteKind::Caret(w, h), w, h, out);
         self.encode_place(cell_w, cell_h, row_offset, scale, out);
     }
 

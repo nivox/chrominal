@@ -135,16 +135,7 @@ impl RawTty {
 
 impl Drop for RawTty {
     fn drop(&mut self) {
-        if self.in_alt_screen {
-            let mut out = io::stdout().lock();
-            let _ = out.write_all(
-                b"\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[<u\x1b[?2004l\x1b[?1000;1003;1006;1016l\x1b[?1004l\x1b[?25h\x1b[?1049l",
-            );
-            let _ = out.flush();
-        }
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.orig);
-        }
+        self.suspend_for_child();
     }
 }
 
