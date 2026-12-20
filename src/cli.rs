@@ -4,6 +4,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 
 pub const DEFAULT_URL: &str = "about:blank";
+pub const DEFAULT_HINT_SCALE: f64 = 1.5;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct CliArgs {
     pub chrome: Option<String>,
     pub scale: Option<f64>,
     pub render_scale: RenderScale,
+    pub hint_scale: f64,
     pub format: ScreencastFormat,
     pub quality: u8,
     pub max_fps: u8,
@@ -49,6 +51,7 @@ impl Default for CliArgs {
             chrome: None,
             scale: None,
             render_scale: RenderScale::Auto,
+            hint_scale: DEFAULT_HINT_SCALE,
             format: ScreencastFormat::Auto,
             quality: 85,
             max_fps: 30,
@@ -82,6 +85,10 @@ struct RawCli {
     /// Chrome render DPR (default: auto; e.g. 1.0 to save CPU on HiDPI; env: CHROMINAL_RENDER_SCALE)
     #[arg(long, value_name = "auto|f64", value_parser = parse_render_scale)]
     render_scale: Option<RenderScale>,
+
+    /// Hint badge and font scale factor (default: 1.5; env: CHROMINAL_HINT_SCALE)
+    #[arg(long, value_name = "f64", value_parser = parse_hint_scale)]
+    hint_scale: Option<f64>,
 
     /// Screencast image format (default: auto; env: CHROMINAL_FORMAT)
     #[arg(long, value_name = "auto|png|jpeg", value_parser = parse_format)]
@@ -190,6 +197,11 @@ where
         None => env_opt(&env_lookup, "CHROMINAL_RENDER_SCALE", parse_render_scale)?
             .unwrap_or(RenderScale::Auto),
     };
+    let hint_scale = match raw.hint_scale {
+        Some(v) => v,
+        None => env_opt(&env_lookup, "CHROMINAL_HINT_SCALE", parse_hint_scale)?
+            .unwrap_or(DEFAULT_HINT_SCALE),
+    };
     let format = match raw.format {
         Some(v) => v,
         None => env_opt(&env_lookup, "CHROMINAL_FORMAT", parse_format)?
@@ -220,6 +232,7 @@ where
         chrome,
         scale,
         render_scale,
+        hint_scale,
         format,
         quality,
         max_fps,
@@ -293,6 +306,16 @@ fn parse_after_click(raw: &str) -> Result<ClickBehavior, String> {
     }
 }
 
+fn parse_hint_scale(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --hint-scale value: {raw}"))?;
+    if !val.is_finite() || !(0.5..=4.0).contains(&val) {
+        return Err(format!("--hint-scale must be between 0.5 and 4.0: {raw}"));
+    }
+    Ok(val)
+}
+
 fn parse_scale(raw: &str) -> Result<f64, String> {
     let val: f64 = raw
         .parse()
@@ -323,6 +346,7 @@ mod tests {
         assert_eq!(cli.url, DEFAULT_URL);
         assert_eq!(cli.scale, None);
         assert_eq!(cli.render_scale, RenderScale::Auto);
+        assert_eq!(cli.hint_scale, DEFAULT_HINT_SCALE);
         assert_eq!(cli.max_fps, 30);
         assert!(!cli.no_top_bar);
         assert!(!cli.whole_frame);
@@ -334,6 +358,7 @@ mod tests {
                 ("CHROMINAL_CHROME", "/usr/bin/chromium"),
                 ("CHROMINAL_SCALE", "1.5"),
                 ("CHROMINAL_RENDER_SCALE", "1.0"),
+                ("CHROMINAL_HINT_SCALE", "2.0"),
                 ("CHROMINAL_MAX_FPS", "15"),
                 ("CHROMINAL_TRANSFER", "png"),
             ],
@@ -342,6 +367,7 @@ mod tests {
         assert_eq!(cli.chrome.as_deref(), Some("/usr/bin/chromium"));
         assert_eq!(cli.scale, Some(1.5));
         assert_eq!(cli.render_scale, RenderScale::Fixed(1.0));
+        assert_eq!(cli.hint_scale, 2.0);
         assert_eq!(cli.max_fps, 15);
         assert!(cli.whole_frame);
         assert_eq!(cli.url, "https://example.com");
@@ -355,6 +381,7 @@ mod tests {
                 "/opt/chrome",
                 "--scale=2.5",
                 "--render-scale=1.0",
+                "--hint-scale=1.25",
                 "--format=jpeg",
                 "--quality",
                 "80",
@@ -365,12 +392,17 @@ mod tests {
                 "--whole-frame",
                 "http://localhost:8080",
             ],
-            &[("CHROMINAL_SCALE", "1.0"), ("CHROMINAL_MAX_FPS", "30")],
+            &[
+                ("CHROMINAL_SCALE", "1.0"),
+                ("CHROMINAL_HINT_SCALE", "2.0"),
+                ("CHROMINAL_MAX_FPS", "30"),
+            ],
         )
         .unwrap();
         assert_eq!(cli.chrome.as_deref(), Some("/opt/chrome"));
         assert_eq!(cli.scale, Some(2.5));
         assert_eq!(cli.render_scale, RenderScale::Fixed(1.0));
+        assert_eq!(cli.hint_scale, 1.25);
         assert_eq!(cli.format, ScreencastFormat::Jpeg);
         assert_eq!(cli.quality, 80);
         assert_eq!(cli.max_fps, 12);
@@ -385,6 +417,11 @@ mod tests {
         assert!(parse(&["--render-scale", "0.1"], &[]).is_err());
         assert!(parse(&["--render-scale", "5.0"], &[]).is_err());
         assert!(parse(&["--render-scale", "bogus"], &[]).is_err());
+        assert!(parse(&["--hint-scale", "0"], &[]).is_err());
+        assert!(parse(&["--hint-scale", "0.4"], &[]).is_err());
+        assert!(parse(&["--hint-scale", "4.1"], &[]).is_err());
+        assert!(parse(&["--hint-scale", "nan"], &[]).is_err());
+        assert!(parse(&["--hint-scale", "bogus"], &[]).is_err());
         assert_eq!(
             parse(&["--render-scale", "auto"], &[])
                 .unwrap()
@@ -410,6 +447,7 @@ mod tests {
             "https://example.com"
         );
         assert!(usage().contains("--render-scale"));
+        assert!(usage().contains("--hint-scale"));
     }
 
     #[test]

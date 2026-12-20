@@ -398,12 +398,6 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
             },
         );
 
-        if let Some(ref hs) = state.hints {
-            hints::render_hints(frame, area, hs);
-        } else if let Some(hs) = state.jump.as_ref().and_then(|j| j.hints.as_ref()) {
-            hints::render_hints(frame, area, hs);
-        }
-
         if let Overlay::Picker(ref picker) = state.overlay {
             picker.render(frame, area);
         } else if let Overlay::Dialog(ref dlg) = state.overlay {

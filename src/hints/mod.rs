@@ -1,5 +1,6 @@
 mod layout;
 mod scripts;
+mod sprite;
 
 use layout::assign_cells_subset;
 #[cfg(test)]
@@ -13,12 +14,8 @@ pub use scripts::{
     search_page_js, text_jump_query_js, HINTS_QUERY_JS, INPUTS_QUERY_JS, LINKS_QUERY_JS,
     LINK_JUMP_CLEAR_HIGHLIGHT_JS, OUTLINE_QUERY_JS,
 };
+pub use sprite::HintOverlay;
 
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -144,11 +141,17 @@ pub struct HintTarget {
     pub y: i32,
     pub left: i32,
     pub top: i32,
+    pub anchor_x: f64,
+    pub anchor_y: f64,
     pub editable: bool,
     pub href: String,
     pub priority: i32,
     pub col: u16,
     pub row: u16,
+    pub px_x: u32,
+    pub px_y: u32,
+    pub px_w: u32,
+    pub px_h: u32,
     pub visible: bool,
 }
 
@@ -160,6 +163,7 @@ pub struct GridMetrics {
     pub cols: u16,
     pub rows: u16,
     pub scale: f64,
+    pub hint_scale: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -184,12 +188,18 @@ impl HintSession {
         }
         let mut targets = Vec::with_capacity(arr.len());
         for item in arr {
+            let x = item.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let y = item.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let left = item.get("left").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let top = item.get("top").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             targets.push(HintTarget {
                 label: String::new(),
-                x: item.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                y: item.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                left: item.get("left").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                top: item.get("top").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                x,
+                y,
+                left,
+                top,
+                anchor_x: left as f64,
+                anchor_y: y.min(top.saturating_add(16)) as f64,
                 editable: item
                     .get("editable")
                     .and_then(|v| v.as_bool())
@@ -202,6 +212,10 @@ impl HintSession {
                 priority: item.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                 col: 0,
                 row: 0,
+                px_x: 0,
+                px_y: 0,
+                px_w: 0,
+                px_h: 0,
                 visible: true,
             });
         }
@@ -221,6 +235,10 @@ impl HintSession {
             scroll_y,
             grid,
         })
+    }
+
+    pub fn hint_scale(&self) -> f64 {
+        self.grid.hint_scale
     }
 
     pub fn matching(&self) -> Vec<&HintTarget> {
@@ -267,42 +285,6 @@ impl HintSession {
     }
 }
 
-pub fn render_hints(frame: &mut Frame, area: Rect, session: &HintSession) {
-    let pill_bg = Color::Rgb(245, 205, 50);
-    let matched_fg = Color::Rgb(120, 100, 30);
-    let active_fg = Color::Rgb(15, 15, 20);
-
-    for t in session.matching() {
-        if !t.visible {
-            continue;
-        }
-        let w = t.label.len() as u16;
-        if t.row >= area.height || t.col + w > area.width {
-            continue;
-        }
-        let rect = Rect::new(t.col, t.row, w, 1);
-        let matched_len = session.typed.len().min(t.label.len());
-        let (prefix, rest) = t.label.split_at(matched_len);
-        let line = Line::from(vec![
-            Span::styled(
-                prefix.to_ascii_uppercase(),
-                Style::default()
-                    .fg(matched_fg)
-                    .bg(pill_bg)
-                    .add_modifier(Modifier::DIM),
-            ),
-            Span::styled(
-                rest.to_ascii_uppercase(),
-                Style::default()
-                    .fg(active_fg)
-                    .bg(pill_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(line), rect);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,11 +324,17 @@ mod tests {
             y: top + 4,
             left,
             top,
+            anchor_x: left as f64,
+            anchor_y: (top + 4) as f64,
             editable: false,
             href: String::new(),
             priority: 0,
             col: 0,
             row: 0,
+            px_x: 0,
+            px_y: 0,
+            px_w: 0,
+            px_h: 0,
             visible: true,
         }
     }
@@ -360,46 +348,44 @@ mod tests {
             cols: 80,
             rows: 24,
             scale: 1.0,
+            hint_scale: 1.0,
         };
-        // Two targets at identical position: must not overlap or touch on the same row.
+        // Two targets at identical position: must not overlap and keep >= 2px gap.
         let mut targets = vec![mk_target("sa", 80, 16), mk_target("sd", 80, 16)];
         assign_cells(&mut targets, grid);
         assert!(targets[0].visible && targets[1].visible);
-        if targets[0].row == targets[1].row {
-            let gap = targets[1].col.abs_diff(targets[0].col);
-            assert!(
-                gap >= 3,
-                "expected >=1 empty cell between 2-char pills, got {targets:?}"
-            );
-        }
+        let a = &targets[0];
+        let b = &targets[1];
+        let horiz_sep = b.px_x >= a.px_x + a.px_w + 2 || a.px_x >= b.px_x + b.px_w + 2;
+        let vert_sep = b.px_y >= a.px_y + a.px_h + 2 || a.px_y >= b.px_y + b.px_h + 2;
+        assert!(
+            horiz_sep || vert_sep,
+            "pills overlapped or lacked gap: a={a:?} b={b:?}"
+        );
 
-        // Second target starting 1 cell left of first pill must not partially overlap it.
+        // Second target starting 8px left of first pill (within 17px pill width) must not overlap.
         let mut overlap = vec![mk_target("sa", 80, 16), mk_target("sd", 72, 16)];
         assign_cells(&mut overlap, grid);
         assert!(overlap[0].visible && overlap[1].visible);
-        if overlap[0].row == overlap[1].row {
-            let a0 = overlap[0].col;
-            let a1 = a0 + 2;
-            let b0 = overlap[1].col;
-            let b1 = b0 + 2;
-            assert!(
-                b1 < a0 || a1 < b0,
-                "pills touched or overlapped: {overlap:?}"
-            );
-        }
+        let a = &overlap[0];
+        let b = &overlap[1];
+        let horiz_sep = b.px_x >= a.px_x + a.px_w + 2 || a.px_x >= b.px_x + b.px_w + 2;
+        let vert_sep = b.px_y >= a.px_y + a.px_h + 2 || a.px_y >= b.px_y + b.px_h + 2;
+        assert!(horiz_sep || vert_sep, "pills overlapped: {overlap:?}");
     }
 
     #[test]
     fn hidden_dense_hint_reappears_when_filtered() {
+        // Only 1 usable row (16px tall, 40px wide): fits at most 2 two-char pills (17px each + 2px gap = 36px).
         let grid = GridMetrics {
             cell_w: 8,
             cell_h: 16,
             row_offset: 1,
-            cols: 6,
+            cols: 5,
             rows: 3,
             scale: 1.0,
+            hint_scale: 1.0,
         };
-        // Only 1 usable row (row 1) of width 6 -> fits at most 2 two-char pills with 1-cell gap.
         let raw = serde_json::json!({
             "items": [
                 { "x": 4, "y": 4, "left": 0, "top": 0, "editable": false, "href": "" },
@@ -478,6 +464,7 @@ mod tests {
             cols: 80,
             rows: 30,
             scale: 1.0,
+            hint_scale: 1.0,
         };
         let raw = serde_json::json!({
             "items": [
@@ -546,9 +533,10 @@ mod tests {
                 target: mk_target("", i * 10, 20),
                 words: vec![JumpWord {
                     text: "the".into(),
-                    left: i * 10,
-                    top: 20,
+                    left: (i * 10) as f64,
+                    cy: 20.0,
                     char_w: 8.0,
+                    rights: Vec::new(),
                 }],
             })
             .collect();
@@ -556,5 +544,209 @@ mod tests {
             compute_jump_hints(&many, "t", 0, 0, grid),
             JumpMatchResult::TooMany
         ));
+    }
+
+    #[test]
+    fn jump_hints_place_pixel_exact_across_zoom_and_dpi() {
+        let raw = serde_json::json!({
+            "items": [
+                {
+                    "x": 220, "y": 65, "left": 210, "top": 58, "priority": 100,
+                    "words": [{
+                        "text": "already", "left": 210.0, "top": 58.0, "cy": 65.5, "charW": 7.0,
+                        "rights": [215.2, 221.4]
+                    }]
+                },
+                {
+                    "x": 650, "y": 65, "left": 635, "top": 58, "priority": 50,
+                    "words": [{
+                        "text": "alphaxiv", "left": 635.0, "top": 58.0, "cy": 65.5, "charW": 6.0,
+                        "rights": [641.0, 646.2]
+                    }]
+                }
+            ],
+            "scrollX": 0,
+            "scrollY": 0
+        })
+        .to_string();
+        let (cands, sx, sy) = parse_jump_candidates_json(&raw);
+
+        // 1x at 100% zoom: badge is 11x13, vp_top = 20.
+        let grid_100 = GridMetrics {
+            cell_w: 10,
+            cell_h: 20,
+            row_offset: 1,
+            cols: 120,
+            rows: 40,
+            scale: 1.0,
+            hint_scale: 1.0,
+        };
+        let JumpMatchResult::Hints(s100) = compute_jump_hints(&cands, "al", sx, sy, grid_100)
+        else {
+            panic!("expected Hints");
+        };
+        assert_eq!((s100.targets[0].px_w, s100.targets[0].px_h), (11, 13));
+        assert_eq!(s100.targets[0].px_x, 221);
+        // vp_top(20) + round(65.5) - 13/2 = 20 + 66 - 6 = 80
+        assert_eq!(s100.targets[0].px_y, 80);
+        assert_eq!(s100.targets[1].px_x, 646);
+        assert_eq!(s100.targets[1].px_y, 80);
+
+        // 1x at 80% zoom: badge stays fixed 11x13, coordinates scale cleanly by 0.8.
+        let grid_80 = GridMetrics {
+            scale: 0.8,
+            ..grid_100
+        };
+        let JumpMatchResult::Hints(s80) = compute_jump_hints(&cands, "al", sx, sy, grid_80) else {
+            panic!("expected Hints");
+        };
+        assert_eq!((s80.targets[0].px_w, s80.targets[0].px_h), (11, 13));
+        assert_eq!(s80.targets[0].px_x, (221.4_f64 * 0.8).round() as u32);
+        assert_eq!(
+            s80.targets[0].px_y,
+            20 + (65.5_f64 * 0.8).round() as u32 - 6
+        );
+
+        // 2x Retina: badge scales to 22x26 purely from cell dimensions.
+        let grid_2x = GridMetrics {
+            cell_w: 16,
+            cell_h: 32,
+            row_offset: 1,
+            cols: 120,
+            rows: 36,
+            scale: 2.0,
+            hint_scale: 1.0,
+        };
+        let JumpMatchResult::Hints(s2x) = compute_jump_hints(&cands, "al", sx, sy, grid_2x) else {
+            panic!("expected Hints");
+        };
+        assert_eq!((s2x.targets[0].px_w, s2x.targets[0].px_h), (22, 26));
+        assert_eq!(s2x.targets[0].px_x, (221.4_f64 * 2.0).round() as u32);
+
+        // Verify HintOverlay emits upload, sub-cell placement (z=-2), and delete-by-z on clear.
+        let mut overlay = HintOverlay::new();
+        let ts = crate::term::size::TermSize {
+            cols: 120,
+            rows: 40,
+            width_px: 1200,
+            height_px: 800,
+        };
+        let mut out = Vec::new();
+        overlay.sync(Some(&s100), ts, &mut out);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("a=t,f=32,t=d,s=11,v=13,i=960000"));
+        assert!(text.contains("a=p,i=960000,p=1,X=1,Y=0,q=2,C=1,z=-2"));
+
+        // Second identical sync emits 0 bytes.
+        out.clear();
+        overlay.sync(Some(&s100), ts, &mut out);
+        assert!(out.is_empty());
+
+        // Clearing emits delete-by-z.
+        overlay.sync(None, ts, &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("a=d,d=z,z=-2,q=2"));
+    }
+
+    #[test]
+    fn hint_scale_resizes_badges_and_rasterizes_fractionally() {
+        let raw = serde_json::json!({
+            "items": [
+                {
+                    "x": 220, "y": 65, "left": 210, "top": 58, "priority": 100,
+                    "words": [{
+                        "text": "already", "left": 210.0, "top": 58.0, "cy": 65.5, "charW": 7.0,
+                        "rights": [215.2, 221.4]
+                    }]
+                },
+                {
+                    "x": 650, "y": 65, "left": 635, "top": 58, "priority": 50,
+                    "words": [{
+                        "text": "alphaxiv", "left": 635.0, "top": 58.0, "cy": 65.5, "charW": 6.0,
+                        "rights": [641.0, 646.2]
+                    }]
+                }
+            ],
+            "scrollX": 0,
+            "scrollY": 0
+        })
+        .to_string();
+        let (cands, sx, sy) = parse_jump_candidates_json(&raw);
+
+        let grid_1x_default = GridMetrics {
+            cell_w: 10,
+            cell_h: 20,
+            row_offset: 1,
+            cols: 120,
+            rows: 40,
+            scale: 1.0,
+            hint_scale: crate::cli::DEFAULT_HINT_SCALE,
+        };
+        let JumpMatchResult::Hints(s1x) = compute_jump_hints(&cands, "al", sx, sy, grid_1x_default)
+        else {
+            panic!("expected Hints");
+        };
+        assert_eq!((s1x.targets[0].px_w, s1x.targets[0].px_h), (17, 20));
+
+        let grid_2x_default = GridMetrics {
+            cell_w: 16,
+            cell_h: 32,
+            row_offset: 1,
+            cols: 120,
+            rows: 36,
+            scale: 2.0,
+            hint_scale: crate::cli::DEFAULT_HINT_SCALE,
+        };
+        let JumpMatchResult::Hints(s2x) = compute_jump_hints(&cands, "al", sx, sy, grid_2x_default)
+        else {
+            panic!("expected Hints");
+        };
+        assert_eq!((s2x.targets[0].px_w, s2x.targets[0].px_h), (33, 39));
+
+        let grid_1x_2 = GridMetrics {
+            hint_scale: 2.0,
+            ..grid_1x_default
+        };
+        let JumpMatchResult::Hints(s1x_2) = compute_jump_hints(&cands, "al", sx, sy, grid_1x_2)
+        else {
+            panic!("expected Hints");
+        };
+        assert_eq!((s1x_2.targets[0].px_w, s1x_2.targets[0].px_h), (22, 26));
+
+        let grid_2x_2 = GridMetrics {
+            hint_scale: 2.0,
+            ..grid_2x_default
+        };
+        let JumpMatchResult::Hints(s2x_2) = compute_jump_hints(&cands, "al", sx, sy, grid_2x_2)
+        else {
+            panic!("expected Hints");
+        };
+        assert_eq!((s2x_2.targets[0].px_w, s2x_2.targets[0].px_h), (44, 52));
+
+        let mut overlay = HintOverlay::new();
+        let ts_1x = crate::term::size::TermSize {
+            cols: 120,
+            rows: 40,
+            width_px: 1200,
+            height_px: 800,
+        };
+        let mut out = Vec::new();
+        overlay.sync(Some(&s1x), ts_1x, &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("a=t,f=32,t=d,s=17,v=20,i=960000"));
+
+        let ts_2x = crate::term::size::TermSize {
+            cols: 120,
+            rows: 36,
+            width_px: 1920,
+            height_px: 1152,
+        };
+        out.clear();
+        overlay.sync(Some(&s2x), ts_2x, &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("a=t,f=32,t=d,s=33,v=39,i="));
+
+        let (w, h, rgba) = sprite::rasterize_badge_rgba("S", 0, 1.5);
+        assert_eq!((w, h), (17, 20));
+        assert_eq!(rgba.len(), (17 * 20 * 4) as usize);
+        assert_eq!(&rgba[0..4], &[45, 35, 10, 255]);
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 }

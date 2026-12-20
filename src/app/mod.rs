@@ -615,6 +615,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             let _ = terminal.clear();
             let mut reset_buf = Vec::new();
             layers.reset(&mut reset_buf);
+            state.hint_overlay.invalidate();
             if !reset_buf.is_empty() {
                 writer.submit(reset_buf);
             }
@@ -640,6 +641,17 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         if state.ui_dirty {
             draw_ui(&mut terminal, &mut state);
             frame_buf.extend_from_slice(&terminal.backend_mut().take_bytes());
+            let active_hints = if matches!(state.overlay, Overlay::None) {
+                state
+                    .hints
+                    .as_ref()
+                    .or_else(|| state.jump.as_ref().and_then(|j| j.hints.as_ref()))
+            } else {
+                None
+            };
+            let mut hint_overlay = std::mem::take(&mut state.hint_overlay);
+            hint_overlay.sync(active_hints, term_size, &mut frame_buf);
+            state.hint_overlay = hint_overlay;
             state.ui_dirty = false;
         }
 

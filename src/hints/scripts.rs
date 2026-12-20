@@ -6,6 +6,40 @@ pub const OUTLINE_QUERY_JS: &str = include_str!("../js/outline_query.js");
 
 const LINK_JUMP_SELECTOR: &str = r#"a[href],button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],summary,input[type="submit"],input[type="button"],[onclick]"#;
 
+/// Shared DOM word-measurement helper injected into both `text_jump_query_js`
+/// and `link_jump_query_js` so links (`f`/`F`), caret (`c`), and visual (`v`)
+/// jumps compute identical sub-pixel prefix right-edges (`rights`) and vertical
+/// midpoints (`cy`).
+const MEASURE_WORD_JS: &str = r#"
+  const r10 = (v) => Math.round(v * 10) / 10;
+  const measureWord = (node, pos, end, fallbackRect) => {
+    const rawLen = (node.nodeValue || '').length;
+    const wr = document.createRange();
+    wr.setStart(node, pos);
+    wr.setEnd(node, Math.min(end, rawLen));
+    const wb = wr.getClientRects()[0] || fallbackRect;
+    const wLen = Math.max(1, end - pos);
+    const charW = wb.width > 0 ? wb.width / wLen : 8;
+    const rights = [];
+    const maxP = Math.min(wLen, 8);
+    const pr = document.createRange();
+    for (let k = 1; k <= maxP; k++) {
+      pr.setStart(node, pos);
+      pr.setEnd(node, Math.min(pos + k, rawLen));
+      const pb = pr.getClientRects()[0];
+      rights.push(pb && pb.width > 0 ? r10(pb.right) : r10(wb.left + k * charW));
+    }
+    return {
+      wb,
+      left: r10(wb.left),
+      top: r10(wb.top),
+      cy: r10(wb.top + wb.height / 2),
+      charW,
+      rights
+    };
+  };
+"#;
+
 pub fn text_jump_query_js(query: &str) -> String {
     let escaped = serde_json::to_string(&query.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
     format!(
@@ -17,6 +51,7 @@ pub fn text_jump_query_js(query: &str) -> String {
   const vh = window.innerHeight || 600;
   const root = document.getElementById('__chrominal_reader') || document.body || document.documentElement;
   if (!root) return JSON.stringify({{ items: [], scrollX: 0, scrollY: 0 }});
+  {MEASURE_WORD_JS}
   const items = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let node;
@@ -46,22 +81,18 @@ pub fn text_jump_query_js(query: &str) -> String {
             const rx = Math.round(r.left + Math.min(r.width / 2, 4));
             const ry = Math.round(r.top + r.height / 2);
             if (!items.some((p) => Math.abs(p.x - rx) <= 6 && Math.abs(p.y - ry) <= 6)) {{
-              const wr = document.createRange();
-              wr.setStart(node, pos);
-              wr.setEnd(node, Math.min(end, text.length));
-              const wb = wr.getClientRects()[0] || r;
-              const charW = word.length > 0 && wb.width > 0 ? wb.width / word.length : 8;
+              const m = measureWord(node, pos, end, r);
               const inMain = !!(parent.closest && parent.closest('main,article,[role="main"]'));
               const priority = inMain ? 100 : 0;
               items.push({{
                 x: rx,
                 y: ry,
-                left: Math.round(wb.left),
-                top: Math.round(wb.top),
+                left: Math.round(m.wb.left),
+                top: Math.round(m.wb.top),
                 editable: false,
                 href: '',
                 priority,
-                words: [{{ text: word, left: Math.round(wb.left), top: Math.round(wb.top), charW }}]
+                words: [{{ text: word, left: m.left, top: m.top, cy: m.cy, charW: m.charW, rights: m.rights }}]
               }});
               if (items.length >= 250) break;
             }}
@@ -137,6 +168,7 @@ pub fn link_jump_query_js(query: &str) -> String {
   const vh = window.innerHeight || 600;
   const root = document.getElementById('__chrominal_reader') || document.body || document.documentElement;
   if (!root) return JSON.stringify({{ items: [], scrollX: 0, scrollY: 0 }});
+  {MEASURE_WORD_JS}
   const items = [];
   for (const el of root.querySelectorAll('{LINK_JUMP_SELECTOR}')) {{
     const style = window.getComputedStyle(el);
@@ -159,7 +191,7 @@ pub fn link_jump_query_js(query: &str) -> String {
           const w = lower.slice(pos, pos + 32);
           if (!seen.has(w)) {{
             seen.add(w);
-            words.push({{ text: w, left: Math.round(r.left + pos * charW), top: Math.round(r.top), charW }});
+            words.push({{ text: w, left: r10(r.left + pos * charW), top: r10(r.top), cy: r10(r.top + r.height / 2), charW }});
           }}
         }}
         pos += 1;
@@ -178,19 +210,16 @@ pub fn link_jump_query_js(query: &str) -> String {
             while (end < lower.length && /[a-z0-9_-]/.test(lower[end]) && end - pos < 32) end++;
             const w = lower.slice(pos, end);
             if (!seen.has(w)) {{
-              const wr = document.createRange();
-              wr.setStart(tn, pos);
-              wr.setEnd(tn, Math.min(end, raw.length));
-              const wb = wr.getClientRects()[0] || el.getClientRects()[0] || r;
-              const charW = w.length > 0 && wb.width > 0 ? wb.width / w.length : 8;
+              const m = measureWord(tn, pos, end, el.getClientRects()[0] || r);
               seen.add(w);
               words.push({{
                 text: w,
-                left: Math.round(wb.left),
-                top: Math.round(wb.top),
-                cx: Math.round(Math.max(0, Math.min(vw - 1, wb.left + wb.width / 2))),
-                cy: Math.round(Math.max(0, Math.min(vh - 1, wb.top + wb.height / 2))),
-                charW
+                left: m.left,
+                top: m.top,
+                cx: Math.round(Math.max(0, Math.min(vw - 1, m.wb.left + m.wb.width / 2))),
+                cy: m.cy,
+                charW: m.charW,
+                rights: m.rights
               }});
             }}
           }}
@@ -204,7 +233,7 @@ pub fn link_jump_query_js(query: &str) -> String {
       ? words[0].cx
       : Math.round(Math.max(0, Math.min(vw - 1, firstRect.left + firstRect.width / 2)));
     const ry = words[0].cy !== undefined
-      ? words[0].cy
+      ? Math.round(Math.max(0, Math.min(vh - 1, words[0].cy)))
       : Math.round(Math.max(0, Math.min(vh - 1, firstRect.top + firstRect.height / 2)));
     if (items.some((p) => Math.abs(p.x - rx) <= 6 && Math.abs(p.y - ry) <= 6)) continue;
     const link = el.tagName === 'A' ? el : (el.closest ? el.closest('a[href]') : null);

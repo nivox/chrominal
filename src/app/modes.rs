@@ -130,6 +130,7 @@ pub(super) fn apply_jump_recompute(
         cols: term_size.cols,
         rows: term_size.rows,
         scale: effective_scale(scale, state.zoom_pct),
+        hint_scale: state.hint_scale,
     };
     let result = {
         let Some(ref js) = state.jump else {

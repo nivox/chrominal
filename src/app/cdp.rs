@@ -106,6 +106,7 @@ impl CdpCtx<'_> {
             cols: self.term_size.cols,
             rows: self.term_size.rows,
             scale: effective_scale(self.scale, self.state.zoom_pct),
+            hint_scale: self.state.hint_scale,
         }
     }
 }
