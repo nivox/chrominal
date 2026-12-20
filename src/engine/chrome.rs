@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::env;
 use std::fs::File;
 use std::os::unix::process::CommandExt;
@@ -11,133 +10,6 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::cdp::{self, CdpPipePair};
-
-pub(crate) const BOOTSTRAP_HOOKS_JS: &str = r#"
-(() => {
-  if (window.__chrominalHooksInstalled) return;
-  window.__chrominalHooksInstalled = true;
-  const isEditable = (el) => {
-    if (!el) return false;
-    const tag = (el.tagName || '').toUpperCase();
-    if (tag === 'TEXTAREA') return !el.readOnly && !el.disabled;
-    if (tag === 'INPUT') {
-      const t = (el.type || 'text').toLowerCase();
-      return !['button','submit','reset','checkbox','radio','file','image','range','color'].includes(t) && !el.readOnly && !el.disabled;
-    }
-    return !!el.isContentEditable;
-  };
-  document.addEventListener('focusin', (e) => {
-    try { window.__chrominal_focus(isEditable(e.target) ? '1' : '0'); } catch (_) {}
-  }, true);
-  document.addEventListener('focusout', () => {
-    setTimeout(() => {
-      try { window.__chrominal_focus(isEditable(document.activeElement) ? '1' : '0'); } catch (_) {}
-    }, 0);
-  }, true);
-  const sendCopy = (text) => {
-    if (typeof text === 'string' && text.length > 0) {
-      try { window.__chrominal_copy(text); } catch (_) {}
-    }
-  };
-  document.addEventListener('copy', () => {
-    try { sendCopy(String(window.getSelection() || '')); } catch (_) {}
-  }, true);
-  document.addEventListener('cut', () => {
-    try { sendCopy(String(window.getSelection() || '')); } catch (_) {}
-  }, true);
-  let lastHasSel = false;
-  document.addEventListener('selectionchange', () => {
-    try {
-      const hasSel = String(window.getSelection() || '').length > 0;
-      if (hasSel !== lastHasSel) {
-        lastHasSel = hasSel;
-        window.__chrominal_selection(hasSel ? '1' : '0');
-      }
-    } catch (_) {}
-  });
-  let lastScrollPct = -1;
-  let scrollTimer = null;
-  const reportScroll = () => {
-    scrollTimer = null;
-    try {
-      const reader = document.getElementById('__chrominal_reader');
-      let pct = 0;
-      if (reader) {
-        const maxS = Math.max(0, reader.scrollHeight - reader.clientHeight);
-        pct = maxS > 0
-          ? Math.min(100, Math.max(0, Math.round((reader.scrollTop / maxS) * 100)))
-          : 100;
-      } else {
-        const doc = document.documentElement;
-        const body = document.body;
-        const maxS = Math.max(
-          0,
-          Math.max(doc ? doc.scrollHeight : 0, body ? body.scrollHeight : 0) - window.innerHeight
-        );
-        pct = maxS > 0
-          ? Math.min(100, Math.max(0, Math.round(((window.scrollY || 0) / maxS) * 100)))
-          : 0;
-      }
-      if (pct !== lastScrollPct) {
-        lastScrollPct = pct;
-        window.__chrominal_scroll(String(pct));
-      }
-    } catch (_) {}
-  };
-  window.__chrominalReportScroll = () => {
-    lastScrollPct = -1;
-    reportScroll();
-  };
-  const scheduleScroll = () => {
-    if (!scrollTimer) scrollTimer = setTimeout(reportScroll, 50);
-  };
-  document.addEventListener('scroll', scheduleScroll, true);
-  window.addEventListener('resize', scheduleScroll, { passive: true });
-  window.addEventListener('load', scheduleScroll, { passive: true });
-  document.addEventListener('contextmenu', (e) => {
-    if (e.defaultPrevented) return;
-    setTimeout(() => {
-      if (e.defaultPrevented) return;
-      try {
-        const el = e.target && e.target.nodeType === 1 ? e.target : null;
-        const link = el && el.closest ? el.closest('a[href]') : null;
-        const img = el && el.tagName === 'IMG' && el.src ? String(el.src) : '';
-        const sel = String(window.getSelection() || '').trim();
-        window.__chrominal_contextmenu(JSON.stringify({
-          x: Math.round(e.clientX),
-          y: Math.round(e.clientY),
-          href: link ? String(link.href || '') : '',
-          src: img,
-          selection: sel,
-          editable: isEditable(el),
-        }));
-      } catch (_) {}
-    }, 0);
-  }, false);
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    const orig = navigator.clipboard.writeText.bind(navigator.clipboard);
-    navigator.clipboard.writeText = (text) => {
-      sendCopy(String(text));
-      return orig(text).catch(() => {});
-    };
-  }
-  if (navigator.credentials) {
-    const rejectPasskey = (orig) => function(opts) {
-      if (opts && opts.publicKey && opts.mediation !== 'conditional') {
-        try { window.__chrominal_notice('Passkey blocked'); } catch (_) {}
-        return Promise.reject(new DOMException('Passkey unavailable in headless terminal', 'NotAllowedError'));
-      }
-      return orig.apply(this, arguments);
-    };
-    if (navigator.credentials.get) {
-      navigator.credentials.get = rejectPasskey(navigator.credentials.get);
-    }
-    if (navigator.credentials.create) {
-      navigator.credentials.create = rejectPasskey(navigator.credentials.create);
-    }
-  }
-})();
-"#;
 
 const MACOS_CANDIDATES: &[&str] = &[
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -160,41 +32,41 @@ pub fn discover_chrome(explicit: Option<&str>) -> Result<PathBuf, String> {
     discover_chrome_in(explicit, &path_var, cfg!(target_os = "macos"))
 }
 
+fn resolve_explicit_chrome(raw: &str, path_var: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(raw);
+    if p.components().count() > 1 {
+        return is_executable(&p)
+            .then_some(p)
+            .ok_or_else(|| format!("configured Chrome binary not found: {raw}"));
+    }
+    find_in_path(raw, path_var)
+        .ok_or_else(|| format!("configured Chrome binary not found in PATH: {raw}"))
+}
+
 pub fn discover_chrome_in(
     explicit: Option<&str>,
     path_var: &str,
     check_macos_bundles: bool,
 ) -> Result<PathBuf, String> {
     if let Some(raw) = explicit {
-        let p = PathBuf::from(raw);
-        if p.components().count() > 1 {
-            if is_executable(&p) {
-                return Ok(p);
-            }
-            return Err(format!("configured Chrome binary not found: {raw}"));
-        }
-        if let Some(found) = find_in_path(raw, path_var) {
-            return Ok(found);
-        }
-        return Err(format!("configured Chrome binary not found in PATH: {raw}"));
+        return resolve_explicit_chrome(raw, path_var);
     }
-
-    if check_macos_bundles {
-        for candidate in MACOS_CANDIDATES {
-            let p = Path::new(candidate);
-            if is_executable(p) {
-                return Ok(p.to_path_buf());
-            }
-        }
-    }
-
-    for name in PATH_CANDIDATES {
-        if let Some(found) = find_in_path(name, path_var) {
-            return Ok(found);
-        }
-    }
-
-    Err("could not find Chrome/Chromium; install it or pass --chrome <path>".to_string())
+    let from_macos = check_macos_bundles
+        .then(|| {
+            MACOS_CANDIDATES
+                .iter()
+                .map(Path::new)
+                .find(|p| is_executable(p))
+                .map(Path::to_path_buf)
+        })
+        .flatten();
+    from_macos
+        .or_else(|| {
+            PATH_CANDIDATES
+                .iter()
+                .find_map(|name| find_in_path(name, path_var))
+        })
+        .ok_or_else(|| "could not find Chrome/Chromium; install it or pass --chrome <path>".into())
 }
 
 fn find_in_path(name: &str, path_var: &str) -> Option<PathBuf> {
@@ -436,73 +308,6 @@ fn spawn_watchdog(pid: libc::pid_t, done: Arc<(Mutex<bool>, Condvar)>) {
 }
 
 #[allow(dead_code)]
-pub struct WindowTracker {
-    pub window_id: Option<i64>,
-    pub learned_margin: (u32, u32),
-    pub requested_viewport: (u32, u32),
-    recent_viewports: VecDeque<(u32, u32)>,
-    pub needs_screencast_restart: bool,
-}
-
-#[allow(dead_code)]
-impl WindowTracker {
-    pub fn new(is_macos: bool) -> Self {
-        Self {
-            window_id: None,
-            learned_margin: if is_macos { (0, 143) } else { (0, 0) },
-            requested_viewport: (800, 600),
-            recent_viewports: VecDeque::new(),
-            needs_screencast_restart: false,
-        }
-    }
-
-    pub fn desired_window_bounds(&mut self, viewport: (u32, u32)) -> (u32, u32) {
-        if self.requested_viewport != viewport {
-            self.recent_viewports.push_back(self.requested_viewport);
-            while self.recent_viewports.len() > 8 {
-                self.recent_viewports.pop_front();
-            }
-            self.requested_viewport = viewport;
-        }
-        (
-            viewport.0.saturating_add(self.learned_margin.0).max(500),
-            viewport.1.saturating_add(self.learned_margin.1).max(100),
-        )
-    }
-
-    pub fn is_stale_frame(&self, frame_css: (u32, u32)) -> bool {
-        frame_css != self.requested_viewport && self.recent_viewports.contains(&frame_css)
-    }
-
-    pub fn observe_frame(&mut self, frame_css: (u32, u32), window_bounds: (u32, u32)) {
-        if !self.is_stale_frame(frame_css) && window_bounds.1 > frame_css.1 {
-            let dy = window_bounds.1 - frame_css.1;
-            if dy <= 300 {
-                self.learned_margin.1 = dy;
-            }
-        }
-    }
-
-    pub fn crop_rgb_if_clamped(
-        mut rgb: Vec<u8>,
-        frame_w: u32,
-        frame_h: u32,
-        target_w: u32,
-    ) -> (u32, Vec<u8>) {
-        if frame_w <= target_w || target_w == 0 {
-            return (frame_w, rgb);
-        }
-        let src_stride = (frame_w * 3) as usize;
-        let dst_stride = (target_w * 3) as usize;
-        for y in 0..frame_h as usize {
-            let src_off = y * src_stride;
-            rgb.copy_within(src_off..src_off + dst_stride, y * dst_stride);
-        }
-        rgb.truncate(dst_stride * frame_h as usize);
-        (target_w, rgb)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,25 +335,5 @@ mod tests {
 
         assert!(discover_chrome_in(Some("/nonexistent/chrome"), "", false).is_err());
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn window_tracker_learns_margin_rejects_stale_and_crops_500px() {
-        let mut wt = WindowTracker::new(true);
-        assert_eq!(wt.learned_margin, (0, 143));
-        let bounds = wt.desired_window_bounds((400, 300));
-        assert_eq!(bounds, (500, 443));
-        wt.observe_frame((400, 300), (500, 450));
-        assert_eq!(wt.learned_margin.1, 150);
-
-        let _ = wt.desired_window_bounds((600, 400));
-        assert!(wt.is_stale_frame((400, 300)));
-        assert!(!wt.is_stale_frame((600, 400)));
-
-        // Crop 500px wide frame down to 400px
-        let rgb = vec![42u8; 500 * 10 * 3];
-        let (cw, cropped) = WindowTracker::crop_rgb_if_clamped(rgb, 500, 10, 400);
-        assert_eq!(cw, 400);
-        assert_eq!(cropped.len(), 400 * 10 * 3);
     }
 }

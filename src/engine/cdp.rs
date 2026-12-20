@@ -20,7 +20,7 @@ impl FrameDecoder {
     pub fn push_raw(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(rel) = self.buf[self.scan_pos..].iter().position(|&b| b == 0) {
+        while let Some(rel) = memchr::memchr(0, &self.buf[self.scan_pos..]) {
             let pos = self.scan_pos + rel;
             if pos > 0 {
                 let mut frame = self.buf.split_off(pos + 1);
