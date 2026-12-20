@@ -3,7 +3,17 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
-use serde_json::Value;
+use serde::Deserialize;
+
+#[derive(Default, Deserialize)]
+struct ContextMenuPayload {
+    #[serde(default)]
+    href: String,
+    #[serde(default)]
+    src: String,
+    #[serde(default)]
+    selection: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuAction {
@@ -30,22 +40,11 @@ pub struct ContextMenuState {
 
 impl ContextMenuState {
     pub fn from_payload(payload: &str, col: u16, row: u16, page_url: &str) -> Self {
-        let v: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
-        let href = v
-            .get("href")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        let src = v
-            .get("src")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        let selection = v
-            .get("selection")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
+        let ContextMenuPayload {
+            href,
+            src,
+            selection,
+        } = serde_json::from_str(payload).unwrap_or_default();
 
         let mut items = Vec::new();
         if !href.is_empty() {

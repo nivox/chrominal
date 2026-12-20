@@ -100,12 +100,14 @@ impl<T: Clone> PickerState<T> {
     }
 
     pub fn refilter(&mut self) {
+        let mut matcher = fuzzy::FuzzyMatcher::new();
         let mut matches: Vec<(i32, usize, Vec<usize>)> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                fuzzy::score_title_and_url(&self.query, &item.title, &item.subtitle)
+                matcher
+                    .score_title_and_url(&self.query, &item.title, &item.subtitle)
                     .map(|(score, idx)| (score, i, idx))
             })
             .collect();
@@ -268,18 +270,23 @@ impl<T: Clone> PickerState<T> {
         frame.render_widget(Clear, modal);
 
         let two_pane = self.show_preview && area.width >= 90;
-        let panes = if two_pane {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
-                .split(modal)
+        let constraints = if two_pane {
+            vec![Constraint::Percentage(48), Constraint::Percentage(52)]
         } else {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(100)])
-                .split(modal)
+            vec![Constraint::Percentage(100)]
         };
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(constraints)
+            .split(modal);
 
+        self.render_list_pane(frame, panes[0], bg, border_style);
+        if two_pane {
+            self.render_preview_pane(frame, panes[1], bg, border_style);
+        }
+    }
+
+    fn render_list_pane(&self, frame: &mut Frame, area: Rect, bg: Color, border_style: Style) {
         let title = format!(
             " {} ({}/{}) ",
             self.heading,
@@ -292,8 +299,8 @@ impl<T: Clone> PickerState<T> {
             .border_type(BorderType::Rounded)
             .style(Style::default().bg(bg).fg(Color::Rgb(220, 224, 232)))
             .border_style(border_style);
-        let inner = list_block.inner(panes[0]);
-        frame.render_widget(list_block, panes[0]);
+        let inner = list_block.inner(area);
+        frame.render_widget(list_block, area);
 
         let list_chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -321,40 +328,12 @@ impl<T: Clone> PickerState<T> {
             .iter()
             .enumerate()
             .map(|(vis_idx, &(orig_idx, ref match_idx))| {
-                let item = &self.items[orig_idx];
-                let is_sel = vis_idx == self.selected;
-                let row_bg = if is_sel { Color::Rgb(48, 62, 88) } else { bg };
-                let prefix = if is_sel { "> " } else { "  " };
-                let star = if item.active_marker { "*" } else { " " };
-
-                let mut spans = vec![Span::styled(
-                    format!("{prefix}{star}"),
-                    Style::default()
-                        .fg(Color::Rgb(120, 190, 255))
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD),
-                )];
-                let clean_title = sanitize(&item.title);
-                for (ci, ch) in clean_title.chars().enumerate() {
-                    let st = if match_idx.contains(&ci) {
-                        Style::default()
-                            .fg(Color::Rgb(245, 200, 80))
-                            .bg(row_bg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::White).bg(row_bg)
-                    };
-                    spans.push(Span::styled(ch.to_string(), st));
-                }
-                if self.show_subtitle_in_list {
-                    let sub = Line::styled(
-                        format!("   {}", sanitize(&item.subtitle)),
-                        Style::default().fg(Color::Rgb(135, 145, 165)).bg(row_bg),
-                    );
-                    ListItem::new(vec![Line::from(spans), sub])
-                } else {
-                    ListItem::new(vec![Line::from(spans)])
-                }
+                self.build_list_item(
+                    &self.items[orig_idx],
+                    vis_idx == self.selected,
+                    match_idx,
+                    bg,
+                )
             })
             .collect();
 
@@ -362,65 +341,106 @@ impl<T: Clone> PickerState<T> {
             List::new(rows).style(Style::default().bg(bg)),
             list_chunks[1],
         );
+    }
 
-        if two_pane {
-            let preview_block = Block::default()
-                .title(" Preview ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .style(Style::default().bg(bg))
-                .border_style(border_style);
-            let preview_inner = preview_block.inner(panes[1]);
-            frame.render_widget(preview_block, panes[1]);
-            if let Some(item) = self.selected_item() {
-                if let Some(ref text) = item.preview_text {
-                    let q_hl = if self.highlight_query_in_preview && !self.query.trim().is_empty() {
-                        Some(self.query.trim())
-                    } else {
-                        None
-                    };
-                    let lines: Vec<Line<'static>> = text
-                        .lines()
-                        .enumerate()
-                        .map(|(i, l)| {
-                            let base_style = if l.starts_with("§ ") {
-                                Style::default()
-                                    .fg(Color::Rgb(120, 195, 245))
-                                    .bg(bg)
-                                    .add_modifier(Modifier::BOLD)
-                            } else if q_hl.is_some() {
-                                Style::default().fg(Color::Rgb(215, 220, 232)).bg(bg)
-                            } else if i == 0 {
-                                Style::default()
-                                    .fg(Color::Rgb(240, 244, 252))
-                                    .bg(bg)
-                                    .add_modifier(Modifier::BOLD)
-                            } else if l.starts_with("Target: ") || l.starts_with("Alt: ") {
-                                Style::default().fg(Color::Rgb(125, 195, 250)).bg(bg)
-                            } else {
-                                Style::default().fg(Color::Rgb(205, 212, 224)).bg(bg)
-                            };
-                            let clean = sanitize(l);
-                            if let Some(q) = q_hl.filter(|_| !l.starts_with("§ ")) {
-                                let hl = Style::default()
-                                    .fg(Color::Rgb(20, 20, 24))
-                                    .bg(Color::Rgb(245, 205, 65))
-                                    .add_modifier(Modifier::BOLD);
-                                highlight_line_spans(&clean, q, base_style, hl)
-                            } else {
-                                Line::styled(clean, base_style)
-                            }
-                        })
-                        .collect();
-                    frame.render_widget(
-                        Paragraph::new(lines)
-                            .wrap(Wrap { trim: false })
-                            .style(Style::default().bg(bg)),
-                        preview_inner,
-                    );
-                }
-            }
+    fn build_list_item(
+        &self,
+        item: &PickerItem<T>,
+        is_sel: bool,
+        match_idx: &[usize],
+        bg: Color,
+    ) -> ListItem<'static> {
+        let row_bg = if is_sel { Color::Rgb(48, 62, 88) } else { bg };
+        let prefix = if is_sel { "> " } else { "  " };
+        let star = if item.active_marker { "*" } else { " " };
+
+        let mut spans = vec![Span::styled(
+            format!("{prefix}{star}"),
+            Style::default()
+                .fg(Color::Rgb(120, 190, 255))
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD),
+        )];
+        let clean_title = sanitize(&item.title);
+        for (ci, ch) in clean_title.chars().enumerate() {
+            let st = if match_idx.contains(&ci) {
+                Style::default()
+                    .fg(Color::Rgb(245, 200, 80))
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White).bg(row_bg)
+            };
+            spans.push(Span::styled(ch.to_string(), st));
         }
+        if self.show_subtitle_in_list {
+            let sub = Line::styled(
+                format!("   {}", sanitize(&item.subtitle)),
+                Style::default().fg(Color::Rgb(135, 145, 165)).bg(row_bg),
+            );
+            ListItem::new(vec![Line::from(spans), sub])
+        } else {
+            ListItem::new(vec![Line::from(spans)])
+        }
+    }
+
+    fn render_preview_pane(&self, frame: &mut Frame, area: Rect, bg: Color, border_style: Style) {
+        let preview_block = Block::default()
+            .title(" Preview ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .style(Style::default().bg(bg))
+            .border_style(border_style);
+        let preview_inner = preview_block.inner(area);
+        frame.render_widget(preview_block, area);
+        let Some(text) = self.selected_item().and_then(|i| i.preview_text.as_deref()) else {
+            return;
+        };
+        let q_hl = self
+            .highlight_query_in_preview
+            .then(|| self.query.trim())
+            .filter(|q| !q.is_empty());
+        let lines: Vec<Line<'static>> = text
+            .lines()
+            .enumerate()
+            .map(|(i, l)| style_preview_line(i, l, q_hl, bg))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(Style::default().bg(bg)),
+            preview_inner,
+        );
+    }
+}
+
+fn style_preview_line(i: usize, line: &str, q_hl: Option<&str>, bg: Color) -> Line<'static> {
+    let base_style = if line.starts_with("§ ") {
+        Style::default()
+            .fg(Color::Rgb(120, 195, 245))
+            .bg(bg)
+            .add_modifier(Modifier::BOLD)
+    } else if q_hl.is_some() {
+        Style::default().fg(Color::Rgb(215, 220, 232)).bg(bg)
+    } else if i == 0 {
+        Style::default()
+            .fg(Color::Rgb(240, 244, 252))
+            .bg(bg)
+            .add_modifier(Modifier::BOLD)
+    } else if line.starts_with("Target: ") || line.starts_with("Alt: ") {
+        Style::default().fg(Color::Rgb(125, 195, 250)).bg(bg)
+    } else {
+        Style::default().fg(Color::Rgb(205, 212, 224)).bg(bg)
+    };
+    let clean = sanitize(line);
+    if let Some(q) = q_hl.filter(|_| !line.starts_with("§ ")) {
+        let hl = Style::default()
+            .fg(Color::Rgb(20, 20, 24))
+            .bg(Color::Rgb(245, 205, 65))
+            .add_modifier(Modifier::BOLD);
+        highlight_line_spans(&clean, q, base_style, hl)
+    } else {
+        Line::styled(clean, base_style)
     }
 }
 

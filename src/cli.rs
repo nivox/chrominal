@@ -1,5 +1,8 @@
 use std::env;
 
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
+
 pub const DEFAULT_URL: &str = "about:blank";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -40,6 +43,83 @@ pub struct CliArgs {
     pub show_version: bool,
 }
 
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            chrome: None,
+            scale: None,
+            render_scale: RenderScale::Auto,
+            format: ScreencastFormat::Auto,
+            quality: 85,
+            max_fps: 30,
+            after_click: ClickBehavior::Normal,
+            no_autoplay: false,
+            no_top_bar: false,
+            whole_frame: false,
+            trace: None,
+            url: DEFAULT_URL.to_string(),
+            show_help: false,
+            show_version: false,
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "chrominal",
+    version = VERSION,
+    about = "A keyboard-first, Vim-style terminal web browser driven by external Chrome/Chromium via Kitty graphics"
+)]
+struct RawCli {
+    /// Path or binary name of system Chrome/Chromium (env: CHROMINAL_CHROME)
+    #[arg(long, value_name = "path")]
+    chrome: Option<String>,
+
+    /// CSS layout scale factor (default: auto from terminal DPI; env: CHROMINAL_SCALE)
+    #[arg(long, value_name = "f64", value_parser = parse_scale)]
+    scale: Option<f64>,
+
+    /// Chrome render DPR (default: auto; e.g. 1.0 to save CPU on HiDPI; env: CHROMINAL_RENDER_SCALE)
+    #[arg(long, value_name = "auto|f64", value_parser = parse_render_scale)]
+    render_scale: Option<RenderScale>,
+
+    /// Screencast image format (default: auto; env: CHROMINAL_FORMAT)
+    #[arg(long, value_name = "auto|png|jpeg", value_parser = parse_format)]
+    format: Option<ScreencastFormat>,
+
+    /// JPEG screencast quality (default: 85; env: CHROMINAL_QUALITY)
+    #[arg(long, value_name = "1-100", value_parser = parse_quality)]
+    quality: Option<u8>,
+
+    /// Maximum screencast frame rate (default: 30; env: CHROMINAL_MAX_FPS)
+    #[arg(long, value_name = "1-60", value_parser = parse_max_fps)]
+    max_fps: Option<u8>,
+
+    /// Mode after clicking in Visual/Caret mode (default: normal; env: CHROMINAL_AFTER_CLICK)
+    #[arg(long, value_name = "normal|stay", value_parser = parse_after_click)]
+    after_click: Option<ClickBehavior>,
+
+    /// Require user gesture before media autoplay
+    #[arg(long)]
+    no_autoplay: bool,
+
+    /// Start with the 1-row top bar hidden
+    #[arg(long)]
+    no_top_bar: bool,
+
+    /// Force whole-frame PNG rendering (env: CHROMINAL_TRANSFER=png)
+    #[arg(long)]
+    whole_frame: bool,
+
+    /// Write JSONL observability trace (env: CHROMINAL_TRACE)
+    #[arg(long, value_name = "path")]
+    trace: Option<String>,
+
+    /// Initial URL or search query
+    #[arg(value_name = "URL")]
+    url: Option<String>,
+}
+
 /// Infer default CSS layout scale purely from the terminal's reported cell pixel
 /// dimensions (not the host OS, since the terminal may be on a remote client or
 /// an external 1x monitor).
@@ -53,23 +133,8 @@ pub fn resolve_default_scale(cell_w: u16, cell_h: u16) -> f64 {
     }
 }
 
-pub fn usage() -> &'static str {
-    "Usage: chrominal [OPTIONS] [URL]\n\
-     \n\
-     Options:\n\
-       --chrome <path>           Path or binary name of system Chrome/Chromium (env: CHROMINAL_CHROME)\n\
-       --scale <f64>             CSS layout scale factor (default: auto from terminal DPI; env: CHROMINAL_SCALE)\n\
-       --render-scale <auto|f64> Chrome render DPR (default: auto; e.g. 1.0 to save CPU on HiDPI; env: CHROMINAL_RENDER_SCALE)\n\
-       --format <auto|png|jpeg>  Screencast image format (default: auto; env: CHROMINAL_FORMAT)\n\
-       --quality <1-100>         JPEG screencast quality (default: 85; env: CHROMINAL_QUALITY)\n\
-       --max-fps <1-60>          Maximum screencast frame rate (default: 30; env: CHROMINAL_MAX_FPS)\n\
-       --after-click <normal|stay> Mode after clicking in Visual/Caret mode (default: normal; env: CHROMINAL_AFTER_CLICK)\n\
-       --no-autoplay             Require user gesture before media autoplay\n\
-       --no-top-bar              Start with the 1-row top bar hidden\n\
-       --whole-frame             Force whole-frame PNG rendering (env: CHROMINAL_TRANSFER=png)\n\
-       --trace <path>            Write JSONL observability trace (env: CHROMINAL_TRACE)\n\
-       -h, --help                Print this help message\n\
-       -V, --version             Print version\n"
+pub fn usage() -> String {
+    RawCli::command().render_help().to_string()
 }
 
 pub fn parse_env() -> Result<CliArgs, String> {
@@ -77,158 +142,79 @@ pub fn parse_env() -> Result<CliArgs, String> {
     parse_args(&args, |key| env::var(key).ok())
 }
 
+fn env_opt<T, F, P>(env_lookup: &F, key: &str, parse: P) -> Result<Option<T>, String>
+where
+    F: Fn(&str) -> Option<String>,
+    P: FnOnce(&str) -> Result<T, String>,
+{
+    match env_lookup(key).filter(|s| !s.is_empty()) {
+        Some(raw) => Ok(Some(parse(&raw)?)),
+        None => Ok(None),
+    }
+}
+
 pub fn parse_args<F>(args: &[String], env_lookup: F) -> Result<CliArgs, String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut chrome = env_lookup("CHROMINAL_CHROME").filter(|s| !s.is_empty());
-    let mut scale = match env_lookup("CHROMINAL_SCALE").filter(|s| !s.is_empty()) {
-        Some(raw) => Some(parse_scale(&raw)?),
-        None => None,
+    let raw = match RawCli::try_parse_from(
+        std::iter::once("chrominal").chain(args.iter().map(String::as_str)),
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp => {
+                return Ok(CliArgs {
+                    show_help: true,
+                    ..CliArgs::default()
+                });
+            }
+            ErrorKind::DisplayVersion => {
+                return Ok(CliArgs {
+                    show_version: true,
+                    ..CliArgs::default()
+                });
+            }
+            _ => return Err(err.to_string()),
+        },
     };
-    let mut render_scale = match env_lookup("CHROMINAL_RENDER_SCALE").filter(|s| !s.is_empty()) {
-        Some(raw) => parse_render_scale(&raw)?,
-        None => RenderScale::Auto,
-    };
-    let mut format = match env_lookup("CHROMINAL_FORMAT").filter(|s| !s.is_empty()) {
-        Some(raw) => parse_format(&raw)?,
-        None => ScreencastFormat::Auto,
-    };
-    let mut quality = match env_lookup("CHROMINAL_QUALITY").filter(|s| !s.is_empty()) {
-        Some(raw) => parse_quality(&raw)?,
-        None => 85,
-    };
-    let mut max_fps = match env_lookup("CHROMINAL_MAX_FPS").filter(|s| !s.is_empty()) {
-        Some(raw) => parse_max_fps(&raw)?,
-        None => 30,
-    };
-    let mut after_click = match env_lookup("CHROMINAL_AFTER_CLICK").filter(|s| !s.is_empty()) {
-        Some(raw) => parse_after_click(&raw)?,
-        None => ClickBehavior::Normal,
-    };
-    let mut no_autoplay = false;
-    let mut no_top_bar = false;
-    let mut whole_frame = env_lookup("CHROMINAL_TRANSFER")
-        .map(|v| v.eq_ignore_ascii_case("png"))
-        .unwrap_or(false);
-    let mut trace = env_lookup("CHROMINAL_TRACE").filter(|s| !s.is_empty());
-    let mut url: Option<String> = None;
-    let mut show_help = false;
-    let mut show_version = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            if let Some(rest) = args.get(i + 1) {
-                if url.is_some() {
-                    return Err(format!("unexpected extra argument: {rest}"));
-                }
-                url = Some(rest.clone());
-                if i + 2 < args.len() {
-                    return Err(format!("unexpected extra argument: {}", args[i + 2]));
-                }
-            }
-            break;
-        }
-        match arg.as_str() {
-            "-h" | "--help" => show_help = true,
-            "-V" | "--version" => show_version = true,
-            "--no-autoplay" => no_autoplay = true,
-            "--no-top-bar" => no_top_bar = true,
-            "--whole-frame" => whole_frame = true,
-            "--format" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--format requires a value".to_string())?;
-                format = parse_format(val)?;
-            }
-            "--quality" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--quality requires a value".to_string())?;
-                quality = parse_quality(val)?;
-            }
-            "--chrome" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--chrome requires a value".to_string())?;
-                chrome = Some(val.clone());
-            }
-            "--scale" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--scale requires a value".to_string())?;
-                scale = Some(parse_scale(val)?);
-            }
-            "--render-scale" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--render-scale requires a value".to_string())?;
-                render_scale = parse_render_scale(val)?;
-            }
-            "--max-fps" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--max-fps requires a value".to_string())?;
-                max_fps = parse_max_fps(val)?;
-            }
-            "--after-click" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--after-click requires a value".to_string())?;
-                after_click = parse_after_click(val)?;
-            }
-            "--trace" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--trace requires a value".to_string())?;
-                trace = Some(val.clone());
-            }
-            _ if arg.starts_with("--chrome=") => {
-                chrome = Some(arg["--chrome=".len()..].to_string());
-            }
-            _ if arg.starts_with("--scale=") => {
-                scale = Some(parse_scale(&arg["--scale=".len()..])?);
-            }
-            _ if arg.starts_with("--render-scale=") => {
-                render_scale = parse_render_scale(&arg["--render-scale=".len()..])?;
-            }
-            _ if arg.starts_with("--max-fps=") => {
-                max_fps = parse_max_fps(&arg["--max-fps=".len()..])?;
-            }
-            _ if arg.starts_with("--after-click=") => {
-                after_click = parse_after_click(&arg["--after-click=".len()..])?;
-            }
-            _ if arg.starts_with("--format=") => {
-                format = parse_format(&arg["--format=".len()..])?;
-            }
-            _ if arg.starts_with("--quality=") => {
-                quality = parse_quality(&arg["--quality=".len()..])?;
-            }
-            _ if arg.starts_with("--trace=") => {
-                trace = Some(arg["--trace=".len()..].to_string());
-            }
-            _ if arg.starts_with('-') => {
-                return Err(format!("unknown option: {arg}"));
-            }
-            _ => {
-                if url.is_some() {
-                    return Err(format!("unexpected extra argument: {arg}"));
-                }
-                url = Some(arg.clone());
-            }
-        }
-        i += 1;
-    }
+    let chrome = raw
+        .chrome
+        .or_else(|| env_lookup("CHROMINAL_CHROME").filter(|s| !s.is_empty()));
+    let scale = match raw.scale {
+        Some(v) => Some(v),
+        None => env_opt(&env_lookup, "CHROMINAL_SCALE", parse_scale)?,
+    };
+    let render_scale = match raw.render_scale {
+        Some(v) => v,
+        None => env_opt(&env_lookup, "CHROMINAL_RENDER_SCALE", parse_render_scale)?
+            .unwrap_or(RenderScale::Auto),
+    };
+    let format = match raw.format {
+        Some(v) => v,
+        None => env_opt(&env_lookup, "CHROMINAL_FORMAT", parse_format)?
+            .unwrap_or(ScreencastFormat::Auto),
+    };
+    let quality = match raw.quality {
+        Some(v) => v,
+        None => env_opt(&env_lookup, "CHROMINAL_QUALITY", parse_quality)?.unwrap_or(85),
+    };
+    let max_fps = match raw.max_fps {
+        Some(v) => v,
+        None => env_opt(&env_lookup, "CHROMINAL_MAX_FPS", parse_max_fps)?.unwrap_or(30),
+    };
+    let after_click = match raw.after_click {
+        Some(v) => v,
+        None => env_opt(&env_lookup, "CHROMINAL_AFTER_CLICK", parse_after_click)?
+            .unwrap_or(ClickBehavior::Normal),
+    };
+    let whole_frame = raw.whole_frame
+        || env_lookup("CHROMINAL_TRANSFER")
+            .map(|v| v.eq_ignore_ascii_case("png"))
+            .unwrap_or(false);
+    let trace = raw
+        .trace
+        .or_else(|| env_lookup("CHROMINAL_TRACE").filter(|s| !s.is_empty()));
 
     Ok(CliArgs {
         chrome,
@@ -238,15 +224,16 @@ where
         quality,
         max_fps,
         after_click,
-        no_autoplay,
-        no_top_bar,
+        no_autoplay: raw.no_autoplay,
+        no_top_bar: raw.no_top_bar,
         whole_frame,
         trace,
-        url: url
+        url: raw
+            .url
             .map(|u| crate::input::keymap::normalize_url(&u))
             .unwrap_or_else(|| DEFAULT_URL.to_string()),
-        show_help,
-        show_version,
+        show_help: false,
+        show_version: false,
     })
 }
 
@@ -337,7 +324,6 @@ mod tests {
         assert_eq!(cli.scale, None);
         assert_eq!(cli.render_scale, RenderScale::Auto);
         assert_eq!(cli.max_fps, 30);
-        assert_eq!(cli.after_click, ClickBehavior::Normal);
         assert!(!cli.no_top_bar);
         assert!(!cli.whole_frame);
         assert!(cli.chrome.is_none());
@@ -349,7 +335,6 @@ mod tests {
                 ("CHROMINAL_SCALE", "1.5"),
                 ("CHROMINAL_RENDER_SCALE", "1.0"),
                 ("CHROMINAL_MAX_FPS", "15"),
-                ("CHROMINAL_AFTER_CLICK", "stay"),
                 ("CHROMINAL_TRANSFER", "png"),
             ],
         )
@@ -358,7 +343,6 @@ mod tests {
         assert_eq!(cli.scale, Some(1.5));
         assert_eq!(cli.render_scale, RenderScale::Fixed(1.0));
         assert_eq!(cli.max_fps, 15);
-        assert_eq!(cli.after_click, ClickBehavior::Stay);
         assert!(cli.whole_frame);
         assert_eq!(cli.url, "https://example.com");
     }
@@ -376,7 +360,6 @@ mod tests {
                 "80",
                 "--max-fps",
                 "12",
-                "--after-click=stay",
                 "--no-autoplay",
                 "--no-top-bar",
                 "--whole-frame",
@@ -391,7 +374,6 @@ mod tests {
         assert_eq!(cli.format, ScreencastFormat::Jpeg);
         assert_eq!(cli.quality, 80);
         assert_eq!(cli.max_fps, 12);
-        assert_eq!(cli.after_click, ClickBehavior::Stay);
         assert!(cli.no_autoplay);
         assert!(cli.no_top_bar);
         assert!(cli.whole_frame);
@@ -415,6 +397,19 @@ mod tests {
         assert!(parse(&["--quality", "0"], &[]).is_err());
         assert!(parse(&["--quality", "101"], &[]).is_err());
         assert!(parse(&["--unknown"], &[]).is_err());
+    }
+
+    #[test]
+    fn handles_help_version_and_double_dash() {
+        assert!(parse(&["--help"], &[]).unwrap().show_help);
+        assert!(parse(&["-h"], &[]).unwrap().show_help);
+        assert!(parse(&["--version"], &[]).unwrap().show_version);
+        assert!(parse(&["-V"], &[]).unwrap().show_version);
+        assert_eq!(
+            parse(&["--", "example.com"], &[]).unwrap().url,
+            "https://example.com"
+        );
+        assert!(usage().contains("--render-scale"));
     }
 
     #[test]

@@ -13,117 +13,8 @@ use serde_json::Value;
 
 use crate::ui::{highlight_line_spans, sanitize};
 
-const JS_CAPTURE_POS_FN: &str = r#"
-  const capturePos = (container) => {
-    const isReader = !!container;
-    const scrollTop = isReader ? container.scrollTop : (window.scrollY || 0);
-    const maxScroll = isReader
-      ? Math.max(0, container.scrollHeight - container.clientHeight)
-      : Math.max(0, (document.documentElement ? document.documentElement.scrollHeight : 0) - window.innerHeight);
-    const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollTop / maxScroll)) : 0;
-    if (scrollTop <= 8) return { anchor: '', ratio: 0 };
-    const vpTop = isReader ? container.getBoundingClientRect().top : 0;
-    const vpBottom = isReader ? container.getBoundingClientRect().bottom : window.innerHeight;
-    const root = container || document.body || document.documentElement;
-    let anchor = '';
-    let fallbackAnchor = '';
-    if (root) {
-      const sel = 'h1,h2,h3,h4,p,li,blockquote,pre,td,figcaption';
-      for (const el of root.querySelectorAll(sel)) {
-        if (!isReader && el.closest && el.closest('nav,aside,footer,header,#__chrominal_reader')) continue;
-        if (el.querySelector && el.querySelector('p,li,blockquote,pre,h1,h2,h3,h4')) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width < 2 || r.height < 2) continue;
-        if (r.bottom < vpTop + 8 || r.top > vpBottom) continue;
-        const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-        if (t.length >= 20) {
-          anchor = t.slice(0, 100);
-          break;
-        }
-        if (!fallbackAnchor && t.length >= 8) {
-          fallbackAnchor = t.slice(0, 100);
-        }
-      }
-    }
-    return { anchor: anchor || fallbackAnchor, ratio };
-  };
-"#;
-
-const JS_SCROLL_TO_POS_FN: &str = r#"
-  const scrollToPos = (container, pos) => {
-    if (!pos) return;
-    const isReader = !!container;
-    const anchor = (pos.anchor || '').toLowerCase().replace(/\s+/g, ' ').trim();
-    const ratio = typeof pos.ratio === 'number' ? Math.min(1, Math.max(0, pos.ratio)) : 0;
-    if (anchor.length < 4 && ratio <= 0.001) {
-      if (isReader) container.scrollTop = 0;
-      else window.scrollTo({ top: 0, behavior: 'instant' });
-      return;
-    }
-    const maxS = isReader
-      ? Math.max(0, container.scrollHeight - container.clientHeight)
-      : Math.max(0, (document.documentElement ? document.documentElement.scrollHeight : 0) - window.innerHeight);
-    if (anchor.length >= 4) {
-      const root = container || document.body || document.documentElement;
-      const probeFull = anchor.slice(0, 60);
-      const probeShort = anchor.slice(0, 28);
-      const probeMid = anchor.length > 40 ? anchor.slice(12, 42) : '';
-      const baseTop = isReader ? container.getBoundingClientRect().top : 0;
-      const curScroll = isReader ? container.scrollTop : (window.scrollY || 0);
-      let best = null;
-      let bestScore = 0;
-      let bestDist = Infinity;
-      if (root) {
-        const sel = 'h1,h2,h3,h4,p,li,blockquote,pre,td,figcaption';
-        for (const el of root.querySelectorAll(sel)) {
-          if (!isReader && el.closest && el.closest('#__chrominal_reader')) continue;
-          if (el.querySelector && el.querySelector('p,li,blockquote,pre,h1,h2,h3,h4')) continue;
-          const r = el.getBoundingClientRect();
-          if (r.width < 2 || r.height < 2) continue;
-          const txt = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ').trim();
-          if (!txt) continue;
-          let score = 0;
-          if (anchor.length < 16) {
-            if (txt === anchor) score = 3;
-            else if (txt.includes(anchor)) score = 1;
-          } else {
-            if (txt.includes(probeFull)) score = 3;
-            else if (probeShort.length >= 12 && txt.includes(probeShort)) score = 2;
-            else if (probeMid.length >= 12 && txt.includes(probeMid)) score = 1;
-          }
-          if (score > 0) {
-            const elPos = Math.max(0, curScroll + (r.top - baseTop));
-            const elRatio = maxS > 0 ? Math.min(1, elPos / maxS) : 0;
-            const dist = Math.abs(elRatio - ratio);
-            if (score > bestScore || (score === bestScore && dist < bestDist)) {
-              bestScore = score;
-              bestDist = dist;
-              best = el;
-            }
-          }
-        }
-      }
-      if (best) {
-        const r = best.getBoundingClientRect();
-        if (isReader) {
-          const cr = container.getBoundingClientRect();
-          container.scrollTop = Math.max(0, container.scrollTop + Math.round(r.top - cr.top - 24));
-        } else {
-          window.scrollTo({
-            top: Math.max(0, (window.scrollY || 0) + Math.round(r.top - 24)),
-            behavior: 'instant'
-          });
-        }
-        return;
-      }
-    }
-    if (isReader) {
-      container.scrollTop = Math.round(maxS * ratio);
-    } else {
-      window.scrollTo({ top: Math.round(maxS * ratio), behavior: 'instant' });
-    }
-  };
-"#;
+const JS_CAPTURE_POS_FN: &str = include_str!("../js/reader_capture_pos.js");
+const JS_SCROLL_TO_POS_FN: &str = include_str!("../js/reader_scroll_to_pos.js");
 
 pub fn reader_extract_js() -> String {
     format!(
@@ -651,7 +542,12 @@ impl ReaderState {
             ])
             .split(area);
 
-        // Header
+        self.render_header(frame, chunks[0]);
+        let (vis_h, max_scroll) = self.render_body(frame, chunks[1], bg);
+        self.render_footer(frame, chunks[2], vis_h, max_scroll);
+    }
+
+    fn render_header(&self, frame: &mut Frame, area: Rect) {
         let header_style = Style::default()
             .fg(Color::Rgb(235, 238, 245))
             .bg(Color::Rgb(34, 40, 52))
@@ -667,17 +563,13 @@ impl ReaderState {
             ),
             Span::styled(format!(" {title}"), header_style),
         ]);
-        frame.render_widget(Paragraph::new(header).style(header_style), chunks[0]);
+        frame.render_widget(Paragraph::new(header).style(header_style), area);
+    }
 
-        // Centered reading column
-        let max_col_w = chunks[1].width.saturating_sub(4).clamp(20, 88);
-        let pad_x = chunks[1].width.saturating_sub(max_col_w) / 2;
-        let body_area = Rect::new(
-            chunks[1].x + pad_x,
-            chunks[1].y,
-            max_col_w,
-            chunks[1].height,
-        );
+    fn render_body(&mut self, frame: &mut Frame, area: Rect, bg: Color) -> (usize, usize) {
+        let max_col_w = area.width.saturating_sub(4).clamp(20, 88);
+        let pad_x = area.width.saturating_sub(max_col_w) / 2;
+        let body_area = Rect::new(area.x + pad_x, area.y, max_col_w, area.height);
         self.ensure_wrapped(max_col_w);
 
         let vis_h = body_area.height as usize;
@@ -689,68 +581,30 @@ impl ReaderState {
             self.scroll = max_scroll;
         }
         let end = (self.scroll + vis_h).min(self.wrapped_lines.len());
-        let mut in_code = false;
-        for line in &self.wrapped_lines[..self.scroll] {
-            if line.trim_start().starts_with("```") {
-                in_code = !in_code;
-            }
-        }
+        let mut in_code = self.wrapped_lines[..self.scroll]
+            .iter()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count()
+            % 2
+            == 1;
         let q_hl = self.search_query.trim();
-        let hl_default = Style::default()
-            .fg(Color::Rgb(20, 20, 24))
-            .bg(Color::Rgb(245, 205, 65))
-            .add_modifier(Modifier::BOLD);
-        let hl_active = Style::default()
-            .fg(Color::Rgb(15, 18, 24))
-            .bg(Color::Rgb(255, 150, 50))
-            .add_modifier(Modifier::BOLD);
-        let mut styled_lines: Vec<Line<'static>> = Vec::with_capacity(end - self.scroll);
-        for (offset, raw) in self.wrapped_lines[self.scroll..end].iter().enumerate() {
-            let abs_line = self.scroll + offset;
-            let trimmed = raw.trim_start();
-            if trimmed.starts_with("```") {
-                in_code = !in_code;
-                styled_lines.push(Line::from(Span::styled(
-                    "─".repeat(max_col_w.min(48) as usize),
-                    Style::default().fg(Color::Rgb(70, 78, 92)),
-                )));
-                continue;
-            }
-            let style = if in_code {
-                Style::default().fg(Color::Rgb(155, 215, 145))
-            } else if trimmed.starts_with("# ") {
-                Style::default()
-                    .fg(Color::Rgb(245, 248, 255))
-                    .add_modifier(Modifier::BOLD)
-            } else if trimmed.starts_with("##") {
-                Style::default()
-                    .fg(Color::Rgb(125, 200, 250))
-                    .add_modifier(Modifier::BOLD)
-            } else if trimmed.starts_with("> ") {
-                Style::default()
-                    .fg(Color::Rgb(150, 160, 178))
-                    .add_modifier(Modifier::ITALIC)
-            } else {
-                Style::default().fg(Color::Rgb(220, 224, 232))
-            };
-            let clean = sanitize(raw);
-            if !q_hl.is_empty() {
-                let hl = if self.current_match_line == Some(abs_line) {
-                    hl_active
-                } else {
-                    hl_default
-                };
-                styled_lines.push(highlight_line_spans(&clean, q_hl, style, hl));
-            } else {
-                styled_lines.push(Line::from(Span::styled(clean, style)));
-            }
-        }
+        let styled_lines: Vec<Line<'static>> = self.wrapped_lines[self.scroll..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, raw)| {
+                let is_active = self.current_match_line == Some(self.scroll + offset);
+                style_markdown_line(raw, &mut in_code, max_col_w, q_hl, is_active)
+            })
+            .collect();
         frame.render_widget(
             Paragraph::new(styled_lines).style(Style::default().bg(bg)),
             body_area,
         );
+        (vis_h, max_scroll)
+    }
 
-        // Footer
+    fn render_footer(&self, frame: &mut Frame, area: Rect, vis_h: usize, max_scroll: usize) {
+        let q_hl = self.search_query.trim();
         let pct = if self.wrapped_lines.len() <= vis_h {
             100
         } else {
@@ -772,13 +626,63 @@ impl ReaderState {
                     .fg(Color::Rgb(185, 192, 205))
                     .bg(Color::Rgb(30, 34, 44)),
             ),
-            chunks[2],
+            area,
         );
     }
 
     pub fn open_in_editor(&self) -> Result<(), String> {
         edit_in_external_editor(&self.article.markdown, "md").map(|_| ())
     }
+}
+
+fn style_markdown_line(
+    raw: &str,
+    in_code: &mut bool,
+    max_col_w: u16,
+    q_hl: &str,
+    is_active: bool,
+) -> Line<'static> {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with("```") {
+        *in_code = !*in_code;
+        return Line::from(Span::styled(
+            "─".repeat(max_col_w.min(48) as usize),
+            Style::default().fg(Color::Rgb(70, 78, 92)),
+        ));
+    }
+    let style = if *in_code {
+        Style::default().fg(Color::Rgb(155, 215, 145))
+    } else if trimmed.starts_with("# ") {
+        Style::default()
+            .fg(Color::Rgb(245, 248, 255))
+            .add_modifier(Modifier::BOLD)
+    } else if trimmed.starts_with("##") {
+        Style::default()
+            .fg(Color::Rgb(125, 200, 250))
+            .add_modifier(Modifier::BOLD)
+    } else if trimmed.starts_with("> ") {
+        Style::default()
+            .fg(Color::Rgb(150, 160, 178))
+            .add_modifier(Modifier::ITALIC)
+    } else {
+        Style::default().fg(Color::Rgb(220, 224, 232))
+    };
+    let clean = sanitize(raw);
+    if q_hl.is_empty() {
+        return Line::from(Span::styled(clean, style));
+    }
+    let hl = if is_active {
+        Style::default()
+            .fg(Color::Rgb(15, 18, 24))
+            .bg(Color::Rgb(255, 150, 50))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::Rgb(20, 20, 24))
+            .bg(Color::Rgb(245, 205, 65))
+            .add_modifier(Modifier::BOLD)
+    };
+    highlight_line_spans(&clean, q_hl, style, hl)
 }
 
 pub fn edit_in_external_editor(initial: &str, ext: &str) -> Result<String, String> {
@@ -831,7 +735,7 @@ pub fn wrap_markdown(md: &str, max_w: usize) -> Vec<String> {
             out.push(line.to_string());
             continue;
         }
-        if in_code || line.is_empty() || line.chars().count() <= max_w {
+        if in_code || line.is_empty() {
             out.push(line.to_string());
             continue;
         }
@@ -842,25 +746,13 @@ pub fn wrap_markdown(md: &str, max_w: usize) -> Vec<String> {
         } else {
             ""
         };
-        let mut cur = String::new();
-        for word in line.split_whitespace() {
-            let add_len = if cur.is_empty() {
-                word.chars().count()
-            } else {
-                1 + word.chars().count()
-            };
-            if !cur.is_empty() && cur.chars().count() + add_len > max_w {
-                out.push(cur);
-                cur = format!("{prefix}{word}");
-            } else {
-                if !cur.is_empty() {
-                    cur.push(' ');
-                }
-                cur.push_str(word);
-            }
-        }
-        if !cur.is_empty() {
-            out.push(cur);
+        let opts = textwrap::Options::new(max_w.max(1))
+            .subsequent_indent(prefix)
+            .break_words(false)
+            .word_separator(textwrap::WordSeparator::AsciiSpace)
+            .word_splitter(textwrap::WordSplitter::NoHyphenation);
+        for wrapped in textwrap::wrap(line, opts) {
+            out.push(wrapped.into_owned());
         }
     }
     out
@@ -1062,38 +954,41 @@ fn strip_markdown_inline(line: &str) -> String {
     normalize_ws(&out)
 }
 
+fn is_anchor_skip_line(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("> Source:")
+        || trimmed.starts_with("> Author:")
+}
+
+fn flush_anchor_block(parts: &mut Vec<&str>, fallback: &mut String) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let text: String = strip_markdown_inline(&parts.join(" "))
+        .chars()
+        .take(100)
+        .collect();
+    parts.clear();
+    if text.chars().count() >= 20 {
+        return Some(text);
+    }
+    if fallback.is_empty() && text.chars().count() >= 8 {
+        *fallback = text;
+    }
+    None
+}
+
 fn extract_viewport_anchor(wrapped_lines: &[String], scroll: usize) -> String {
     let start = scroll.min(wrapped_lines.len());
     let scan_end = (start + 12).min(wrapped_lines.len());
     let mut fallback = String::new();
     let mut raw_parts: Vec<&str> = Vec::new();
 
-    let flush_block = |parts: &mut Vec<&str>, fb: &mut String| -> Option<String> {
-        if parts.is_empty() {
-            return None;
-        }
-        let text: String = strip_markdown_inline(&parts.join(" "))
-            .chars()
-            .take(100)
-            .collect();
-        parts.clear();
-        if text.chars().count() >= 20 {
-            return Some(text);
-        }
-        if fb.is_empty() && text.chars().count() >= 8 {
-            *fb = text;
-        }
-        None
-    };
-
     for line in &wrapped_lines[start..scan_end] {
         let trimmed = line.trim();
-        let is_skip = trimmed.is_empty()
-            || trimmed.starts_with("```")
-            || trimmed.starts_with("> Source:")
-            || trimmed.starts_with("> Author:");
-        if is_skip {
-            if let Some(good) = flush_block(&mut raw_parts, &mut fallback) {
+        if is_anchor_skip_line(trimmed) {
+            if let Some(good) = flush_anchor_block(&mut raw_parts, &mut fallback) {
                 return good;
             }
             continue;
@@ -1101,18 +996,18 @@ fn extract_viewport_anchor(wrapped_lines: &[String], scroll: usize) -> String {
         let starts_new_block =
             parse_markdown_heading(trimmed).is_some() || is_list_item_start(line);
         if starts_new_block && !raw_parts.is_empty() {
-            if let Some(good) = flush_block(&mut raw_parts, &mut fallback) {
+            if let Some(good) = flush_anchor_block(&mut raw_parts, &mut fallback) {
                 return good;
             }
         }
         raw_parts.push(strip_md_block_prefix(trimmed));
         if raw_parts.len() >= 3 {
-            if let Some(good) = flush_block(&mut raw_parts, &mut fallback) {
+            if let Some(good) = flush_anchor_block(&mut raw_parts, &mut fallback) {
                 return good;
             }
         }
     }
-    flush_block(&mut raw_parts, &mut fallback).unwrap_or(fallback)
+    flush_anchor_block(&mut raw_parts, &mut fallback).unwrap_or(fallback)
 }
 
 fn score_anchor_para(
@@ -1366,5 +1261,17 @@ mod tests {
             2,
         );
         assert_eq!(r3.scroll, second_usage);
+    }
+
+    #[test]
+    fn reader_js_has_no_stray_rust_delimiters() {
+        for js in [
+            reader_extract_js(),
+            reader_overlay_remove_js(true),
+            sync_page_scroll_js(&ReaderScrollPos::default()),
+        ] {
+            assert!(!js.contains("\"#;"), "stray closing raw-string delimiter");
+            assert!(!js.contains("r#\""), "stray opening raw-string delimiter");
+        }
     }
 }

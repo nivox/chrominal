@@ -5,10 +5,12 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
+    #[serde(default)]
     pub title: String,
     pub url: String,
 }
@@ -27,18 +29,18 @@ pub fn load_bookmarks(profile_dir: &Path) -> Vec<Bookmark> {
     };
     arr.into_iter()
         .filter_map(|v| {
-            let url = v.get("url")?.as_str()?.trim().to_string();
-            if url.is_empty() {
+            let mut b: Bookmark = serde_json::from_value(v).ok()?;
+            b.url = b.url.trim().to_string();
+            if b.url.is_empty() {
                 return None;
             }
-            let title = v
-                .get("title")
-                .and_then(|s| s.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&url)
-                .to_string();
-            Some(Bookmark { title, url })
+            let title = b.title.trim();
+            b.title = if title.is_empty() {
+                b.url.clone()
+            } else {
+                title.to_string()
+            };
+            Some(b)
         })
         .collect()
 }
@@ -47,11 +49,7 @@ pub fn save_bookmarks(profile_dir: &Path, bookmarks: &[Bookmark]) -> Result<(), 
     ensure_secure_dir(profile_dir)?;
     let path = bookmarks_path(profile_dir);
     let tmp = profile_dir.join(format!("chrominal_bookmarks.{}.tmp", std::process::id()));
-    let arr: Vec<Value> = bookmarks
-        .iter()
-        .map(|b| json!({ "title": b.title, "url": b.url }))
-        .collect();
-    let encoded = serde_json::to_string_pretty(&Value::Array(arr))
+    let encoded = serde_json::to_string_pretty(bookmarks)
         .map_err(|e| format!("failed to encode bookmarks: {e}"))?;
     let mut f = OpenOptions::new()
         .write(true)
@@ -140,9 +138,9 @@ pub fn socket_path(dir: &Path) -> PathBuf {
     dir.join("chrominal.sock")
 }
 
-pub fn acquire_start_lock(dir: &Path) -> Result<File, String> {
+fn open_lock_file(dir: &Path, name: &str, label: &str) -> Result<(PathBuf, File), String> {
     ensure_secure_dir(dir)?;
-    let lock_path = dir.join("chrominal.start.lock");
+    let lock_path = dir.join(name);
     let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -150,7 +148,12 @@ pub fn acquire_start_lock(dir: &Path) -> Result<File, String> {
         .write(true)
         .mode(0o600)
         .open(&lock_path)
-        .map_err(|e| format!("failed to open startup lock {}: {e}", lock_path.display()))?;
+        .map_err(|e| format!("failed to open {label} {}: {e}", lock_path.display()))?;
+    Ok((lock_path, lock_file))
+}
+
+pub fn acquire_start_lock(dir: &Path) -> Result<File, String> {
+    let (lock_path, lock_file) = open_lock_file(dir, "chrominal.start.lock", "startup lock")?;
 
     let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {
@@ -163,16 +166,7 @@ pub fn acquire_start_lock(dir: &Path) -> Result<File, String> {
 }
 
 pub fn prepare_profile(dir: &Path) -> Result<ProfileGuard, String> {
-    ensure_secure_dir(dir)?;
-    let lock_path = dir.join("chrominal.lock");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|e| format!("failed to open profile lock {}: {e}", lock_path.display()))?;
+    let (_lock_path, lock_file) = open_lock_file(dir, "chrominal.lock", "profile lock")?;
 
     let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
