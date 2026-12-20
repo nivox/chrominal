@@ -10,7 +10,7 @@ Technical architecture of **chrominal** — a keyboard-first, Vim-style terminal
 * **External browser engine only:** Drive the system-installed Chrome or Chromium binary with a dedicated profile. Security patches come from the OS/package manager rather than an embedded Electron/Chromium runtime.
 * **Pixel-accurate terminal rendering:** Render web pages using the Kitty graphics protocol with differential scroll/patch updates so interaction feels responsive both locally and over SSH.
 * **Cross-platform Unix:** Support macOS (Apple Silicon and Intel) and Linux, including headless machines accessed over SSH (no X11/Wayland required).
-* **Lean Rust binary:** Minimal dependency footprint (`libc`, `miniz_oxide`, `png`, `zune-jpeg`, `serde_json`, plus `ratatui` core with `default-features = false` and no `crossterm`). No async runtime and no WebSocket library.
+* **Lean Rust binary:** Prefer well-established, actively maintained dependencies when they meaningfully reduce complexity, improve correctness, or improve performance (`base64`, `clap`, `flate2` with `zlib-rs`, `libc`, `memchr`, `nucleo-matcher`, `png`, `serde`/`serde_json`, `textwrap`, `zune-jpeg`, plus `ratatui` core with `default-features = false` and no `crossterm`). Avoid unnecessary runtime/framework overhead (no async runtime, no WebSocket library, and no terminal abstraction layer that fights custom Kitty/VT protocol control).
 * **First-class tabs:** Multi-tab browsing with popup support (`window.opener`) and single-tab UI focus.
 
 ### Non-Goals (v1)
@@ -146,7 +146,7 @@ Before launching Chrome:
   z < -2³⁰│ Below text AND cell backgrounds (base -2_000_000_000): Page base & delta strips
 ```
 
-### Differential `Layers` Compositor (`layers.rs`)
+### Differential `Layers` Compositor (`layers/`)
 To keep SSH bandwidth and local latency minimal while preserving text sharpness, each decoded PNG/JPEG is compared against the exact frame currently on screen using single-pass 16-byte chunked diffing (exact `tol=0` for PNG; `tol=8` for JPEG→JPEG; `tol=18` when comparing incoming JPEG against existing crisp PNG placements so DCT ringing never overwrites static lossless text):
 1. **Horizontal-band scroll detection:** When scroll/key input occurred recently, divide the frame into cell-wide columns (sampling up to 32 columns for hinted scroll verification). If a contiguous horizontal band covering ≥33% of viewport width shares a dominant non-zero vertical shift `[sx0, sx1]`, leave fixed sidebars outside `[sx0, sx1]` untouched, shift placements inside `[sx0, sx1]` via `a=p`, and horizontally split placements that span across `sx0`/`sx1` into clipped `a=p` placements referencing the same `image_id` and preserving their original `z` plane (zero pixel re-uploads and no z-order inversion over newer sidebar/overlay deltas).
 2. **Re-placement, mixed-quality retention & screen-accurate `prev_rgb`:** Existing Kitty images are re-placed with shifted source rects (`x,y,w,h`) and sub-cell pixel offsets (`X,Y`), retaining scrolled-off images up to **2 pages** of height for instant scroll-back. `Layers` tracks per-placement `is_lossy` state and updates `prev_rgb` strictly for actually uploaded delta rects, so unchanged PNG regions keep their exact lossless reference pixels during JPEG bursts and only lossy strips are upgraded when PNG resumes.
@@ -156,7 +156,7 @@ To keep SSH bandwidth and local latency minimal while preserving text sharpness,
 ### Transfer Paths
 * **Local shared memory (`t=s,f=24`, primary):** Write raw RGB pixels into a `0600` POSIX shared memory object (`/chr-<pid>-<n>`); the terminal opens, reads, and unlinks it. Unread objects are reaped after 64 draws and on exit.
 * **Local temp file (`t=t,f=24`, fallback):** Write raw RGB pixels into a `0700` `mkdtemp` directory (preferring `/tmp`, then `$TMPDIR`, `0600` files); the terminal reads and unlinks each file. Unread files are reaped after 64 draws, and stale directories from crashed processes are cleaned at startup.
-* **Remote / SSH (`t=d,f=24,o=z`):** Compress rects with zlib level 3 (`miniz_oxide`) and transmit inline in 4096-byte base64 chunks (passing through Chrome's PNG `f=100` for whole PNG frames). *(Tip: on OpenSSH 10+, setting `ObscureKeystrokeTiming no` for trusted hosts removes the 20 ms small-packet pacing delay.)*
+* **Remote / SSH (`t=d,f=24,o=z`):** Compress rects with zlib level 3 (`flate2` backed by `zlib-rs`) and transmit inline in 4096-byte base64 chunks (passing through Chrome's PNG `f=100` for whole PNG frames). *(Tip: on OpenSSH 10+, setting `ObscureKeystrokeTiming no` for trusted hosts removes the 20 ms small-packet pacing delay.)*
 
 ### `ratatui` Integration (`src/ui/backend.rs`)
 * Uses `ratatui` core only (`default-features = false`, **no** `crossterm`) with a small custom `Backend` writing ANSI escapes into `&mut Vec<u8>`.
@@ -181,25 +181,45 @@ To keep SSH bandwidth and local latency minimal while preserving text sharpness,
 ```text
 src/
 ├── main.rs            # Entry point, signal handling, startup/teardown
-├── cli.rs             # CLI flags & environment variables
-├── app.rs             # Main thread event loop, coalescing, orchestration
+├── cli.rs             # CLI flags (clap) & environment variables
 ├── tabs.rs            # TabManager, MRU, opener links, cached frames/thumbnails
-├── hints.rs           # DOM clickable query, prefix-free codes, cell mapping
 ├── profile.rs         # 0700 profile dir, ownership check, locks, socket path, Preferences
-├── base64.rs          # Minimal base64 encoder/decoder
+├── trace.rs           # JSONL observability trace
+├── js_tests.rs        # oxc_parser syntax checks for static & generated JS (#[cfg(test)])
+├── app/
+│   ├── mod.rs         # Main thread event loop, coalescing, orchestration
+│   ├── state.rs       # AppState, EvalKind, JumpSession, PendingEditor
+│   ├── screencast.rs  # Adaptive PNG/JPEG & render-DPR controller
+│   ├── decoder.rs     # Off-thread base64 + PNG/JPEG decoder
+│   ├── mouse.rs       # ClickTracker, coordinate mapping, wheel coalescing
+│   ├── viewport.rs    # Zoom, resize, screencast start/stop, frame rendering
+│   ├── ui.rs          # Bar/overlay rendering, pickers, active-input JS helpers
+│   ├── cdp.rs         # CDP response & event dispatch (CdpCtx + typed serde structs)
+│   ├── modes.rs       # Hints, Jump, Visual, Caret mode handlers
+│   ├── picker.rs      # Picker key handling & cookies command
+│   ├── overlays.rs    # Reader, Prompt, ContextMenu, Dialog handlers
+│   └── input.rs       # Input/CDP reader threads, handle_key, dispatch_action
+├── hints/
+│   ├── mod.rs         # HintSession, HintTarget, render_hints, JSON parsers
+│   ├── layout.rs      # Prefix-free labels, SlotAllocator, incremental jump hints
+│   └── scripts.rs     # Dynamic JS builders & include_str! query scripts
+├── js/                # Standalone DOM JS scripts (loaded via include_str!)
 ├── engine/
 │   ├── mod.rs
-│   ├── cdp.rs         # NUL-terminated JSON framing & pipe setup (fds 3 & 4)
-│   ├── chrome.rs      # Binary discovery, launch, watchdog, WindowTracker
-│   └── host.rs        # Shared per-profile Chrome host, Unix socket mux, ChromeClient
+│   ├── cdp.rs         # NUL-terminated JSON framing (memchr) & pipe setup (fds 3 & 4)
+│   ├── chrome.rs      # Binary discovery, launch, watchdog
+│   ├── client.rs      # ChromeClient RPC & bootstrap hooks
+│   ├── mux.rs         # HostMux per-client CDP multiplexer
+│   ├── window.rs      # macOS headless WindowTracker
+│   └── host.rs        # Shared per-profile Chrome host daemon (clap HostArgs)
 ├── term/
 │   ├── mod.rs
 │   ├── tty.rs         # Raw termios, alternate screen, modes, writer thread
 │   ├── input.rs       # Incremental VT/Kitty-keyboard/SGR-mouse/APC parser
 │   ├── size.rs        # TIOCGWINSZ, CSI 16 t, resize polling
-│   ├── graphics.rs    # Kitty probe, t=t / t=d transmission, PNG decode
-│   ├── layers.rs      # Scroll-shift detection, z-stacked patches, budget
-│   └── cursor.rs      # Visual mode RGBA cursor sprite (z = -1)
+│   ├── cursor.rs      # Visual/Caret RGBA cursor sprite (z = -1)
+│   ├── graphics/      # Kitty probe, shmem/temp/flate2(zlib-rs) transfer, encode/decode
+│   └── layers/        # Scroll-shift detection, diff rects, z-stacked patches, budget
 ├── input/
 │   ├── mod.rs
 │   ├── mode.rs        # 5-mode + transient overlay state machine
@@ -209,10 +229,11 @@ src/
     ├── backend.rs     # Custom ratatui Backend -> &mut Vec<u8>
     ├── bars.rs        # Optional 1-row top bar & 1-row bottom status bar
     ├── context_menu.rs # Contextual right-click menu overlay
+    ├── dialog.rs      # Inline JS dialog modal
     ├── prompt.rs      # Inline line editor (o/O, /?, :)
     ├── picker.rs      # Generic Telescope-style floating 2-pane picker (Tabs, Links, Outline, Bookmarks, Cookies, Live Search)
-    ├── reader.rs      # Dual Reader Mode (HTML overlay + ratatui text reader + viewport sync + $EDITOR handoff)
-    └── fuzzy.rs       # Built-in subsequence fuzzy scorer
+    ├── reader.rs      # Dual Reader Mode (HTML overlay + textwrap reader + viewport sync + $EDITOR handoff)
+    └── fuzzy.rs       # Reusable fuzzy scorer (nucleo-matcher)
 ```
 
 ---
