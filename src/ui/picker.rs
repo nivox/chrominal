@@ -9,6 +9,7 @@ use ratatui::Frame;
 use crate::tabs::CachedThumb;
 use crate::term::graphics::{self, LocalTransfer};
 use crate::ui::fuzzy;
+use crate::ui::reader::markdown::render_markdown_lines;
 use crate::ui::{highlight_line_spans, sanitize};
 
 pub const PREVIEW_Z: i32 = -1;
@@ -19,6 +20,8 @@ pub struct PickerItem<T> {
     pub id: T,
     pub title: String,
     pub subtitle: String,
+    pub aliases: Vec<String>,
+    pub right_badge: Option<String>,
     pub active_marker: bool,
     pub thumbnail: Option<CachedThumb>,
     pub preview_text: Option<String>,
@@ -30,9 +33,12 @@ pub struct PickerState<T> {
     pub items: Vec<PickerItem<T>>,
     pub filtered: Vec<(usize, Vec<usize>)>,
     pub selected: usize,
+    pub scroll_offset: usize,
     pub show_subtitle_in_list: bool,
     pub show_preview: bool,
     pub highlight_query_in_preview: bool,
+    pub markdown_preview: bool,
+    pub first_token_filter: bool,
     uploaded_previews: HashMap<usize, u32>,
     next_preview_id: u32,
     last_placed_item: Option<usize>,
@@ -46,9 +52,12 @@ impl<T: Clone> PickerState<T> {
             items,
             filtered: Vec::new(),
             selected: 0,
+            scroll_offset: 0,
             show_subtitle_in_list: true,
             show_preview: true,
             highlight_query_in_preview: false,
+            markdown_preview: false,
+            first_token_filter: false,
             uploaded_previews: HashMap::new(),
             next_preview_id: PREVIEW_IMAGE_ID_BASE,
             last_placed_item: None,
@@ -69,6 +78,16 @@ impl<T: Clone> PickerState<T> {
 
     pub fn with_preview_highlight(mut self) -> Self {
         self.highlight_query_in_preview = true;
+        self
+    }
+
+    pub fn with_markdown_preview(mut self) -> Self {
+        self.markdown_preview = true;
+        self
+    }
+
+    pub fn with_first_token_filter(mut self) -> Self {
+        self.first_token_filter = true;
         self
     }
 
@@ -95,30 +114,65 @@ impl<T: Clone> PickerState<T> {
             .collect();
         self.items = items;
         self.selected = 0;
+        self.scroll_offset = 0;
         self.uploaded_previews.clear();
         self.last_placed_item = None;
     }
 
     pub fn refilter(&mut self) {
+        let filter_query = if self.first_token_filter {
+            let trimmed = self.query.trim_start();
+            trimmed
+                .split_once(char::is_whitespace)
+                .map(|(head, _)| head)
+                .unwrap_or(trimmed)
+        } else {
+            self.query.as_str()
+        };
         let mut matcher = fuzzy::FuzzyMatcher::new();
         let mut matches: Vec<(i32, usize, Vec<usize>)> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                matcher
-                    .score_title_and_url(&self.query, &item.title, &item.subtitle)
-                    .map(|(score, idx)| (score, i, idx))
+                let mut best =
+                    matcher.score_title_and_url(filter_query, &item.title, &item.subtitle);
+                if !filter_query.is_empty() {
+                    if item.title.eq_ignore_ascii_case(filter_query) {
+                        let idx = (0..item.title.chars().count()).collect();
+                        best = Some((i32::MAX / 2, idx));
+                    } else if item
+                        .aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(filter_query))
+                    {
+                        let idx = best.map(|(_, id)| id).unwrap_or_default();
+                        best = Some((i32::MAX / 2 - 1, idx));
+                    } else {
+                        for alias in &item.aliases {
+                            if let Some((score, _)) = matcher.match_text(filter_query, alias) {
+                                if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                                    best = Some((score, Vec::new()));
+                                }
+                            }
+                        }
+                    }
+                }
+                best.map(|(score, idx)| (score, i, idx))
             })
             .collect();
-        if !self.query.is_empty() {
+        if !filter_query.is_empty() {
             matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
         self.filtered = matches.into_iter().map(|(_, i, idx)| (i, idx)).collect();
         if self.filtered.is_empty() {
             self.selected = 0;
+            self.scroll_offset = 0;
         } else if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len() - 1;
+        }
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
         }
     }
 
@@ -262,7 +316,27 @@ impl<T: Clone> PickerState<T> {
         self.last_placed_item = Some(orig_idx);
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect) {
+    fn visible_slice(&mut self, list_height: u16) -> (usize, usize) {
+        let item_h = if self.show_subtitle_in_list { 2 } else { 1 };
+        let visible = (list_height as usize / item_h).max(1);
+        if self.filtered.is_empty() || self.filtered.len() <= visible {
+            self.scroll_offset = 0;
+        } else {
+            if self.selected < self.scroll_offset {
+                self.scroll_offset = self.selected;
+            } else if self.selected >= self.scroll_offset + visible {
+                self.scroll_offset = self.selected + 1 - visible;
+            }
+            self.scroll_offset = self
+                .scroll_offset
+                .min(self.filtered.len().saturating_sub(visible));
+        }
+        let start = self.scroll_offset;
+        let end = (start + visible).min(self.filtered.len());
+        (start, end)
+    }
+
+    pub fn render(&mut self, frame: &mut Frame, area: Rect) {
         let modal = centered_modal(area);
         let bg = Color::Rgb(26, 30, 38);
         let border_style = Style::default().fg(Color::Rgb(100, 145, 220)).bg(bg);
@@ -286,7 +360,7 @@ impl<T: Clone> PickerState<T> {
         }
     }
 
-    fn render_list_pane(&self, frame: &mut Frame, area: Rect, bg: Color, border_style: Style) {
+    fn render_list_pane(&mut self, frame: &mut Frame, area: Rect, bg: Color, border_style: Style) {
         let title = format!(
             " {} ({}/{}) ",
             self.heading,
@@ -323,15 +397,18 @@ impl<T: Clone> PickerState<T> {
             list_chunks[0],
         );
 
-        let rows: Vec<ListItem> = self
-            .filtered
+        let list_width = list_chunks[1].width as usize;
+        let (start, end) = self.visible_slice(list_chunks[1].height);
+        let rows: Vec<ListItem> = self.filtered[start..end]
             .iter()
             .enumerate()
-            .map(|(vis_idx, &(orig_idx, ref match_idx))| {
+            .map(|(offset, &(orig_idx, ref match_idx))| {
+                let vis_idx = start + offset;
                 self.build_list_item(
                     &self.items[orig_idx],
                     vis_idx == self.selected,
                     match_idx,
+                    list_width,
                     bg,
                 )
             })
@@ -348,6 +425,7 @@ impl<T: Clone> PickerState<T> {
         item: &PickerItem<T>,
         is_sel: bool,
         match_idx: &[usize],
+        list_width: usize,
         bg: Color,
     ) -> ListItem<'static> {
         let row_bg = if is_sel { Color::Rgb(48, 62, 88) } else { bg };
@@ -373,6 +451,21 @@ impl<T: Clone> PickerState<T> {
             };
             spans.push(Span::styled(ch.to_string(), st));
         }
+        if let Some(ref badge) = item.right_badge {
+            if !badge.is_empty() {
+                let clean_badge = sanitize(badge);
+                let used = 3 + clean_title.chars().count();
+                let badge_len = clean_badge.chars().count() + 1;
+                if list_width > used + badge_len + 1 {
+                    let pad = list_width - used - badge_len;
+                    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                    spans.push(Span::styled(
+                        format!("{clean_badge} "),
+                        Style::default().fg(Color::Rgb(135, 185, 235)).bg(row_bg),
+                    ));
+                }
+            }
+        }
         if self.show_subtitle_in_list {
             let sub = Line::styled(
                 format!("   {}", sanitize(&item.subtitle)),
@@ -396,6 +489,14 @@ impl<T: Clone> PickerState<T> {
         let Some(text) = self.selected_item().and_then(|i| i.preview_text.as_deref()) else {
             return;
         };
+        if self.markdown_preview {
+            let lines = render_markdown_lines(text, preview_inner.width, bg);
+            frame.render_widget(
+                Paragraph::new(lines).style(Style::default().bg(bg)),
+                preview_inner,
+            );
+            return;
+        }
         let q_hl = self
             .highlight_query_in_preview
             .then(|| self.query.trim())
@@ -479,6 +580,8 @@ mod tests {
                 id: 1,
                 title: "Rust docs".into(),
                 subtitle: "https://doc.rust-lang.org".into(),
+                aliases: Vec::new(),
+                right_badge: None,
                 active_marker: true,
                 thumbnail: None,
                 preview_text: None,
@@ -487,6 +590,8 @@ mod tests {
                 id: 2,
                 title: "Kitty Graphics".into(),
                 subtitle: "https://sw.kovidgoyal.net".into(),
+                aliases: Vec::new(),
+                right_badge: None,
                 active_marker: false,
                 thumbnail: None,
                 preview_text: None,
@@ -506,5 +611,47 @@ mod tests {
         // Narrow terminal collapses to 1 pane (no preview rect).
         assert!(preview_inner_rect(Rect::new(0, 0, 75, 24)).is_none());
         assert!(preview_inner_rect(Rect::new(0, 0, 110, 34)).is_some());
+    }
+
+    #[test]
+    fn scrolls_list_to_keep_selection_visible() {
+        let items: Vec<PickerItem<usize>> = (0..10)
+            .map(|i| PickerItem {
+                id: i,
+                title: format!("Item {i}"),
+                subtitle: format!("Sub {i}"),
+                aliases: Vec::new(),
+                right_badge: None,
+                active_marker: false,
+                thumbnail: None,
+                preview_text: None,
+            })
+            .collect();
+        let mut p = PickerState::new("Compact", items.clone()).with_compact_list();
+        assert_eq!(p.visible_slice(3), (0, 3));
+        p.move_down(); // 1
+        assert_eq!(p.visible_slice(3), (0, 3));
+        p.move_down(); // 2
+        assert_eq!(p.visible_slice(3), (0, 3));
+        p.move_down(); // 3 -> scroll down
+        assert_eq!(p.visible_slice(3), (1, 4));
+        p.move_up(); // 2 -> stays visible
+        assert_eq!(p.visible_slice(3), (1, 4));
+        p.move_up(); // 1 -> stays visible
+        assert_eq!(p.visible_slice(3), (1, 4));
+        p.move_up(); // 0 -> scroll up
+        assert_eq!(p.visible_slice(3), (0, 3));
+        p.move_up(); // wrap to 9
+        assert_eq!(p.visible_slice(3), (7, 10));
+        p.move_down(); // wrap to 0
+        assert_eq!(p.visible_slice(3), (0, 3));
+
+        // 2-line items with subtitles (height 5 fits 2 items)
+        let mut p2 = PickerState::new("Subtitles", items);
+        assert_eq!(p2.visible_slice(5), (0, 2));
+        p2.selected = 4;
+        assert_eq!(p2.visible_slice(5), (3, 5));
+        p2.selected = 1;
+        assert_eq!(p2.visible_slice(5), (1, 3));
     }
 }

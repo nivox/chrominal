@@ -33,7 +33,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 * **Top bar (optional, 1 row):** Sanitized page title & URL (truncated cleanly with Unicode width awareness), loading spinner while navigating, zoom percentage (shown when ≠ 100%), and tab counter `[current/total]`. Hidden with `--no-top-bar` or `:topbar`.
 * **Bottom bar (always visible, 1 row):**
   * Left: Color-coded mode badge (`NORMAL` blue, `VISUAL` magenta, `CARET` cyan, `HINTS` yellow, `INSERT` green, `BROWSER` red).
-  * Middle: Pending key sequence/count (e.g. `5j`, `g`), or active inline prompt (`o `, `/`, `:`).
+  * Middle: Pending key sequence/count (e.g. `5j`, `g`), or active inline prompt (`?`).
   * Right: Contextual info — scroll percentage, Visual/Caret `(x, y)` coordinates (with `SELECT` when selecting), or transient status notices (`Copied`, `Passkey blocked`, `File chooser blocked`).
 
 ---
@@ -54,8 +54,8 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
                      (Esc→Normal + blur)
 
   Transient overlays from Normal (Esc returns to Normal):
-    • Picker  (T)           — Telescope-style fuzzy tab switcher
-    • Prompt  (o/O / /? / :) — Inline bottom-bar editor
+    • Picker  (T / o / O / / / : / gl / gO) — Telescope-style fuzzy picker (tabs, bookmarks, live search, commands, links, outline, cookies)
+    • Prompt  (?)            — Inline bottom-bar backward find editor
     • Dialog  (Chrome event) — JS alert / confirm / prompt modal
     • ContextMenu (r-click)  — Contextual browser menu (mouse/keyboard)
 ```
@@ -98,7 +98,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `yy` | Yank current URL to clipboard (OSC 52) |
 | `p` / `P` | Open clipboard URL in current / new tab |
 | `+` / `-` / `0` | Zoom in / out / reset |
-| `:` | Open command prompt (`:q`, `:open`, `:tabnew`, `:reload`, `:bm`, `:cookies [clear [domain|.]]`, `:chrome`, `:reader [text]`, `:topbar`, `:help`) |
+| `:` | Open context-aware **Command Picker** with Markdown preview of description, bound shortcuts, and arguments (`Tab` completes command name; `Enter` runs with optional arguments, e.g. `:reader [text\|html]`, `:cookies [clear [domain\|.]]`, `:q`, `:open`, `:tabnew`, `:reload [hard]`, `:bm`, `:chrome`, `:topbar`, `:help`) |
 
 ### Visual (Cursor) Mode
 | Keys | Action |
@@ -144,7 +144,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 * **Browser:** Entered with `b`; keys go straight to Chrome; `Esc` (or `Ctrl-]`) returns to `Normal`.
 * **Mouse:** Pointer movement, clicks (including double/triple-click tracking), drags, and wheel scrolling are forwarded to Chrome in `Normal`, `Browser`, and `Insert` modes (ignored over modals and in `Visual`/`Hints`). Unhandled right-clicks open a mouse- and keyboard-navigable TUI context menu (links, images, selection, navigation) without interfering with web apps that provide their own `contextmenu` handler.
 
-### Inline Prompt (`o`, `O`, `/`, `?`, `:`)
+### Inline Prompt (`?`)
 * Standard single-line editing (`Left`/`Right`, `Home`/`End`, `Ctrl-a`/`Ctrl-e`, `Ctrl-w`, `Ctrl-u`, `Backspace`, `Delete`, bracketed paste).
 * `Enter` submits; `Esc` cancels and returns to `Normal`.
 
@@ -187,9 +187,9 @@ Pressing `T` opens a centered floating overlay (collapsing to a single list pane
 
 * **Ordering & fuzzy matching:** Tabs default to most-recently-used (MRU) order. Typing filters by title and URL using a built-in subsequence scorer (weighting consecutive runs, word boundaries, title over URL, and recency), highlighting matched characters.
 * **Preview pane:** Displays the highlighted tab's downscaled cached screenshot at `z = -1` inside the bordered preview box. Over SSH, each thumbnail is transmitted once and cached by Kitty image ID while the picker is open; moving selection is a ~60-byte `a=p` re-placement. All preview placements are deleted on close.
-* **Picker keys:** Type to filter; `Ctrl-j`/`Ctrl-k`, `Ctrl-n`/`Ctrl-p`, or `↑`/`↓` to move; `Enter` to switch; `Ctrl-d`/`Ctrl-x` to close the highlighted tab in place; `Esc` to cancel.
+* **Picker keys:** Type to filter; `Ctrl-j`/`Ctrl-k`, `Ctrl-n`/`Ctrl-p`, or `↑`/`↓` to move (list scrolls to keep the active selection visible); `Enter` to switch; `Ctrl-d`/`Ctrl-x` to close the highlighted tab in place; `Esc` to cancel.
 * **Opener-aware closing:** Closing a tab returns focus to its `opener` tab if still open, otherwise to the most recently used tab.
-* **Reusability:** The picker widget is generic over item lists and preview providers so it can later back history, bookmarks, or a command palette.
+* **Reusability:** The picker widget is generic over item lists and preview providers (plain text, Markdown, or Kitty thumbnails) and backs tabs, links, outline, bookmarks, cookies, live search, and the `:` command palette.
 
 ---
 

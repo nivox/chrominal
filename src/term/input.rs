@@ -1,7 +1,7 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {
     pub shift: bool,
     pub alt: bool,
@@ -9,7 +9,7 @@ pub struct Modifiers {
     pub super_key: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyCode {
     Char(char),
     Enter,
@@ -27,10 +27,92 @@ pub enum KeyCode {
     PageDown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KeyEvent {
     pub code: KeyCode,
     pub mods: Modifiers,
+}
+
+impl KeyEvent {
+    pub const fn plain(code: KeyCode) -> Self {
+        Self {
+            code,
+            mods: Modifiers {
+                shift: false,
+                alt: false,
+                ctrl: false,
+                super_key: false,
+            },
+        }
+    }
+
+    pub const fn char(c: char) -> Self {
+        Self::plain(KeyCode::Char(c))
+    }
+
+    pub const fn ctrl(c: char) -> Self {
+        Self {
+            code: KeyCode::Char(c),
+            mods: Modifiers {
+                shift: false,
+                alt: false,
+                ctrl: true,
+                super_key: false,
+            },
+        }
+    }
+
+    pub fn display_notation(&self) -> String {
+        let key = match self.code {
+            KeyCode::Char(' ') => "Space".to_string(),
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Enter => "Enter".to_string(),
+            KeyCode::Tab => "Tab".to_string(),
+            KeyCode::Backspace => "BS".to_string(),
+            KeyCode::Delete => "Del".to_string(),
+            KeyCode::Esc => "Esc".to_string(),
+            KeyCode::Up => "Up".to_string(),
+            KeyCode::Down => "Down".to_string(),
+            KeyCode::Left => "Left".to_string(),
+            KeyCode::Right => "Right".to_string(),
+            KeyCode::Home => "Home".to_string(),
+            KeyCode::End => "End".to_string(),
+            KeyCode::PageUp => "PgUp".to_string(),
+            KeyCode::PageDown => "PgDn".to_string(),
+        };
+        let mut out = String::new();
+        if self.mods.ctrl {
+            out.push_str("Ctrl-");
+        }
+        if self.mods.alt {
+            out.push_str("Alt-");
+        }
+        if self.mods.super_key {
+            out.push_str("Super-");
+        }
+        if self.mods.shift && !matches!(self.code, KeyCode::Char(_)) {
+            out.push_str("Shift-");
+        }
+        out.push_str(&key);
+        out
+    }
+}
+
+pub fn format_key_sequence(keys: &[KeyEvent]) -> String {
+    let mut out = String::new();
+    let mut prev_plain_char = false;
+    for k in keys {
+        let is_plain_char = matches!(k.code, KeyCode::Char(c) if c != ' ')
+            && !k.mods.ctrl
+            && !k.mods.alt
+            && !k.mods.super_key;
+        if !out.is_empty() && !(prev_plain_char && is_plain_char) {
+            out.push(' ');
+        }
+        out.push_str(&k.display_notation());
+        prev_plain_char = is_plain_char;
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

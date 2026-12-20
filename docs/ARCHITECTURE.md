@@ -198,7 +198,8 @@ src/
 │   ├── modes.rs       # Hints, Jump, Visual, Caret mode handlers
 │   ├── picker.rs      # Picker key handling & cookies command
 │   ├── overlays.rs    # Reader, Prompt, ContextMenu, Dialog handlers
-│   └── input.rs       # Input/CDP reader threads, handle_key, dispatch_action
+│   ├── commands.rs    # Command picker, Markdown preview adapter, unified execute_command
+│   └── input.rs       # Input/CDP reader threads, handle_key
 ├── hints/
 │   ├── mod.rs         # HintSession, HintTarget, render_hints, JSON parsers
 │   ├── layout.rs      # Prefix-free labels, SlotAllocator, incremental jump hints
@@ -222,16 +223,18 @@ src/
 │   └── layers/        # Scroll-shift detection, diff rects, z-stacked patches, budget
 ├── input/
 │   ├── mod.rs
-│   ├── mode.rs        # 5-mode + transient overlay state machine
-│   └── keymap.rs      # Keybinding dispatch, counts, multi-key sequences
+│   ├── caret.rs       # Shared Vim-style caret keymap
+│   ├── commands.rs    # CommandId, CommandSpec, ArgSpec, AppContext registry
+│   ├── mode.rs        # Mode & transient overlay state machine
+│   └── keymap.rs      # Data-driven Keymap, counts, multi-key sequences, reverse shortcut lookup
 └── ui/
     ├── mod.rs
     ├── backend.rs     # Custom ratatui Backend -> &mut Vec<u8>
     ├── bars.rs        # Optional 1-row top bar & 1-row bottom status bar
     ├── context_menu.rs # Contextual right-click menu overlay
     ├── dialog.rs      # Inline JS dialog modal
-    ├── prompt.rs      # Inline line editor (o/O, /?, :)
-    ├── picker.rs      # Generic Telescope-style floating 2-pane picker (Tabs, Links, Outline, Bookmarks, Cookies, Live Search)
+    ├── prompt.rs      # Inline line editor (?)
+    ├── picker.rs      # Generic Telescope-style floating 2-pane scrollable picker (Tabs, Links, Outline, Bookmarks, Cookies, Live Search, Commands) with plain/Markdown/thumbnail preview
     ├── reader.rs      # Dual Reader Mode (HTML overlay + textwrap reader + viewport sync + $EDITOR handoff)
     └── fuzzy.rs       # Reusable fuzzy scorer (nucleo-matcher)
 ```
@@ -246,5 +249,5 @@ src/
 * Cross-origin iframe (OOPIF) hint scanning via per-frame CDP targets.
 * `CSS.highlights` in-page find with match counts (v1 uses `window.find`).
 * Interactive `:upload` file-chooser prompt.
-* History, bookmarks, and command-palette views (reusing `ui/picker.rs`).
+* History view (reusing `ui/picker.rs`) and user-configurable keymap files.
 * External CLI / MCP control socket.

@@ -2,23 +2,18 @@ use ratatui::layout::Rect;
 use serde_json::{json, Value};
 
 use super::mouse::mouse_to_cell;
-use super::picker::handle_cookies_command;
 use super::state::{AppState, PendingEditor};
-use super::ui::{emit_osc52, navigate_url, open_url_from_picker, run_window_find, trigger_reader};
-use super::viewport::{
-    effective_scale, reset_viewport_graphics, resize_viewport_zoomed, send_stuck_probe,
-};
+use super::ui::{emit_osc52, navigate_url, open_url_from_picker, run_window_find};
+use super::viewport::{effective_scale, send_stuck_probe};
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::input::caret::CaretCommand;
 use crate::input::keymap;
 use crate::input::mode::Overlay;
-use crate::profile;
 use crate::term::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
 use crate::term::layers::Layers;
 use crate::term::size::TermSize;
 use crate::ui::context_menu::{ContextMenuAction, ContextMenuState};
-use crate::ui::dialog::DialogState;
 use crate::ui::picker::PickerState;
 use crate::ui::prompt::PromptKind;
 use crate::ui::reader::{self, ReaderCaret, ReaderJumpDest, ReaderJumpOutcome, ReaderMode};
@@ -406,11 +401,11 @@ pub(super) fn submit_prompt(
     kind: PromptKind,
     text: &str,
     chrome: &mut ChromeClient,
-    term_size: TermSize,
-    scale: f64,
-    wt: &mut WindowTracker,
-    layers: &mut Layers,
-    extra_out: &mut Vec<u8>,
+    _term_size: TermSize,
+    _scale: f64,
+    _wt: &mut WindowTracker,
+    _layers: &mut Layers,
+    _extra_out: &mut Vec<u8>,
 ) {
     let sid = state.tabs.active_session_id().map(str::to_string);
     match kind {
@@ -436,82 +431,6 @@ pub(super) fn submit_prompt(
                     text,
                     kind == PromptKind::FindBackward,
                 );
-            }
-        }
-        PromptKind::Command => {
-            let mut parts = text.trim().splitn(2, char::is_whitespace);
-            let cmd = parts.next().unwrap_or("");
-            let arg = parts.next().unwrap_or("").trim();
-            match cmd {
-                "q" | "quit" => state.quit = true,
-                "open" | "o" if !arg.is_empty() => {
-                    send_stuck_probe(state, chrome);
-                    let url = keymap::normalize_url(arg);
-                    navigate_url(chrome, sid.as_deref(), &url, false);
-                    if let Some(t) = state.tabs.active_mut() {
-                        t.url = url;
-                        t.loading = true;
-                    }
-                }
-                "tabnew" | "t" => {
-                    let url = if arg.is_empty() {
-                        "about:blank".to_string()
-                    } else {
-                        keymap::normalize_url(arg)
-                    };
-                    navigate_url(chrome, sid.as_deref(), &url, true);
-                }
-                "reload" | "r" => {
-                    send_stuck_probe(state, chrome);
-                    if let Some(ref s) = sid {
-                        let _ = chrome.send("Page.reload", json!({}), Some(s));
-                    }
-                }
-                "reader" => {
-                    let text_mode = !matches!(arg.trim(), "html" | "overlay");
-                    trigger_reader(state, chrome, text_mode);
-                }
-                "bm" | "bookmark" => {
-                    let title = state.active_title().to_string();
-                    let url = state.active_url().to_string();
-                    match profile::toggle_bookmark(&state.profile_dir, &title, &url) {
-                        Ok(true) => state.set_notice("Bookmarked"),
-                        Ok(false) => state.set_notice("Removed bookmark"),
-                        Err(e) => state.set_notice(e),
-                    }
-                }
-                "cookies" => {
-                    handle_cookies_command(state, chrome, arg);
-                }
-                "chrome" => {
-                    state.overlay = Overlay::Dialog(DialogState::new(
-                        "chrome_launch".to_string(),
-                        "This will close chrominal and open a real Chrome window using this profile. Make sure no other chrominal instance is running.".to_string(),
-                        String::new(),
-                    ));
-                }
-                "topbar" => {
-                    state.show_top_bar = !state.show_top_bar;
-                    reset_viewport_graphics(state, layers, term_size, scale, extra_out);
-                    if let Some(ref s) = sid {
-                        let _ = resize_viewport_zoomed(
-                            chrome,
-                            s,
-                            term_size,
-                            state.viewport_rows(term_size.rows),
-                            scale,
-                            state.zoom_pct,
-                            &state.screencast,
-                            wt,
-                        );
-                    }
-                }
-                "help" => {
-                    state.overlay = Overlay::Help;
-                    state.ui_dirty = true;
-                }
-                "" => {}
-                other => state.set_notice(format!("Unknown command: :{other}")),
             }
         }
     }

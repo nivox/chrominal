@@ -1,4 +1,5 @@
 mod cdp;
+mod commands;
 mod decoder;
 mod input;
 mod modes;

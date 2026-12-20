@@ -1,11 +1,13 @@
 use serde_json::{json, Value};
 
+use super::commands::execute_command;
 use super::state::{AppState, CookieReqKind};
 use super::ui::{open_url_from_picker, refresh_live_search_picker};
 use super::viewport::{activate_current_tab_screencast, switch_to_tab};
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::hints;
+use crate::input::commands::{command_spec, find_command_exact};
 use crate::input::mode::{Overlay, PickerPayload};
 use crate::profile;
 use crate::term::input::{KeyCode, KeyEvent};
@@ -31,6 +33,7 @@ pub(super) fn handle_picker_key(
                 p.cleanup_previews(extra_out);
             }
             state.open_picker_new_tab = None;
+            state.command_picker_ctx = None;
             state.live_search_active = false;
             if let Some(r) = state.suspended_reader.take() {
                 state.overlay = Overlay::Reader(r);
@@ -39,7 +42,22 @@ pub(super) fn handle_picker_key(
             }
         }
         (KeyCode::Tab, false) => {
-            if state.open_picker_new_tab.is_some() {
+            if state.command_picker_ctx.is_some() {
+                if let Overlay::Picker(ref mut p) = state.overlay {
+                    if let Some(PickerPayload::Command(cmd_id)) =
+                        p.selected_item().map(|i| i.id.clone())
+                    {
+                        let spec = command_spec(cmd_id);
+                        p.query = if spec.args.is_empty() {
+                            spec.name.to_string()
+                        } else {
+                            format!("{} ", spec.name)
+                        };
+                        p.selected = 0;
+                        p.refilter();
+                    }
+                }
+            } else if state.open_picker_new_tab.is_some() {
                 if let Overlay::Picker(ref mut p) = state.overlay {
                     if let Some(PickerPayload::Bookmark { url, .. }) =
                         p.selected_item().map(|i| i.id.clone())
@@ -76,7 +94,35 @@ pub(super) fn handle_picker_key(
                 (None, String::new())
             };
             let open_new_tab = state.open_picker_new_tab.take();
+            let cmd_ctx = state.command_picker_ctx.take();
             state.overlay = Overlay::None;
+            if let Some(ctx) = cmd_ctx {
+                let (cmd_token, arg_part) = raw_query
+                    .split_once(char::is_whitespace)
+                    .map(|(c, a)| (c, a.trim()))
+                    .unwrap_or((raw_query.as_str(), ""));
+                let cmd_id = if !cmd_token.is_empty() {
+                    find_command_exact(cmd_token, &ctx)
+                        .map(|s| s.id)
+                        .or(match selected {
+                            Some(PickerPayload::Command(id)) => Some(id),
+                            _ => None,
+                        })
+                } else {
+                    match selected {
+                        Some(PickerPayload::Command(id)) => Some(id),
+                        _ => None,
+                    }
+                };
+                if let Some(id) = cmd_id {
+                    execute_command(
+                        state, id, arg_part, 1, chrome, term_size, scale, wt, layers, extra_out,
+                    );
+                } else if !cmd_token.is_empty() {
+                    state.set_notice(format!("Unknown command: :{cmd_token}"));
+                }
+                return;
+            }
             match selected {
                 Some(PickerPayload::Tab(tid)) => {
                     if let Some(idx) = state.tabs.find_by_target(&tid) {
@@ -137,7 +183,7 @@ pub(super) fn handle_picker_key(
                         state.overlay = Overlay::Reader(r);
                     }
                 }
-                Some(PickerPayload::Cookie { .. }) | None => {
+                Some(PickerPayload::Cookie { .. }) | Some(PickerPayload::Command(_)) | None => {
                     state.live_search_active = false;
                     if let Some(mut r) = state.suspended_reader.take() {
                         if raw_query.is_empty() {
@@ -408,6 +454,8 @@ pub(super) fn handle_cookies_response(
                         },
                         title: format!("{domain}  {name}"),
                         subtitle: domain,
+                        aliases: Vec::new(),
+                        right_badge: None,
                         active_marker: false,
                         thumbnail: None,
                         preview_text: Some(preview),

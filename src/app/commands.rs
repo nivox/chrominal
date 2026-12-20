@@ -1,0 +1,604 @@
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use super::modes::{
+    seed_cursor_from_mouse, snap_caret_at, snap_caret_to_active_selection,
+    update_link_jump_highlights,
+};
+use super::picker::handle_cookies_command;
+use super::state::{AppState, EvalKind, JumpDest, JumpSession};
+use super::ui::{
+    emit_osc52, navigate_url, open_bookmark_picker, open_tab_picker, run_window_find,
+    trigger_reader, CHECK_ACTIVE_EDITABLE_JS,
+};
+use super::viewport::{
+    activate_current_tab_screencast, apply_zoom, effective_scale, reset_viewport_graphics,
+    resize_viewport_zoomed, send_stuck_probe, step_zoom, switch_to_tab,
+};
+use crate::engine::host::ChromeClient;
+use crate::engine::window::WindowTracker;
+use crate::hints;
+use crate::input::commands::{available_commands, CommandId, CommandSpec};
+use crate::input::keymap::{self, ShortcutInfo};
+use crate::input::mode::{Mode, Overlay, PickerPayload};
+use crate::profile;
+use crate::term::layers::Layers;
+use crate::term::size::TermSize;
+use crate::ui::dialog::DialogState;
+use crate::ui::picker::{PickerItem, PickerState};
+use crate::ui::prompt::{PromptKind, PromptState};
+use crate::ui::reader;
+
+pub(super) fn format_command_preview(spec: &CommandSpec, shortcuts: &[ShortcutInfo]) -> String {
+    let mut md = format!("# :{}", spec.name);
+    if !spec.aliases.is_empty() {
+        let aliases = spec
+            .aliases
+            .iter()
+            .map(|a| format!(":{a}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        md.push_str(&format!(" ({aliases})"));
+    }
+    md.push('\n');
+
+    if !shortcuts.is_empty() {
+        let formatted = shortcuts
+            .iter()
+            .map(|s| {
+                if s.label.is_empty() {
+                    format!("`{}`", s.keys)
+                } else {
+                    format!("`{}` ({})", s.keys, s.label)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        md.push_str(&format!("\n**Shortcuts:** {formatted}\n"));
+    }
+
+    md.push_str(&format!("\n{}\n", spec.description));
+
+    if !spec.args.is_empty() {
+        md.push_str("\n## Arguments\n\n");
+        for arg in spec.args {
+            let req = if arg.required { "required" } else { "optional" };
+            md.push_str(&format!(
+                "- `{}` *({req})* — {}\n",
+                arg.name, arg.description
+            ));
+            for choice in arg.choices {
+                if choice.aliases.is_empty() {
+                    md.push_str(&format!(
+                        "  - `{}` — {}\n",
+                        choice.value, choice.description
+                    ));
+                } else {
+                    let als = choice
+                        .aliases
+                        .iter()
+                        .map(|a| format!("`{a}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    md.push_str(&format!(
+                        "  - `{}` (alias {als}) — {}\n",
+                        choice.value, choice.description
+                    ));
+                }
+            }
+        }
+    }
+
+    md
+}
+
+pub(super) fn open_command_picker(state: &mut AppState) {
+    let ctx = state.context();
+    let items: Vec<PickerItem<PickerPayload>> = available_commands(&ctx)
+        .into_iter()
+        .map(|spec| {
+            let shortcuts = state.keymap.bindings_for(spec.id, &ctx);
+            let right_badge = if shortcuts.is_empty() {
+                None
+            } else {
+                Some(
+                    shortcuts
+                        .iter()
+                        .map(|s| s.keys.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            };
+            PickerItem {
+                id: PickerPayload::Command(spec.id),
+                title: spec.name.to_string(),
+                subtitle: spec.summary.to_string(),
+                aliases: spec.aliases.iter().map(|s| (*s).to_string()).collect(),
+                right_badge,
+                active_marker: false,
+                thumbnail: None,
+                preview_text: Some(format_command_preview(spec, &shortcuts)),
+            }
+        })
+        .collect();
+    state.open_picker_new_tab = None;
+    state.live_search_active = false;
+    state.command_picker_ctx = Some(ctx);
+    state.overlay = Overlay::Picker(
+        PickerState::new("Commands (Tab: complete)", items)
+            .with_compact_list()
+            .with_markdown_preview()
+            .with_first_token_filter(),
+    );
+    state.ui_dirty = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_command(
+    state: &mut AppState,
+    cmd: CommandId,
+    arg: &str,
+    count: u32,
+    chrome: &mut ChromeClient,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    let sid = state.tabs.active_session_id().map(str::to_string);
+    let arg = arg.trim();
+    match cmd {
+        CommandId::OpenCommandPicker => {
+            open_command_picker(state);
+        }
+        CommandId::Quit => {
+            state.quit = true;
+        }
+        CommandId::Open => {
+            if arg.is_empty() {
+                open_bookmark_picker(state, false);
+            } else {
+                send_stuck_probe(state, chrome);
+                let url = keymap::normalize_url(arg);
+                navigate_url(chrome, sid.as_deref(), &url, false);
+                if let Some(t) = state.tabs.active_mut() {
+                    t.url = url;
+                    t.loading = true;
+                }
+            }
+        }
+        CommandId::TabNew => {
+            if arg == "--picker" {
+                open_bookmark_picker(state, true);
+            } else {
+                let url = if arg.is_empty() {
+                    "about:blank".to_string()
+                } else {
+                    keymap::normalize_url(arg)
+                };
+                navigate_url(chrome, sid.as_deref(), &url, true);
+            }
+        }
+        CommandId::TabClose => {
+            if let Some(tab) = state.tabs.active() {
+                let tid = tab.target_id.clone();
+                let _ = chrome.send("Target.closeTarget", json!({ "targetId": tid }), None);
+                state.tabs.remove_tab(state.tabs.active_idx);
+                if state.tabs.is_empty() {
+                    state.quit = true;
+                } else {
+                    activate_current_tab_screencast(
+                        state, chrome, term_size, scale, wt, layers, extra_out,
+                    );
+                }
+            } else {
+                state.quit = true;
+            }
+        }
+        CommandId::TabNext => {
+            if state.tabs.len() > 1 {
+                let next = (state.tabs.active_idx + 1) % state.tabs.len();
+                switch_to_tab(state, next, chrome, term_size, scale, wt, layers, extra_out);
+            }
+        }
+        CommandId::TabPrev => {
+            if state.tabs.len() > 1 {
+                let prev = if state.tabs.active_idx == 0 {
+                    state.tabs.len() - 1
+                } else {
+                    state.tabs.active_idx - 1
+                };
+                switch_to_tab(state, prev, chrome, term_size, scale, wt, layers, extra_out);
+            }
+        }
+        CommandId::TabLast => {
+            if let Some(old_sid) = state.tabs.active_session_id() {
+                let _ = chrome.send("Page.stopScreencast", json!({}), Some(old_sid));
+            }
+            let prev_idx = state.tabs.active_idx;
+            state.tabs.activate_last_used();
+            if state.tabs.active_idx != prev_idx {
+                activate_current_tab_screencast(
+                    state, chrome, term_size, scale, wt, layers, extra_out,
+                );
+            }
+        }
+        CommandId::TabPicker => {
+            if let Some((rgb, w, h)) = layers.prev_frame() {
+                state.tabs.update_active_thumbnail(rgb, w, h);
+            }
+            open_tab_picker(state);
+        }
+        CommandId::Reload => {
+            let bypass_cache = matches!(arg, "hard" | "bypass-cache");
+            send_stuck_probe(state, chrome);
+            if let Some(ref s) = sid {
+                let _ = chrome.send(
+                    "Page.reload",
+                    json!({ "ignoreCache": bypass_cache }),
+                    Some(s),
+                );
+                if let Some(t) = state.tabs.active_mut() {
+                    t.loading = true;
+                }
+            }
+        }
+        CommandId::HistoryBack => {
+            send_stuck_probe(state, chrome);
+            if let Some(ref s) = sid {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "history.back()" }),
+                    Some(s),
+                );
+            }
+        }
+        CommandId::HistoryForward => {
+            send_stuck_probe(state, chrome);
+            if let Some(ref s) = sid {
+                let _ = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "history.forward()" }),
+                    Some(s),
+                );
+            }
+        }
+        CommandId::Scroll => {
+            let step = 80 * count.max(1) as i32;
+            match arg {
+                "down" => state.pending_scroll.1 = state.pending_scroll.1.saturating_add(step),
+                "up" => state.pending_scroll.1 = state.pending_scroll.1.saturating_sub(step),
+                "right" => state.pending_scroll.0 = state.pending_scroll.0.saturating_add(step),
+                "left" => state.pending_scroll.0 = state.pending_scroll.0.saturating_sub(step),
+                _ => {}
+            }
+        }
+        CommandId::ScrollHalfPage => {
+            let factor = effective_scale(scale, state.zoom_pct);
+            let half = ((term_size.height_px as f64 / factor) / 2.0)
+                .round()
+                .max(100.0) as i32;
+            let dy = if arg == "up" { -half } else { half };
+            state.pending_scroll.1 = state.pending_scroll.1.saturating_add(dy);
+        }
+        CommandId::ScrollTop => {
+            if let Some(ref s) = sid {
+                let expr = if state.reader_overlay_active {
+                    "(() => { const r = document.getElementById('__chrominal_reader'); if (r) r.scrollTop = 0; else window.scrollTo(0, 0); })()"
+                } else {
+                    "window.scrollTo(0, 0)"
+                };
+                let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(s));
+            }
+        }
+        CommandId::ScrollBottom => {
+            if let Some(ref s) = sid {
+                let expr = if state.reader_overlay_active {
+                    "(() => { const r = document.getElementById('__chrominal_reader'); if (r) r.scrollTop = r.scrollHeight; else window.scrollTo(0, document.documentElement.scrollHeight); })()"
+                } else {
+                    "window.scrollTo(0, document.documentElement.scrollHeight)"
+                };
+                let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(s));
+            }
+        }
+        CommandId::Find => {
+            state.live_search_active = true;
+            state.live_search_gen = state.live_search_gen.wrapping_add(1);
+            state.open_picker_new_tab = None;
+            state.overlay = Overlay::Picker(
+                PickerState::new("Find in Page", Vec::new())
+                    .with_compact_list()
+                    .with_preview_highlight(),
+            );
+            state.ui_dirty = true;
+        }
+        CommandId::FindBackward => {
+            state.overlay = Overlay::Prompt(PromptState::new(PromptKind::FindBackward, ""));
+            state.ui_dirty = true;
+        }
+        CommandId::FindNext | CommandId::FindPrev => {
+            if !state.last_search.is_empty() {
+                let q = state.last_search.clone();
+                run_window_find(chrome, sid.as_deref(), &q, cmd == CommandId::FindPrev);
+            }
+        }
+        CommandId::YankUrl => {
+            let url = state.active_url().to_string();
+            emit_osc52(extra_out, &url);
+            state.last_yank = Some(url);
+            state.set_notice("Copied URL");
+        }
+        CommandId::YankSelection => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "String(window.getSelection() || '')",
+                        "returnByValue": true,
+                    }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::YankUnderCursor);
+                }
+            }
+        }
+        CommandId::OpenClipboard => {
+            let new_tab = arg == "new-tab";
+            extra_out.extend_from_slice(b"\x1b]52;c;?\x1b\\");
+            state.pending_clip_open = Some((new_tab, Instant::now() + Duration::from_millis(250)));
+        }
+        CommandId::EnterInsert => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": CHECK_ACTIVE_EDITABLE_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::CheckInsert);
+                }
+            }
+        }
+        CommandId::EnterBrowser => state.mode = Mode::Browser,
+        CommandId::EnterVisual => {
+            seed_cursor_from_mouse(state, term_size, scale);
+            state.mode = Mode::Visual;
+            state.cursor.anchor = None;
+            state.caret_selecting = false;
+            let (cw, ch) = term_size.cell_px();
+            state.cursor.encode_show(
+                cw,
+                ch,
+                state.row_offset(),
+                effective_scale(scale, state.zoom_pct),
+                extra_out,
+            );
+            state.ui_dirty = true;
+        }
+        CommandId::JumpToVisual => {
+            state.jump = Some(JumpSession::new(JumpDest::Visual, Mode::Normal));
+            state.mode = Mode::Jump;
+            state.ui_dirty = true;
+        }
+        CommandId::EnterCaret => {
+            seed_cursor_from_mouse(state, term_size, scale);
+            state.mode = Mode::Caret;
+            state.cursor.anchor = None;
+            state.caret_selecting = false;
+            state.caret_keymap.clear();
+            if state.has_selection {
+                snap_caret_to_active_selection(state, chrome);
+            } else {
+                snap_caret_at(state, chrome, state.cursor.x, state.cursor.y);
+            }
+            state.ui_dirty = true;
+        }
+        CommandId::JumpToCaret => {
+            state.jump = Some(JumpSession::new(
+                JumpDest::Caret {
+                    extend_selection: false,
+                },
+                Mode::Normal,
+            ));
+            state.mode = Mode::Jump;
+            state.ui_dirty = true;
+        }
+        CommandId::LinkJump => {
+            let new_tab = arg == "new-tab";
+            state.jump = Some(JumpSession::new(JumpDest::Link { new_tab }, Mode::Normal));
+            state.mode = Mode::Jump;
+            update_link_jump_highlights(state, chrome, "");
+            state.ui_dirty = true;
+        }
+        CommandId::Hints => {
+            let new_tab = arg == "new-tab";
+            let yank = arg == "yank";
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": hints::HINTS_QUERY_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state
+                        .pending_evals
+                        .insert(eid, EvalKind::Hints { new_tab, yank });
+                }
+            }
+        }
+        CommandId::FocusInput => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": hints::INPUTS_QUERY_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::FocusInput);
+                }
+            }
+        }
+        CommandId::LinkPicker => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": hints::LINKS_QUERY_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::LinkPicker);
+                }
+            }
+        }
+        CommandId::OutlinePicker => {
+            if let Some(ref s) = sid {
+                if let Ok(eid) = chrome.send(
+                    "Runtime.evaluate",
+                    json!({ "expression": hints::OUTLINE_QUERY_JS, "returnByValue": true }),
+                    Some(s),
+                ) {
+                    state.pending_evals.insert(eid, EvalKind::OutlinePicker);
+                }
+            }
+        }
+        CommandId::JumpHeadingNext | CommandId::JumpHeadingPrev => {
+            if let Some(ref s) = sid {
+                let expr = hints::jump_heading_js(cmd == CommandId::JumpHeadingPrev);
+                let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(s));
+            }
+        }
+        CommandId::Reader => match arg {
+            "" | "text" => {
+                if state.reader_overlay_active && state.last_reader_article.is_some() {
+                    if let Some(ref s) = sid {
+                        if let Ok(eid) = chrome.send(
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": reader::reader_overlay_remove_js(true),
+                                "returnByValue": true,
+                            }),
+                            Some(s),
+                        ) {
+                            state
+                                .pending_evals
+                                .insert(eid, EvalKind::ReaderSwitchToText);
+                        }
+                    }
+                    state.reader_overlay_active = false;
+                    state.ui_dirty = true;
+                } else {
+                    trigger_reader(state, chrome, true);
+                }
+            }
+            "html" | "overlay" => {
+                trigger_reader(state, chrome, false);
+            }
+            _ => state.set_notice("Usage: :reader [text|html]"),
+        },
+        CommandId::ExitReaderOverlay => {
+            if state.reader_overlay_active {
+                if let Some(ref s) = sid {
+                    let _ = chrome.send(
+                        "Runtime.evaluate",
+                        json!({ "expression": reader::reader_overlay_remove_js(true) }),
+                        Some(s),
+                    );
+                }
+                state.reader_overlay_active = false;
+                state.set_notice("Exited reader mode");
+                state.ui_dirty = true;
+            }
+        }
+        CommandId::Bookmark => {
+            let title = state.active_title().to_string();
+            let url = state.active_url().to_string();
+            match profile::toggle_bookmark(&state.profile_dir, &title, &url) {
+                Ok(true) => state.set_notice("Bookmarked"),
+                Ok(false) => state.set_notice("Removed bookmark"),
+                Err(e) => state.set_notice(e),
+            }
+        }
+        CommandId::Cookies => {
+            handle_cookies_command(state, chrome, arg);
+        }
+        CommandId::ToggleTopBar => {
+            state.show_top_bar = !state.show_top_bar;
+            reset_viewport_graphics(state, layers, term_size, scale, extra_out);
+            if let Some(ref s) = sid {
+                let _ = resize_viewport_zoomed(
+                    chrome,
+                    s,
+                    term_size,
+                    state.viewport_rows(term_size.rows),
+                    scale,
+                    state.zoom_pct,
+                    &state.screencast,
+                    wt,
+                );
+            }
+        }
+        CommandId::OpenChrome => {
+            state.overlay = Overlay::Dialog(DialogState::new(
+                "chrome_launch".to_string(),
+                "This will close chrominal and open a real Chrome window using this profile. Make sure no other chrominal instance is running.".to_string(),
+                String::new(),
+            ));
+        }
+        CommandId::ZoomIn => {
+            apply_zoom(
+                state,
+                step_zoom(state.zoom_pct, 1),
+                chrome,
+                term_size,
+                scale,
+                wt,
+                layers,
+                extra_out,
+            );
+        }
+        CommandId::ZoomOut => {
+            apply_zoom(
+                state,
+                step_zoom(state.zoom_pct, -1),
+                chrome,
+                term_size,
+                scale,
+                wt,
+                layers,
+                extra_out,
+            );
+        }
+        CommandId::ZoomReset => {
+            apply_zoom(state, 100, chrome, term_size, scale, wt, layers, extra_out);
+        }
+        CommandId::Help => {
+            state.overlay = Overlay::Help;
+            state.ui_dirty = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::commands::{command_spec, AppContext};
+    use crate::input::keymap::Keymap;
+
+    #[test]
+    fn formats_command_preview_markdown_for_reader_and_cookies() {
+        let km = Keymap::default();
+        let ctx = AppContext::default();
+
+        let reader = command_spec(CommandId::Reader);
+        let reader_md = format_command_preview(reader, &km.bindings_for(CommandId::Reader, &ctx));
+        assert!(reader_md.contains("# :reader"));
+        assert!(reader_md.contains("**Shortcuts:** `gr` (text), `gR` (html)"));
+        assert!(reader_md.contains("## Arguments"));
+        assert!(reader_md.contains("`text`"));
+        assert!(reader_md.contains("`html`"));
+
+        let cookies = command_spec(CommandId::Cookies);
+        let cookies_md = format_command_preview(cookies, &[]);
+        assert!(cookies_md.contains("# :cookies"));
+        assert!(cookies_md.contains("`clear`"));
+        assert!(cookies_md.contains("`domain`"));
+    }
+}

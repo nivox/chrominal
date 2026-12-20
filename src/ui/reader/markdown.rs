@@ -1,4 +1,6 @@
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 
 use crate::ui::sanitize;
 
@@ -437,6 +439,69 @@ pub fn parse_and_wrap_markdown(md: &str, max_w: usize) -> (Vec<WrappedLine>, Vec
         out.pop();
     }
     (out, links)
+}
+
+pub fn render_markdown_lines(md: &str, max_w: u16, bg: Color) -> Vec<Line<'static>> {
+    let (wrapped, _) = parse_and_wrap_markdown(md, max_w.max(1) as usize);
+    wrapped
+        .into_iter()
+        .map(|wline| {
+            if wline.kind == LineKind::CodeFence {
+                return Line::from(Span::styled(
+                    "─".repeat(max_w.min(48) as usize),
+                    Style::default().fg(Color::Rgb(80, 90, 110)).bg(bg),
+                ));
+            }
+            let base_style = match wline.kind {
+                LineKind::Heading(1) => Style::default()
+                    .fg(Color::Rgb(240, 244, 252))
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+                LineKind::Heading(_) => Style::default()
+                    .fg(Color::Rgb(120, 195, 245))
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+                LineKind::Code => Style::default().fg(Color::Rgb(135, 215, 145)).bg(bg),
+                LineKind::Quote => Style::default()
+                    .fg(Color::Rgb(155, 165, 185))
+                    .bg(bg)
+                    .add_modifier(Modifier::ITALIC),
+                _ => Style::default().fg(Color::Rgb(205, 212, 224)).bg(bg),
+            };
+            let chars: Vec<char> = wline.text.chars().collect();
+            if chars.is_empty() {
+                return Line::styled("", Style::default().bg(bg));
+            }
+            let mut styles = vec![base_style; chars.len()];
+            for is in &wline.inlines {
+                let s = is.start_col.min(styles.len());
+                let e = is.end_col.min(styles.len());
+                for st in &mut styles[s..e] {
+                    match is.kind {
+                        InlineKind::Code => {
+                            *st = st.fg(Color::Rgb(135, 215, 145));
+                        }
+                        InlineKind::Emphasis => *st = st.add_modifier(Modifier::ITALIC),
+                        InlineKind::Strong => {
+                            *st = st
+                                .fg(Color::Rgb(235, 240, 248))
+                                .add_modifier(Modifier::BOLD);
+                        }
+                    }
+                }
+            }
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut start = 0usize;
+            for i in 1..=chars.len() {
+                if i == chars.len() || styles[i] != styles[start] {
+                    let chunk: String = chars[start..i].iter().collect();
+                    spans.push(Span::styled(chunk, styles[start]));
+                    start = i;
+                }
+            }
+            Line::from(spans)
+        })
+        .collect()
 }
 
 #[cfg(test)]

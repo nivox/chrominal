@@ -1,3 +1,4 @@
+use crate::input::commands::CommandId;
 use crate::ui::context_menu::ContextMenuState;
 use crate::ui::dialog::DialogState;
 use crate::ui::picker::PickerState;
@@ -43,6 +44,7 @@ pub enum PickerPayload {
     ReaderSearchMatch {
         line_idx: usize,
     },
+    Command(CommandId),
 }
 
 #[allow(clippy::large_enum_variant)]

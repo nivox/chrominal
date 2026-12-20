@@ -32,6 +32,8 @@ pub(super) fn open_tab_picker(state: &mut AppState) {
                 id: PickerPayload::Tab(t.target_id.clone()),
                 title,
                 subtitle: t.url.clone(),
+                aliases: Vec::new(),
+                right_badge: None,
                 active_marker: i == state.tabs.active_idx,
                 thumbnail: t.thumbnail.clone(),
                 preview_text: None,
@@ -54,6 +56,8 @@ pub(super) fn open_bookmark_picker(state: &mut AppState, new_tab: bool) {
             },
             title: b.title,
             subtitle: b.url,
+            aliases: Vec::new(),
+            right_badge: None,
             active_marker: false,
             thumbnail: None,
             preview_text: None,
@@ -120,6 +124,8 @@ pub(super) fn format_search_picker_item(
         id,
         title,
         subtitle: String::new(),
+        aliases: Vec::new(),
+        right_badge: None,
         active_marker: false,
         thumbnail: None,
         preview_text: Some(format!("{loc}\n\n{}", meta.para)),
@@ -312,8 +318,8 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
         });
         return;
     }
-    if let (Some(ref mut r), Overlay::Picker(ref picker)) =
-        (&mut state.suspended_reader, &state.overlay)
+    if let (Some(ref mut r), Overlay::Picker(ref mut picker)) =
+        (&mut state.suspended_reader, &mut state.overlay)
     {
         let _ = terminal.draw(|frame| {
             let area = frame.area();
@@ -323,8 +329,8 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
         return;
     }
 
-    let prompt_ref = match &state.overlay {
-        Overlay::Prompt(p) => Some(p),
+    let prompt_opt = match &state.overlay {
+        Overlay::Prompt(p) => Some(p.clone()),
         _ => None,
     };
     let right_info = if let Some((ref msg, _)) = state.status_notice {
@@ -393,12 +399,12 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
             &BottomBarInfo {
                 mode: state.mode,
                 pending_keys: &pending,
-                prompt: prompt_ref,
+                prompt: prompt_opt.as_ref(),
                 right_info: &right_info,
             },
         );
 
-        if let Overlay::Picker(ref picker) = state.overlay {
+        if let Overlay::Picker(ref mut picker) = state.overlay {
             picker.render(frame, area);
         } else if let Overlay::Dialog(ref dlg) = state.overlay {
             dialog::render_dialog(frame, area, dlg);

@@ -1,10 +1,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum PromptKind {
     OpenCurrent,
     OpenNewTab,
     FindForward,
     FindBackward,
-    Command,
 }
 
 #[derive(Debug, Clone)]
@@ -30,7 +30,6 @@ impl PromptState {
             PromptKind::OpenNewTab => "O ",
             PromptKind::FindForward => "/",
             PromptKind::FindBackward => "?",
-            PromptKind::Command => ":",
         }
     }
 

@@ -1,212 +1,446 @@
-use crate::term::input::{KeyCode, KeyEvent};
-use crate::ui::prompt::PromptKind;
+use crate::input::commands::{AppContext, CommandId};
+use crate::input::mode::Mode;
+use crate::term::input::{format_key_sequence, KeyCode, KeyEvent};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingScope {
+    Normal,
+    NormalWithSelection,
+    NormalReaderOverlay,
+}
+
+impl BindingScope {
+    pub fn matches(self, ctx: &AppContext) -> bool {
+        if ctx.mode != Mode::Normal {
+            return false;
+        }
+        match self {
+            BindingScope::Normal => true,
+            BindingScope::NormalWithSelection => ctx.has_selection,
+            BindingScope::NormalReaderOverlay => ctx.reader_overlay_active,
+        }
+    }
+
+    fn specificity(self) -> u8 {
+        match self {
+            BindingScope::Normal => 0,
+            BindingScope::NormalWithSelection | BindingScope::NormalReaderOverlay => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyBinding {
+    pub scope: BindingScope,
+    pub keys: Vec<KeyEvent>,
+    pub command: CommandId,
+    pub preset_args: &'static str,
+    pub preset_label: &'static str,
+    pub accepts_count: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum Action {
-    None,
-    Quit,
-    Scroll { dx: i32, dy: i32 },
-    ScrollHalfPage { down: bool },
-    ScrollTop,
-    ScrollBottom,
-    HistoryBack,
-    HistoryForward,
-    Reload { bypass_cache: bool },
-    OpenPrompt(PromptKind),
-    FindNext { backward: bool },
-    YankUrl,
-    YankSelection,
-    OpenClipboard { new_tab: bool },
-    EnterInsert,
-    EnterBrowser,
-    ExitToNormal { blur: bool },
-    NewTabPrompt,
-    CloseTab,
-    NextTab,
-    PrevTab,
-    LastTab,
-    OpenTabPicker,
-    StartHints { new_tab: bool, yank: bool },
-    FocusInput,
-    OpenLinkPicker,
-    OpenOutlinePicker,
-    JumpHeading { backward: bool },
-    JumpToLink { new_tab: bool },
-    JumpToCaret,
-    JumpToVisual,
-    ToggleReaderOverlay,
-    OpenTextReader,
-    EnterVisual,
-    EnterCaret,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    ForwardKeyToChrome(KeyEvent),
+pub struct ResolvedCommand {
+    pub command: CommandId,
+    pub args: String,
+    pub count: u32,
 }
 
-#[derive(Default)]
-pub struct NormalKeymap {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutInfo {
+    pub keys: String,
+    pub label: &'static str,
+}
+
+pub struct Keymap {
+    bindings: Vec<KeyBinding>,
     count: Option<u32>,
-    pending: Option<char>,
+    pending: Vec<KeyEvent>,
 }
 
-impl NormalKeymap {
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+fn bind(
+    scope: BindingScope,
+    keys: Vec<KeyEvent>,
+    command: CommandId,
+    preset_args: &'static str,
+    preset_label: &'static str,
+    accepts_count: bool,
+) -> KeyBinding {
+    KeyBinding {
+        scope,
+        keys,
+        command,
+        preset_args,
+        preset_label,
+        accepts_count,
+    }
+}
+
+impl Keymap {
+    pub fn defaults() -> Self {
+        use BindingScope::{Normal, NormalReaderOverlay, NormalWithSelection};
+        let c = KeyEvent::char;
+        let ctrl = KeyEvent::ctrl;
+        let plain = KeyEvent::plain;
+
+        let bindings = vec![
+            // Context-specific overrides
+            bind(
+                NormalWithSelection,
+                vec![c('y')],
+                CommandId::YankSelection,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                NormalReaderOverlay,
+                vec![plain(KeyCode::Esc)],
+                CommandId::ExitReaderOverlay,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                NormalReaderOverlay,
+                vec![plain(KeyCode::Tab)],
+                CommandId::Reader,
+                "text",
+                "text",
+                false,
+            ),
+            // Ctrl bindings
+            bind(Normal, vec![ctrl('c')], CommandId::Quit, "", "", false),
+            bind(
+                Normal,
+                vec![ctrl('d')],
+                CommandId::ScrollHalfPage,
+                "down",
+                "down",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![ctrl('u')],
+                CommandId::ScrollHalfPage,
+                "up",
+                "up",
+                false,
+            ),
+            bind(Normal, vec![ctrl('^')], CommandId::TabLast, "", "", false),
+            // Multi-key sequences
+            bind(
+                Normal,
+                vec![c('g'), c('g')],
+                CommandId::ScrollTop,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('g'), c('t')],
+                CommandId::TabNext,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('g'), c('T')],
+                CommandId::TabPrev,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('g'), c('i')],
+                CommandId::FocusInput,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('g'), c('l')],
+                CommandId::LinkPicker,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('g'), c('O')],
+                CommandId::OutlinePicker,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('g'), c('r')],
+                CommandId::Reader,
+                "text",
+                "text",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('g'), c('R')],
+                CommandId::Reader,
+                "html",
+                "html",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c(']'), c('h')],
+                CommandId::JumpHeadingNext,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('['), c('h')],
+                CommandId::JumpHeadingPrev,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('y'), c('y')],
+                CommandId::YankUrl,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('y'), c('f')],
+                CommandId::Hints,
+                "yank",
+                "yank",
+                false,
+            ),
+            // Single-key Normal bindings
+            bind(Normal, vec![c('j')], CommandId::Scroll, "down", "", true),
+            bind(Normal, vec![c('k')], CommandId::Scroll, "up", "", true),
+            bind(Normal, vec![c('h')], CommandId::Scroll, "left", "", true),
+            bind(Normal, vec![c('l')], CommandId::Scroll, "right", "", true),
+            bind(Normal, vec![c('d')], CommandId::Hints, "", "", false),
+            bind(
+                Normal,
+                vec![c('D')],
+                CommandId::Hints,
+                "new-tab",
+                "new tab",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('u')],
+                CommandId::ScrollHalfPage,
+                "up",
+                "up",
+                false,
+            ),
+            bind(Normal, vec![c('G')], CommandId::ScrollBottom, "", "", false),
+            bind(Normal, vec![c('H')], CommandId::HistoryBack, "", "", false),
+            bind(
+                Normal,
+                vec![c('L')],
+                CommandId::HistoryForward,
+                "",
+                "",
+                false,
+            ),
+            bind(Normal, vec![c('r')], CommandId::Reload, "", "", false),
+            bind(
+                Normal,
+                vec![c('R')],
+                CommandId::Reload,
+                "hard",
+                "hard",
+                false,
+            ),
+            bind(Normal, vec![c('o')], CommandId::Open, "", "", false),
+            bind(
+                Normal,
+                vec![c('O')],
+                CommandId::TabNew,
+                "--picker",
+                "picker",
+                false,
+            ),
+            bind(Normal, vec![c('/')], CommandId::Find, "", "", false),
+            bind(Normal, vec![c('?')], CommandId::FindBackward, "", "", false),
+            bind(
+                Normal,
+                vec![c(':')],
+                CommandId::OpenCommandPicker,
+                "",
+                "",
+                false,
+            ),
+            bind(Normal, vec![c('n')], CommandId::FindNext, "", "", false),
+            bind(Normal, vec![c('N')], CommandId::FindPrev, "", "", false),
+            bind(
+                Normal,
+                vec![c('p')],
+                CommandId::OpenClipboard,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('P')],
+                CommandId::OpenClipboard,
+                "new-tab",
+                "new tab",
+                false,
+            ),
+            bind(Normal, vec![c('i')], CommandId::EnterInsert, "", "", false),
+            bind(Normal, vec![c('v')], CommandId::JumpToVisual, "", "", false),
+            bind(Normal, vec![c('V')], CommandId::EnterVisual, "", "", false),
+            bind(Normal, vec![c('c')], CommandId::JumpToCaret, "", "", false),
+            bind(Normal, vec![c('C')], CommandId::EnterCaret, "", "", false),
+            bind(Normal, vec![c('f')], CommandId::LinkJump, "", "", false),
+            bind(
+                Normal,
+                vec![c('F')],
+                CommandId::LinkJump,
+                "new-tab",
+                "new tab",
+                false,
+            ),
+            bind(
+                Normal,
+                vec![c('t')],
+                CommandId::TabNew,
+                "--picker",
+                "picker",
+                false,
+            ),
+            bind(Normal, vec![c('x')], CommandId::TabClose, "", "", false),
+            bind(Normal, vec![c('b')], CommandId::EnterBrowser, "", "", false),
+            bind(Normal, vec![c('T')], CommandId::TabPicker, "", "", false),
+            bind(Normal, vec![c('+')], CommandId::ZoomIn, "", "", false),
+            bind(Normal, vec![c('=')], CommandId::ZoomIn, "", "", false),
+            bind(Normal, vec![c('-')], CommandId::ZoomOut, "", "", false),
+            bind(Normal, vec![c('0')], CommandId::ZoomReset, "", "", false),
+        ];
+
+        Self {
+            bindings,
+            count: None,
+            pending: Vec::new(),
+        }
+    }
+
     pub fn pending_display(&self) -> String {
         let mut s = String::new();
         if let Some(c) = self.count {
             s.push_str(&c.to_string());
         }
-        if let Some(p) = self.pending {
-            s.push(p);
+        if !self.pending.is_empty() {
+            s.push_str(&format_key_sequence(&self.pending));
         }
         s
     }
 
     pub fn clear(&mut self) {
         self.count = None;
-        self.pending = None;
+        self.pending.clear();
     }
 
-    #[allow(dead_code)]
-    pub fn handle_key(&mut self, key: &KeyEvent) -> Action {
-        self.handle_key_with_selection(key, false)
+    pub fn bindings_for(&self, cmd: CommandId, ctx: &AppContext) -> Vec<ShortcutInfo> {
+        self.bindings
+            .iter()
+            .filter(|b| b.command == cmd && b.scope.matches(ctx))
+            .map(|b| ShortcutInfo {
+                keys: format_key_sequence(&b.keys),
+                label: b.preset_label,
+            })
+            .collect()
     }
 
-    pub fn handle_key_with_selection(&mut self, key: &KeyEvent, has_selection: bool) -> Action {
-        if key.code == KeyCode::Esc {
+    pub fn handle_key(&mut self, key: &KeyEvent, ctx: &AppContext) -> Option<ResolvedCommand> {
+        if key.code == KeyCode::Esc && !self.pending.is_empty() {
             self.clear();
-            return Action::None;
+            return None;
         }
 
-        if key.mods.ctrl && !key.mods.alt {
-            self.clear();
-            return match key.code {
-                KeyCode::Char('c') => Action::Quit,
-                KeyCode::Char('d') => Action::ScrollHalfPage { down: true },
-                KeyCode::Char('u') => Action::ScrollHalfPage { down: false },
-                KeyCode::Char('^') => Action::LastTab,
-                _ => Action::None,
-            };
-        }
-
-        let KeyCode::Char(ch) = key.code else {
-            self.clear();
-            return Action::None;
-        };
-
-        if has_selection
-            && self.pending.is_none()
-            && self.count.is_none()
-            && !key.mods.alt
-            && ch == 'y'
-        {
-            return Action::YankSelection;
-        }
-
-        // Accumulate numeric count (leading '0' is ZoomReset, not count).
-        if self.pending.is_none() && ch.is_ascii_digit() {
-            if ch == '0' && self.count.is_none() {
-                return Action::ZoomReset;
-            }
-            let digit = (ch as u8 - b'0') as u32;
-            let next = self
-                .count
-                .unwrap_or(0)
-                .saturating_mul(10)
-                .saturating_add(digit)
-                .min(999);
-            self.count = Some(next);
-            return Action::None;
-        }
-
-        let count = self.count.take().unwrap_or(1) as i32;
-
-        if let Some(prefix) = self.pending.take() {
-            return match (prefix, ch) {
-                ('g', 'g') => Action::ScrollTop,
-                ('g', 't') => Action::NextTab,
-                ('g', 'T') => Action::PrevTab,
-                ('g', 'i') => Action::FocusInput,
-                ('g', 'l') => Action::OpenLinkPicker,
-                ('g', 'O') => Action::OpenOutlinePicker,
-                ('g', 'r') => Action::OpenTextReader,
-                ('g', 'R') => Action::ToggleReaderOverlay,
-                (']', 'h') => Action::JumpHeading { backward: false },
-                ('[', 'h') => Action::JumpHeading { backward: true },
-                ('y', 'y') => Action::YankUrl,
-                ('y', 'f') => Action::StartHints {
-                    new_tab: false,
-                    yank: true,
-                },
-                _ => Action::None,
-            };
-        }
-
-        match ch {
-            'g' | 'y' | '[' | ']' => {
-                self.pending = Some(ch);
-                if count > 1 {
-                    self.count = Some(count as u32);
+        // Accumulate numeric count (leading '0' resolves to ZoomReset, not count).
+        if self.pending.is_empty() && !key.mods.ctrl && !key.mods.alt && !key.mods.super_key {
+            if let KeyCode::Char(ch) = key.code {
+                if ch.is_ascii_digit() && !(ch == '0' && self.count.is_none()) {
+                    let digit = (ch as u8 - b'0') as u32;
+                    let next = self
+                        .count
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(digit)
+                        .min(999);
+                    self.count = Some(next);
+                    return None;
                 }
-                Action::None
             }
-            'j' => Action::Scroll {
-                dx: 0,
-                dy: 80 * count,
-            },
-            'k' => Action::Scroll {
-                dx: 0,
-                dy: -80 * count,
-            },
-            'h' => Action::Scroll {
-                dx: -80 * count,
-                dy: 0,
-            },
-            'l' => Action::Scroll {
-                dx: 80 * count,
-                dy: 0,
-            },
-            'd' => Action::StartHints {
-                new_tab: false,
-                yank: false,
-            },
-            'D' => Action::StartHints {
-                new_tab: true,
-                yank: false,
-            },
-            'u' => Action::ScrollHalfPage { down: false },
-            'G' => Action::ScrollBottom,
-            'H' => Action::HistoryBack,
-            'L' => Action::HistoryForward,
-            'r' => Action::Reload {
-                bypass_cache: false,
-            },
-            'R' => Action::Reload { bypass_cache: true },
-            'o' => Action::OpenPrompt(PromptKind::OpenCurrent),
-            'O' => Action::OpenPrompt(PromptKind::OpenNewTab),
-            '/' => Action::OpenPrompt(PromptKind::FindForward),
-            '?' => Action::OpenPrompt(PromptKind::FindBackward),
-            ':' => Action::OpenPrompt(PromptKind::Command),
-            'n' => Action::FindNext { backward: false },
-            'N' => Action::FindNext { backward: true },
-            'p' => Action::OpenClipboard { new_tab: false },
-            'P' => Action::OpenClipboard { new_tab: true },
-            'i' => Action::EnterInsert,
-            'v' => Action::JumpToVisual,
-            'V' => Action::EnterVisual,
-            'c' => Action::JumpToCaret,
-            'C' => Action::EnterCaret,
-            'f' => Action::JumpToLink { new_tab: false },
-            'F' => Action::JumpToLink { new_tab: true },
-            't' => Action::NewTabPrompt,
-            'x' => Action::CloseTab,
-            'b' => Action::EnterBrowser,
-            'T' => Action::OpenTabPicker,
-            '+' | '=' => Action::ZoomIn,
-            '-' => Action::ZoomOut,
-            _ => Action::None,
         }
+
+        let mut seq = self.pending.clone();
+        seq.push(key.clone());
+
+        let mut best_exact: Option<&KeyBinding> = None;
+        let mut has_longer_prefix = false;
+
+        for b in &self.bindings {
+            if !b.scope.matches(ctx) || b.keys.len() < seq.len() || b.keys[..seq.len()] != seq[..] {
+                continue;
+            }
+            if b.keys.len() == seq.len() {
+                if best_exact.is_none_or(|prev| b.scope.specificity() > prev.scope.specificity()) {
+                    best_exact = Some(b);
+                }
+            } else {
+                has_longer_prefix = true;
+            }
+        }
+
+        // Higher-specificity exact match (e.g. `y` with selection) wins over longer base prefixes.
+        if let Some(b) = best_exact {
+            if b.scope.specificity() > 0 || !has_longer_prefix {
+                let count = if b.accepts_count {
+                    self.count.take().unwrap_or(1)
+                } else {
+                    self.count = None;
+                    1
+                };
+                self.pending.clear();
+                return Some(ResolvedCommand {
+                    command: b.command,
+                    args: b.preset_args.to_string(),
+                    count,
+                });
+            }
+        }
+
+        if has_longer_prefix {
+            self.pending = seq;
+            return None;
+        }
+
+        self.clear();
+        None
     }
 }
 
@@ -256,74 +490,78 @@ mod tests {
     use crate::term::input::Modifiers;
 
     fn ch(c: char) -> KeyEvent {
-        KeyEvent {
-            code: KeyCode::Char(c),
-            mods: Modifiers::default(),
-        }
+        KeyEvent::char(c)
     }
 
     #[test]
-    fn normal_keymap_counts_and_sequences() {
-        let mut km = NormalKeymap::default();
-        assert_eq!(km.handle_key(&ch('5')), Action::None);
+    fn keymap_counts_sequences_and_context_overrides() {
+        let mut km = Keymap::default();
+        let ctx = AppContext::default();
+
+        assert_eq!(km.handle_key(&ch('5'), &ctx), None);
         assert_eq!(km.pending_display(), "5");
-        assert_eq!(km.handle_key(&ch('j')), Action::Scroll { dx: 0, dy: 400 });
+        assert_eq!(
+            km.handle_key(&ch('j'), &ctx),
+            Some(ResolvedCommand {
+                command: CommandId::Scroll,
+                args: "down".into(),
+                count: 5,
+            })
+        );
 
-        assert_eq!(km.handle_key(&ch('g')), Action::None);
-        assert_eq!(km.handle_key(&ch('g')), Action::ScrollTop);
+        assert_eq!(km.handle_key(&ch('g'), &ctx), None);
+        assert_eq!(
+            km.handle_key(&ch('g'), &ctx),
+            Some(ResolvedCommand {
+                command: CommandId::ScrollTop,
+                args: String::new(),
+                count: 1,
+            })
+        );
 
-        assert_eq!(km.handle_key(&ch('y')), Action::None);
-        assert_eq!(km.handle_key(&ch('y')), Action::YankUrl);
+        assert_eq!(km.handle_key(&ch('y'), &ctx), None);
+        assert_eq!(
+            km.handle_key(&ch('y'), &ctx),
+            Some(ResolvedCommand {
+                command: CommandId::YankUrl,
+                args: String::new(),
+                count: 1,
+            })
+        );
 
+        let sel_ctx = AppContext {
+            has_selection: true,
+            ..ctx
+        };
         assert_eq!(
-            km.handle_key_with_selection(&ch('y'), true),
-            Action::YankSelection
+            km.handle_key(&ch('y'), &sel_ctx),
+            Some(ResolvedCommand {
+                command: CommandId::YankSelection,
+                args: String::new(),
+                count: 1,
+            })
         );
-        assert_eq!(km.handle_key_with_selection(&ch('y'), false), Action::None);
-        assert_eq!(
-            km.handle_key_with_selection(&ch('f'), false),
-            Action::StartHints {
-                new_tab: false,
-                yank: true
-            }
-        );
-    }
 
-    #[test]
-    fn browser_mode_uses_b_only_and_tab_picker_uses_t() {
-        let mut km = NormalKeymap::default();
-        assert_eq!(km.handle_key(&ch('b')), Action::EnterBrowser);
+        let reader_ctx = AppContext {
+            reader_overlay_active: true,
+            ..ctx
+        };
         assert_eq!(
-            km.handle_key(&ch('f')),
-            Action::JumpToLink { new_tab: false }
+            km.handle_key(&KeyEvent::plain(KeyCode::Esc), &reader_ctx),
+            Some(ResolvedCommand {
+                command: CommandId::ExitReaderOverlay,
+                args: String::new(),
+                count: 1,
+            })
         );
         assert_eq!(
-            km.handle_key(&ch('F')),
-            Action::JumpToLink { new_tab: true }
+            km.handle_key(&KeyEvent::plain(KeyCode::Tab), &reader_ctx),
+            Some(ResolvedCommand {
+                command: CommandId::Reader,
+                args: "text".into(),
+                count: 1,
+            })
         );
-        assert_eq!(
-            km.handle_key(&ch('d')),
-            Action::StartHints {
-                new_tab: false,
-                yank: false
-            }
-        );
-        assert_eq!(
-            km.handle_key(&ch('D')),
-            Action::StartHints {
-                new_tab: true,
-                yank: false
-            }
-        );
-        assert_eq!(km.handle_key(&ch('v')), Action::JumpToVisual);
-        assert_eq!(km.handle_key(&ch('V')), Action::EnterVisual);
-        assert_eq!(km.handle_key(&ch('c')), Action::JumpToCaret);
-        assert_eq!(km.handle_key(&ch('C')), Action::EnterCaret);
-        assert_eq!(km.handle_key(&ch('T')), Action::OpenTabPicker);
-        assert_eq!(km.handle_key(&ch('g')), Action::None);
-        assert_eq!(km.handle_key(&ch('r')), Action::OpenTextReader);
-        assert_eq!(km.handle_key(&ch('g')), Action::None);
-        assert_eq!(km.handle_key(&ch('R')), Action::ToggleReaderOverlay);
 
         let shift_esc = KeyEvent {
             code: KeyCode::Esc,
@@ -332,16 +570,27 @@ mod tests {
                 ..Default::default()
             },
         };
-        assert_eq!(km.handle_key(&shift_esc), Action::None);
+        assert_eq!(km.handle_key(&shift_esc, &ctx), None);
+    }
 
-        let ctrl_bracket = KeyEvent {
-            code: KeyCode::Char(']'),
-            mods: Modifiers {
-                ctrl: true,
-                ..Default::default()
-            },
-        };
-        assert_eq!(km.handle_key(&ctrl_bracket), Action::None);
+    #[test]
+    fn bindings_for_returns_active_shortcuts() {
+        let km = Keymap::default();
+        let ctx = AppContext::default();
+        let reader_shortcuts = km.bindings_for(CommandId::Reader, &ctx);
+        assert_eq!(
+            reader_shortcuts,
+            vec![
+                ShortcutInfo {
+                    keys: "gr".into(),
+                    label: "text",
+                },
+                ShortcutInfo {
+                    keys: "gR".into(),
+                    label: "html",
+                },
+            ]
+        );
     }
 
     #[test]

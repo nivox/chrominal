@@ -9,7 +9,8 @@ use super::screencast::ScreencastController;
 use crate::cli::{CliArgs, ClickBehavior};
 use crate::hints::{self, HintSession};
 use crate::input::caret::CaretKeymap;
-use crate::input::keymap::NormalKeymap;
+use crate::input::commands::{AppContext, OverlayKind};
+use crate::input::keymap::Keymap;
 use crate::input::mode::{Mode, Overlay};
 use crate::tabs::TabManager;
 use crate::term::cursor::VisualCursor;
@@ -101,7 +102,7 @@ pub(super) enum EvalKind {
 pub(super) struct AppState {
     pub(super) mode: Mode,
     pub(super) overlay: Overlay,
-    pub(super) keymap: NormalKeymap,
+    pub(super) keymap: Keymap,
     pub(super) tabs: TabManager,
     pub(super) hints: Option<HintSession>,
     pub(super) hint_overlay: hints::HintOverlay,
@@ -140,6 +141,7 @@ pub(super) struct AppState {
     pub(super) screencast: ScreencastController,
     pub(super) profile_dir: std::path::PathBuf,
     pub(super) open_picker_new_tab: Option<bool>,
+    pub(super) command_picker_ctx: Option<AppContext>,
     pub(super) live_search_active: bool,
     pub(super) live_search_gen: u64,
     pub(super) launch_chrome_on_exit: bool,
@@ -158,7 +160,7 @@ impl AppState {
         Self {
             mode: Mode::Normal,
             overlay: Overlay::None,
-            keymap: NormalKeymap::default(),
+            keymap: Keymap::defaults(),
             tabs: TabManager::new(),
             hints: None,
             hint_overlay: hints::HintOverlay::new(),
@@ -202,6 +204,7 @@ impl AppState {
             ),
             profile_dir,
             open_picker_new_tab: None,
+            command_picker_ctx: None,
             live_search_active: false,
             live_search_gen: 0,
             launch_chrome_on_exit: false,
@@ -213,6 +216,27 @@ impl AppState {
             pending_load_check: None,
             ui_dirty: true,
             quit: false,
+        }
+    }
+
+    pub(super) fn context(&self) -> AppContext {
+        let overlay = match self.overlay {
+            Overlay::None => OverlayKind::None,
+            Overlay::Prompt(_) => OverlayKind::Prompt,
+            Overlay::Picker(_) => OverlayKind::Picker,
+            Overlay::Dialog(_) => OverlayKind::Dialog,
+            Overlay::ContextMenu(_) => OverlayKind::ContextMenu,
+            Overlay::Reader(_) => OverlayKind::Reader,
+            Overlay::Help => OverlayKind::Help,
+        };
+        AppContext {
+            mode: self.mode,
+            overlay,
+            has_active_tab: self.tabs.active().is_some(),
+            multiple_tabs: self.tabs.len() > 1,
+            has_selection: self.has_selection,
+            reader_overlay_active: self.reader_overlay_active,
+            has_last_search: !self.last_search.is_empty(),
         }
     }
 
