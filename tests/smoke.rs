@@ -575,7 +575,7 @@ fn fake_multi_instance_shared_profile() {
     let leftovers = processes_matching(&marker);
     assert!(
         leftovers.is_empty(),
-        "orphan host/fake_chrome processes remained after all windows closed: {leftovers:?}"
+        "orphan host/fake-chrome processes remained after all windows closed: {leftovers:?}"
     );
 }
 

@@ -79,6 +79,7 @@ name = "chrominal"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "chrominal-harness",
  "clap",
  "flate2",
  "libc",
@@ -93,6 +94,19 @@ dependencies = [
  "serde_json",
  "textwrap",
  "zune-jpeg",
+]
+
+[[package]]
+name = "chrominal-harness"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "clap",
+ "flate2",
+ "libc",
+ "png",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

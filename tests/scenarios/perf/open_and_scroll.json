@@ -1,0 +1,35 @@
+{
+  "name": "open_and_scroll",
+  "description": "Reproducible open + scroll benchmark scenario across local_t, ssh_inline, and whole_frame",
+  "fixture": "/hn",
+  "default_profile": "1x-wide",
+  "matrix": [
+    { "profile": "1x-wide", "name": "local_t", "local_fs": true },
+    { "profile": "1x-wide", "name": "ssh_inline", "local_fs": false },
+    { "profile": "1x-wide", "name": "whole_frame", "local_fs": true, "whole_frame": true }
+  ],
+  "steps": [
+    { "op": "wait_image", "timeout_ms": 20000 },
+    { "op": "sleep", "ms": 500 },
+    { "op": "screenshot", "name": "01_initial" },
+    { "op": "mark", "label": "scroll_j1" },
+    { "op": "key", "key": "j" },
+    { "op": "wait_next_image", "timeout_ms": 10000 },
+    { "op": "sleep", "ms": 200 },
+    { "op": "screenshot", "name": "02_after_j1" },
+    { "op": "mark", "label": "scroll_j2" },
+    { "op": "key", "key": "j" },
+    { "op": "wait_next_image", "timeout_ms": 10000 },
+    { "op": "sleep", "ms": 200 },
+    { "op": "screenshot", "name": "03_after_j2" },
+    { "op": "sleep", "ms": 1500 },
+    { "op": "screenshot", "name": "04_after_idle" },
+    { "op": "mark", "label": "scroll_k1" },
+    { "op": "key", "key": "k" },
+    { "op": "wait_next_image", "timeout_ms": 10000 },
+    { "op": "sleep", "ms": 200 },
+    { "op": "screenshot", "name": "05_after_k1" },
+    { "op": "text", "text": ":q\r" },
+    { "op": "exit", "timeout_ms": 10000 }
+  ]
+}

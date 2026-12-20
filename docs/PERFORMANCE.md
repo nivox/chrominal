@@ -1,15 +1,17 @@
 # Performance & Observability Tooling
 
-Reference for **chrominal**'s JSONL observability tracer, reproducible PTY scenario driver, and benchmark scripts.
+Reference for **chrominal**'s JSONL observability tracer and `chrominal-harness` performance scenarios and trace analyzer.
 
 ---
 
 ## 1. Overview
 
-`chrominal` includes two complementary performance tools with zero extra crate dependencies:
+`chrominal` includes two complementary performance tools:
 
 * **Built-in JSONL tracer (`src/trace.rs`):** Disabled by default (a single `AtomicBool::load` check). When enabled, emits timestamped JSON lines across terminal probing, CDP round-trips, key input, PNG decoding, `Layers` compositing, and PTY flushing.
-* **PTY performance driver & analyzer (`examples/perf_driver.rs`):** Runs `chrominal` inside a real Unix PTY backed by the virtual Kitty terminal emulator, executes scripted scenarios, captures composited PNG/text screenshots, and summarizes trace latency breakdowns. It can also analyze traces captured directly in a real terminal (`--analyze`).
+* **`chrominal-harness` (`run --summary` & `analyze`):** Runs declarative JSON scenarios inside a real Unix PTY backed by the virtual Kitty terminal emulator, captures screenshots and logs, and summarizes trace latency breakdowns (`--summary`). `chrominal-harness analyze <trace.jsonl>` also summarizes traces captured directly in a real terminal.
+
+For E2E regression scenarios, hint-alignment assertions, terminal profile simulation, and interactive agent driving via `chrominal-harness`, see [`docs/TESTING.md`](TESTING.md).
 
 ---
 
@@ -27,7 +29,7 @@ Enable tracing via CLI flag or environment variable:
 To diagnose latency in your actual terminal (e.g., Ghostty or Kitty):
 
 ```sh
-cargo build --release --bin chrominal --example perf_driver
+cargo build --release --bin chrominal --bin chrominal-harness
 
 CHROMINAL_TRACE=/tmp/chrominal.jsonl CHROMINAL_CHROME_STDERR=/tmp/chrome.log \
   ./target/release/chrominal https://news.ycombinator.com
@@ -36,7 +38,7 @@ CHROMINAL_TRACE=/tmp/chrominal.jsonl CHROMINAL_CHROME_STDERR=/tmp/chrome.log \
 Interact with the page (for example, press `j`/`k` a few times and exit with `:q`), then summarize the trace:
 
 ```sh
-./target/release/examples/perf_driver --analyze /tmp/chrominal.jsonl
+./target/release/chrominal-harness analyze /tmp/chrominal.jsonl
 ```
 
 ---
@@ -80,44 +82,41 @@ Every line in the trace file is a JSON object with a common envelope:
 
 ---
 
-## 4. Performance Driver (`examples/perf_driver.rs`)
+## 4. Running Performance Scenarios (`chrominal-harness`)
 
 Build both binaries in release mode:
 
 ```sh
-cargo build --release --bin chrominal --example perf_driver
+nix develop --command cargo build --release --workspace
 ```
 
-### CLI Options
+`chrominal-harness` automatically resolves the sibling `chrominal` binary, so `--bin` is optional:
 
-```text
-target/release/examples/perf_driver [OPTIONS] [-- <CHROMINAL_ARGS...>]
+```sh
+target/release/chrominal-harness run tests/scenarios/perf/open_and_scroll.json \
+  --out-dir target/perf \
+  --summary
 ```
+
+### Relevant CLI Options
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--analyze <trace.jsonl>` | — | Parse an existing trace file, print the summary report, and exit |
-| `--bin <path>` | `target/release/chrominal` | Path to the `chrominal` binary to drive |
-| `--url <url>` | `about:blank` | Target URL to open (mutually exclusive with `--fixture`) |
-| `--fixture <name>` | — | Start the local HTTP fixture server and open `home` (`/`), `scroll` (`/scroll`), or `hn` (`/hn`, a 100-row Hacker News-style table) |
-| `--cols <u16>` | `200` | Virtual PTY width in terminal columns |
-| `--rows <u16>` | `55` | Virtual PTY height in terminal rows |
-| `--cell-w <u16>` | `10` | Cell pixel width (default `200 × 10 = 2000 px`) |
-| `--cell-h <u16>` | `20` | Cell pixel height (default `55 × 20 = 1100 px`) |
-| `--local-fs <true\|false>` | `true` | Whether the virtual terminal answers `OK` (`true`, local `t=t`) or `ENOTSUP` (`false`, SSH inline) to the Kitty temp-file probe |
-| `--pty-bps <u64>` | `0` | Optional PTY read throttle in bytes/sec (`0` = unlimited) to simulate a slow terminal or congested SSH link |
-| `--script <path>` | Built-in open/dump/quit | Path to a scenario script (see §5) |
-| `--out-dir <path>` | `target/perf/latest` | Output directory for trace, logs, summary, and screenshots |
-| `-- <args...>` | — | Extra arguments forwarded directly to `chrominal` (e.g., `--whole-frame`, `--scale 2`) |
+| `--bin <path>` | sibling `chrominal` | Path to the `chrominal` binary to drive |
+| `--url <url>` | variant / scenario value | Override target URL for all variants |
+| `--profile <name>` | all variants | Run only the matrix variant matching `<name>` |
+| `--pty-bps <u64>` | variant value (`0`) | Optional PTY read throttle in bytes/sec (`0` = unlimited) to simulate a slow terminal or congested SSH link |
+| `--out-dir <path>` | `target/e2e` | Output directory for per-variant traces, logs, screenshots, and (with `--summary`) `summary.txt` |
+| `--summary` | `false` | Write `<variant_dir>/summary.txt` and print the trace summary after each variant |
 
 ### Output Artifacts
 
-Each run writes the following files into `--out-dir`:
+Each variant writes the following files into `<out_dir>/<variant_name>/`:
 
 * `trace.jsonl`: Raw JSONL event stream from `chrominal`.
 * `chrome_stderr.log`: Headless Chrome/Chromium `stderr`.
-* `summary.txt`: Human-readable latency breakdown (also printed to stdout).
-* `<name>.png` and `<name>.txt`: Composited PNG screenshot and plain-text grid snapshot for each `dump <name>` command in the scenario.
+* `summary.txt`: Human-readable latency breakdown (only written when `--summary` is passed; also printed to stdout).
+* `<name>.png`: Composited PNG screenshot for each `screenshot` step in the scenario.
 
 ### Reading the Summary Report
 
@@ -132,86 +131,26 @@ Each run writes the following files into `--out-dir`:
 
 ---
 
-## 5. Scenario Script Syntax
+## 5. Performance Scenarios (`tests/scenarios/perf/`)
 
-Scenario scripts live in `tools/scenarios/` and are plain text files with one command per line. Blank lines and lines starting with `#` are ignored.
+All `chrominal-harness` JSON scenarios live under `tests/scenarios/` using the schema documented in [`docs/TESTING.md`](TESTING.md#4-scenario-json-format):
 
-### Commands
+* **`tests/scenarios/e2e/`** — Functional regression scenarios that assert correctness (`assert_*` steps, pass/fail).
+* **`tests/scenarios/perf/`** — Performance benchmark scenarios that drive workloads and report latency/throughput metrics via `--summary` (no functional assertions):
+  * [`tests/scenarios/perf/open_and_scroll.json`](../tests/scenarios/perf/open_and_scroll.json): Opens `/hn` at `1x-wide` (`200×55`, `2000×1100` px) across three matrix variants (`local_t`, `ssh_inline`, `whole_frame`), scrolls down/up, waits past the 1 s idle-flatten window, and quits cleanly.
+  * [`tests/scenarios/perf/scroll_burst.json`](../tests/scenarios/perf/scroll_burst.json): Captures initial paint, rapid 6× `j` scroll burst, post-scroll settle, 1 s / 3.5 s idle windows, and 3× `k` scroll-back at `1x-wide` (`--scale 2`) across four live sites (`hn`, `reddit`, `commercetools`, `youtube`).
 
-| Command | Arguments | Behavior |
-| :--- | :--- | :--- |
-| `wait_image` | `<timeout_ms>` | Wait until at least one Kitty image placement is active |
-| `wait_next_image` | `<timeout_ms>` | Wait until `kitty_stats.placements` or `image_uploads` increments |
-| `wait_text` | `<timeout_ms> <substring>` | Wait until the virtual terminal's text grid contains `<substring>` |
-| `sleep` | `<ms>` | Pause for `<ms>` milliseconds |
-| `key` | `<chars>` | Write `<chars>` to the PTY. Supports escape sequences: `\r`, `\n`, and `\xHH` (e.g., `\x1b` for `Esc`, `\x03` for `Ctrl-C`) |
-| `dump` | `<name>` | Save `<out-dir>/<name>.png` (composited) and `<out-dir>/<name>.txt` (text grid) |
-| `mark` | `<label>` | Print a timestamped `[<ms>ms] MARK: <label>` line to stderr |
-| `exit` | `<timeout_ms>` | Wait up to `<timeout_ms>` for `chrominal` to exit cleanly |
-
-### Example (`tools/scenarios/open_and_scroll.txt`)
-
-```text
-# Wait for initial paint and capture baseline
-wait_image 20000
-sleep 500
-dump 01_initial
-
-# Scroll down twice and capture each step
-mark scroll_j1
-key j
-wait_next_image 10000
-sleep 200
-dump 02_after_j1
-
-mark scroll_j2
-key j
-wait_next_image 10000
-sleep 200
-dump 03_after_j2
-
-# Wait past the 1 s idle-flatten window and capture
-sleep 1500
-dump 04_after_idle
-
-# Scroll back up and quit cleanly
-mark scroll_k1
-key k
-wait_next_image 10000
-sleep 200
-dump 05_after_k1
-
-key :q\r
-exit 10000
-```
-
----
-
-## 6. Matrix Runner (`tools/perf.sh`)
-
-`tools/perf.sh` builds release `chrominal` and `perf_driver`, then runs a scenario (defaulting to `tools/scenarios/open_and_scroll.txt`) against the `/hn` fixture at `200×55` (`2000×1100` px) in three modes:
-
-1. `local_t` (`--local-fs true`) → `target/perf/local_t/`
-2. `ssh_inline` (`--local-fs false`) → `target/perf/ssh_inline/`
-3. `whole_frame` (`--local-fs true -- --whole-frame`) → `target/perf/whole_frame/`
+### Running the Live-Site Benchmark Matrix
 
 ```sh
-./tools/perf.sh
-# Or with a custom scenario:
-./tools/perf.sh tools/scenarios/my_scenario.txt
-```
+# All 4 sites (outputs to target/perf/sites/baseline/{hn,reddit,commercetools,youtube}/)
+target/release/chrominal-harness run tests/scenarios/perf/scroll_burst.json \
+  --out-dir target/perf/sites/baseline \
+  --summary
 
-### Real-Site Benchmark Suite (`tools/perf_sites.sh`)
-
-`tools/perf_sites.sh` runs `tools/scenarios/scroll_burst.txt` (initial paint, rapid 6× `j` scroll burst, post-scroll settle, 1 s / 3.5 s idle windows, and 3× `k` scroll-back) at `200×55` (`2000×1100` px, `--scale 2`) against four representative live sites:
-
-1. `news.ycombinator.com` (static text-heavy single-column)
-2. `www.reddit.com` (3-column layout with fixed sidebars + scrolling center feed)
-3. `docs.commercetools.com` (heavy graphics + continuous animation)
-4. `www.youtube.com/watch?v=dQw4w9WgXcQ` (video playback + scrolling comments)
-
-```sh
-./tools/perf_sites.sh baseline
-./tools/perf_sites.sh my_experiment
-# Outputs to target/perf/sites/<tag>/<site>/
+# Single site
+target/release/chrominal-harness run tests/scenarios/perf/scroll_burst.json \
+  --profile reddit \
+  --out-dir target/perf/sites/my_experiment \
+  --summary
 ```

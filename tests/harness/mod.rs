@@ -1,21 +1,16 @@
 #![allow(dead_code)]
 
-pub mod http;
-pub mod render;
-pub mod vterm;
+pub use chrominal_harness::http;
+pub use chrominal_harness::pty::processes_matching;
+pub use chrominal_harness::render;
+pub use chrominal_harness::vterm;
 
-use std::ffi::CStr;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::os::unix::io::{FromRawFd, RawFd};
-use std::os::unix::process::CommandExt;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Condvar, Mutex, Once};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::sync::Once;
 
-use vterm::{TermConfig, VirtualTerm};
+use vterm::TermConfig;
 
 pub const CHROMINAL_BIN: &str = env!("CARGO_BIN_EXE_chrominal");
 
@@ -24,23 +19,24 @@ static BUILD_FAKE_CHROME: Once = Once::new();
 pub fn fake_chrome_bin() -> PathBuf {
     BUILD_FAKE_CHROME.call_once(|| {
         let status = Command::new("cargo")
-            .args(["build", "--offline", "--quiet", "--example", "fake_chrome"])
+            .args([
+                "build",
+                "--offline",
+                "--quiet",
+                "-p",
+                "chrominal-harness",
+                "--bin",
+                "fake-chrome",
+            ])
             .status()
-            .expect("build fake_chrome example");
-        assert!(status.success(), "failed to build fake_chrome example");
+            .expect("build fake-chrome binary");
+        assert!(status.success(), "failed to build fake-chrome binary");
     });
     let bin = Path::new(CHROMINAL_BIN);
-    bin.parent().unwrap().join("examples").join("fake_chrome")
+    bin.parent().unwrap().join("fake-chrome")
 }
 
-pub struct PtySession {
-    child: Child,
-    master_write: File,
-    pub term: Arc<(Mutex<VirtualTerm>, Condvar)>,
-    pub temp_root: PathBuf,
-    pub profile_marker: String,
-    owns_temp_root: bool,
-}
+pub struct PtySession(chrominal_harness::pty::PtySession);
 
 impl PtySession {
     pub fn spawn(
@@ -51,23 +47,15 @@ impl PtySession {
         cell_h: u16,
         config: TermConfig,
     ) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let profile_marker = format!("chrominal-smoke-{}-{nanos}", std::process::id());
-        let temp_root = std::env::temp_dir().join(&profile_marker);
-        Self::spawn_with_root(
-            temp_root,
-            profile_marker,
-            true,
+        Self(chrominal_harness::pty::PtySession::spawn(
+            Path::new(CHROMINAL_BIN),
             args,
             cols,
             rows,
             cell_w,
             cell_h,
             config,
-        )
+        ))
     }
 
     pub fn spawn_sharing_profile(
@@ -79,260 +67,28 @@ impl PtySession {
         cell_h: u16,
         config: TermConfig,
     ) -> Self {
-        Self::spawn_with_root(
-            other.temp_root.clone(),
-            other.profile_marker.clone(),
-            false,
+        Self(chrominal_harness::pty::PtySession::spawn_sharing_profile(
+            Path::new(CHROMINAL_BIN),
+            &other.0,
             args,
             cols,
             rows,
             cell_w,
             cell_h,
             config,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_with_root(
-        temp_root: PathBuf,
-        profile_marker: String,
-        owns_temp_root: bool,
-        args: &[&str],
-        cols: u16,
-        rows: u16,
-        cell_w: u16,
-        cell_h: u16,
-        config: TermConfig,
-    ) -> Self {
-        let xdg_data = temp_root.join("data");
-        let xdg_cfg = temp_root.join("config");
-        let xdg_cache = temp_root.join("cache");
-        std::fs::create_dir_all(&xdg_data).unwrap();
-        std::fs::create_dir_all(&xdg_cfg).unwrap();
-        std::fs::create_dir_all(&xdg_cache).unwrap();
-
-        let (master_fd, slave_fd) = open_pty(cols, rows, cols * cell_w, rows * cell_h);
-
-        let mut cmd = Command::new(CHROMINAL_BIN);
-        cmd.args(args)
-            .env("XDG_DATA_HOME", &xdg_data)
-            .env("XDG_CONFIG_HOME", &xdg_cfg)
-            .env("XDG_CACHE_HOME", &xdg_cache)
-            .env_remove("TMUX")
-            .env_remove("STY")
-            .env_remove("ZELLIJ")
-            .stdin(unsafe { Stdio::from_raw_fd(libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 3)) })
-            .stdout(unsafe { Stdio::from_raw_fd(libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 3)) })
-            .stderr(unsafe { Stdio::from_raw_fd(libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 3)) });
-
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-                Ok(())
-            });
-        }
-
-        let child = cmd.spawn().expect("spawn chrominal in PTY");
-        unsafe { libc::close(slave_fd) };
-
-        let master_read_fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 3) };
-        let mut master_read = unsafe { File::from_raw_fd(master_read_fd) };
-        let master_write = unsafe { File::from_raw_fd(master_fd) };
-        let reply_write_fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 3) };
-        let mut reply_write = unsafe { File::from_raw_fd(reply_write_fd) };
-
-        let term = Arc::new((
-            Mutex::new(VirtualTerm::new(cols, rows, cell_w, cell_h, config)),
-            Condvar::new(),
-        ));
-        let term_bg = Arc::clone(&term);
-
-        thread::spawn(move || {
-            let mut buf = [0u8; 16384];
-            loop {
-                match master_read.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let replies = {
-                            let (lock, cvar) = &*term_bg;
-                            let mut vt = lock.lock().unwrap();
-                            let r = vt.feed(&buf[..n]);
-                            cvar.notify_all();
-                            r
-                        };
-                        for rep in replies {
-                            let _ = reply_write.write_all(&rep);
-                            let _ = reply_write.flush();
-                        }
-                    }
-                }
-            }
-        });
-
-        Self {
-            child,
-            master_write,
-            term,
-            temp_root,
-            profile_marker,
-            owns_temp_root,
-        }
-    }
-
-    pub fn send_bytes(&mut self, bytes: &[u8]) {
-        self.master_write.write_all(bytes).unwrap();
-        self.master_write.flush().unwrap();
-    }
-
-    pub fn send_str(&mut self, s: &str) {
-        self.send_bytes(s.as_bytes());
-    }
-
-    pub fn send_signal(&self, sig: libc::c_int) {
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, sig);
-        }
-    }
-
-    pub fn wait_for<F>(&self, pred: F, timeout: Duration) -> bool
-    where
-        F: Fn(&VirtualTerm) -> bool,
-    {
-        let (lock, cvar) = &*self.term;
-        let deadline = Instant::now() + timeout;
-        let mut guard = lock.lock().unwrap();
-        while !pred(&guard) {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return false;
-            }
-            let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
-            guard = g;
-        }
-        true
-    }
-
-    pub fn wait_for_image(&self, timeout: Duration) -> bool {
-        self.wait_for(|vt| !vt.placements.is_empty(), timeout)
-    }
-
-    pub fn wait_for_text(&self, needle: &str, timeout: Duration) -> bool {
-        self.wait_for(|vt| vt.to_text().contains(needle), timeout)
-    }
-
-    pub fn text(&self) -> String {
-        let (lock, _) = &*self.term;
-        lock.lock().unwrap().to_text()
-    }
-
-    pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
-        {
-            let (lock, _) = &*self.term;
-            let mut vt = lock.lock().unwrap();
-            vt.resize(cols, rows, cell_w, cell_h);
-        }
-        let ws = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: cols * cell_w,
-            ws_ypixel: rows * cell_h,
-        };
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::ioctl(self.master_write.as_raw_fd(), libc::TIOCSWINSZ, &ws);
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGWINCH);
-        }
-    }
-
-    pub fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                panic!("chrominal did not exit within {}s", timeout.as_secs());
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    pub fn dump_if_configured(&self, name: &str) {
-        if let Ok(dir) = std::env::var("SMOKE_DUMP_DIR") {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let (lock, _) = &*self.term;
-            let vt = lock.lock().unwrap();
-            let _ = std::fs::write(dir.join(format!("{name}.txt")), vt.to_text());
-            let _ = render::save_png(&vt, &dir.join(format!("{name}.png")));
-        }
+        ))
     }
 }
 
-impl Drop for PtySession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if self.owns_temp_root {
-            let _ = std::fs::remove_dir_all(&self.temp_root);
-        }
+impl Deref for PtySession {
+    type Target = chrominal_harness::pty::PtySession;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-pub fn processes_matching(needle: &str) -> Vec<(u32, String)> {
-    let out = Command::new("ps")
-        .args(["-e", "-ww", "-o", "pid=,args="])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (pid, cmd) = line.trim().split_once(' ')?;
-            Some((pid.parse().ok()?, cmd.to_string()))
-        })
-        .filter(|(pid, cmd)| *pid != std::process::id() && cmd.contains(needle))
-        .collect()
-}
-
-fn open_pty(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> (RawFd, RawFd) {
-    unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
-        assert!(master >= 0, "posix_openpt failed");
-        assert_eq!(libc::grantpt(master), 0, "grantpt failed");
-        assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
-        #[cfg(target_os = "linux")]
-        let name = {
-            let mut name_buf = [0 as libc::c_char; 128];
-            assert_eq!(
-                libc::ptsname_r(master, name_buf.as_mut_ptr(), name_buf.len()),
-                0,
-                "ptsname_r failed"
-            );
-            CStr::from_ptr(name_buf.as_ptr()).to_owned()
-        };
-        #[cfg(not(target_os = "linux"))]
-        let name = {
-            static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
-            let _g = PTSNAME_LOCK.lock().unwrap();
-            let ptr = libc::ptsname(master);
-            assert!(!ptr.is_null(), "ptsname failed");
-            CStr::from_ptr(ptr).to_owned()
-        };
-        let slave = libc::open(
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        );
-        assert!(slave >= 0, "open slave pty failed");
-
-        let ws = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: xpixel,
-            ws_ypixel: ypixel,
-        };
-        libc::ioctl(master, libc::TIOCSWINSZ, &ws);
-        (master, slave)
+impl DerefMut for PtySession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }

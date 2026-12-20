@@ -1,0 +1,41 @@
+{
+  "name": "hints_alignment",
+  "description": "Verify hint pill positioning against color-keyed targets across terminal sizes, scales, and top-bar configs",
+  "fixture": "/hints_grid.html",
+  "fixture_dir": "tests/fixtures",
+  "default_profile": "1x-standard",
+  "matrix": [
+    { "profile": "1x-standard" },
+    { "profile": "2x-retina" },
+    { "profile": "2x-fractional" },
+    { "profile": "narrow-pane" },
+    { "profile": "zero-winsize-px" },
+    { "profile": "1x-standard", "name": "1x-no-top-bar", "no_top_bar": true }
+  ],
+  "steps": [
+    { "op": "wait_image", "timeout_ms": 20000 },
+    { "op": "sleep", "ms": 600 },
+    { "op": "key", "key": "f" },
+    { "op": "sleep", "ms": 400 },
+    {
+      "op": "assert_hints",
+      "annotate_name": "hints_annotated",
+      "targets": [
+        { "id": "t-tl", "rgb": [225, 29, 72] },
+        { "id": "t-tr", "rgb": [22, 163, 74] },
+        { "id": "t-c",  "rgb": [37, 99, 235] },
+        { "id": "t-r1", "rgb": [147, 51, 234] },
+        { "id": "t-r2", "rgb": [234, 88, 12] },
+        { "id": "t-b",  "rgb": [8, 145, 178] }
+      ],
+      "config": {
+        "max_edge_distance_px": 24.0,
+        "require_all_targets": true,
+        "forbid_pill_overlap": true
+      }
+    },
+    { "op": "key", "key": "Esc" },
+    { "op": "text", "text": ":q\r" },
+    { "op": "exit", "timeout_ms": 10000, "expect_success": true }
+  ]
+}

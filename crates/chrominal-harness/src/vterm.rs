@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Color {
     Reset,
     Rgb(u8, u8, u8),
@@ -59,7 +61,7 @@ pub struct Placement {
     pub seq: u64,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct KittyStats {
     pub total_bytes: usize,
     pub image_uploads: usize,
@@ -72,6 +74,7 @@ pub struct TermConfig {
     pub local_fs: bool,
     pub xtversion: String,
     pub clipboard_read: Option<String>,
+    pub report_winsize_px: bool,
 }
 
 impl Default for TermConfig {
@@ -80,8 +83,60 @@ impl Default for TermConfig {
             local_fs: true,
             xtversion: "kitty(0.35.0)".to_string(),
             clipboard_read: None,
+            report_winsize_px: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StyledSpan {
+    pub row: u16,
+    pub col: u16,
+    pub width: u16,
+    pub text: String,
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+    pub dim: bool,
+    pub reverse: bool,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementSnapshot {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub z: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_w: u16,
+    pub cell_h: u16,
+    pub sync_frame_seq: u64,
+    pub in_sync_update: bool,
+    pub bytes_received: usize,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cursor_visible: bool,
+    pub alt_screen: bool,
+    pub kitty_kbd_level: u8,
+    pub modes: Vec<u16>,
+    pub lines: Vec<String>,
+    pub styled_spans: Vec<StyledSpan>,
+    pub placements: Vec<PlacementSnapshot>,
+    pub kitty_stats: KittyStats,
+    pub osc52_writes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +167,9 @@ pub struct VirtualTerm {
     pub cursor_row: u16,
     pub cursor_visible: bool,
     pub alt_screen: bool,
+    pub in_sync_update: bool,
+    pub sync_frame_seq: u64,
+    pub bytes_received: usize,
     pub modes: HashSet<u16>,
     pub kitty_kbd_level: u8,
     pub osc52_writes: Vec<String>,
@@ -143,6 +201,9 @@ impl VirtualTerm {
             cursor_row: 0,
             cursor_visible: true,
             alt_screen: false,
+            in_sync_update: false,
+            sync_frame_seq: 0,
+            bytes_received: 0,
             modes: HashSet::new(),
             kitty_kbd_level: 0,
             osc52_writes: Vec::new(),
@@ -174,6 +235,7 @@ impl VirtualTerm {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.bytes_received = self.bytes_received.saturating_add(bytes.len());
         let mut replies = Vec::new();
         for &b in bytes {
             let state = std::mem::replace(&mut self.state, ParseState::Ground);
@@ -345,6 +407,12 @@ impl VirtualTerm {
                         match mode {
                             25 => self.cursor_visible = enable,
                             1049 => self.alt_screen = enable,
+                            2026 => {
+                                if !enable && self.in_sync_update {
+                                    self.sync_frame_seq = self.sync_frame_seq.saturating_add(1);
+                                }
+                                self.in_sync_update = enable;
+                            }
                             _ => {}
                         }
                     }
@@ -813,4 +881,162 @@ fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+impl VirtualTerm {
+    pub fn snapshot(&self, include_spans: bool) -> ScreenSnapshot {
+        let mut lines = Vec::with_capacity(self.rows as usize);
+        let mut styled_spans = Vec::new();
+        for r in 0..self.rows {
+            let start = (r as usize) * (self.cols as usize);
+            let row_cells = &self.cells[start..start + (self.cols as usize)];
+            let mut line = String::with_capacity(self.cols as usize);
+            for c in row_cells {
+                line.push(c.ch);
+            }
+            lines.push(line.trim_end().to_string());
+            if include_spans {
+                let mut col = 0u16;
+                while col < self.cols {
+                    let cell = row_cells[col as usize];
+                    let is_styled = cell.fg != Color::Reset
+                        || cell.bg != Color::Reset
+                        || cell.bold
+                        || cell.dim
+                        || cell.reverse
+                        || cell.underline;
+                    if !is_styled {
+                        col += 1;
+                        continue;
+                    }
+                    let span_start = col;
+                    let mut text = String::new();
+                    while col < self.cols {
+                        let c = row_cells[col as usize];
+                        if c.fg == cell.fg
+                            && c.bg == cell.bg
+                            && c.bold == cell.bold
+                            && c.dim == cell.dim
+                            && c.reverse == cell.reverse
+                            && c.underline == cell.underline
+                        {
+                            text.push(c.ch);
+                            col += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    styled_spans.push(StyledSpan {
+                        row: r,
+                        col: span_start,
+                        width: col - span_start,
+                        text,
+                        fg: cell.fg,
+                        bg: cell.bg,
+                        bold: cell.bold,
+                        dim: cell.dim,
+                        reverse: cell.reverse,
+                        underline: cell.underline,
+                    });
+                }
+            }
+        }
+
+        let placements = self
+            .placements
+            .iter()
+            .map(|p| {
+                let img = self.images.get(&p.image_id);
+                let sw = if p.src_w > 0 {
+                    p.src_w
+                } else {
+                    img.map_or(0, |i| i.width.saturating_sub(p.src_x))
+                };
+                let sh = if p.src_h > 0 {
+                    p.src_h
+                } else {
+                    img.map_or(0, |i| i.height.saturating_sub(p.src_y))
+                };
+                let w = if p.cols > 0 {
+                    (p.cols as u32) * (self.cell_w as u32)
+                } else {
+                    sw
+                };
+                let h = if p.rows > 0 {
+                    (p.rows as u32) * (self.cell_h as u32)
+                } else {
+                    sh
+                };
+                PlacementSnapshot {
+                    image_id: p.image_id,
+                    placement_id: p.placement_id,
+                    col: p.col,
+                    row: p.row,
+                    cols: p.cols,
+                    rows: p.rows,
+                    x: (p.col as u32) * (self.cell_w as u32) + p.offset_x,
+                    y: (p.row as u32) * (self.cell_h as u32) + p.offset_y,
+                    w,
+                    h,
+                    z: p.z,
+                }
+            })
+            .collect();
+
+        let mut modes: Vec<u16> = self.modes.iter().copied().collect();
+        modes.sort_unstable();
+
+        ScreenSnapshot {
+            cols: self.cols,
+            rows: self.rows,
+            cell_w: self.cell_w,
+            cell_h: self.cell_h,
+            sync_frame_seq: self.sync_frame_seq,
+            in_sync_update: self.in_sync_update,
+            bytes_received: self.bytes_received,
+            cursor_col: self.cursor_col,
+            cursor_row: self.cursor_row,
+            cursor_visible: self.cursor_visible,
+            alt_screen: self.alt_screen,
+            kitty_kbd_level: self.kitty_kbd_level,
+            modes,
+            lines,
+            styled_spans,
+            placements,
+            kitty_stats: self.kitty_stats.clone(),
+            osc52_writes: self.osc52_writes.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_sync_update_frames_and_bytes() {
+        let mut vt = VirtualTerm::new(20, 5, 8, 16, TermConfig::default());
+        assert_eq!(vt.sync_frame_seq, 0);
+        let data = b"\x1b[?2026h\x1b[1;1HHello\x1b[?2026l";
+        vt.feed(data);
+        assert_eq!(vt.sync_frame_seq, 1);
+        assert!(!vt.in_sync_update);
+        assert_eq!(vt.bytes_received, data.len());
+        let snap = vt.snapshot(true);
+        assert_eq!(snap.lines[0], "Hello");
+    }
+
+    #[test]
+    fn snapshot_captures_styled_spans() {
+        let mut vt = VirtualTerm::new(20, 5, 8, 16, TermConfig::default());
+        vt.feed(b"\x1b[2;3H\x1b[48;2;245;205;50mAB\x1b[0m");
+        let snap = vt.snapshot(true);
+        assert_eq!(snap.styled_spans.len(), 1);
+        let sp = &snap.styled_spans[0];
+        assert_eq!(sp.row, 1);
+        assert_eq!(sp.col, 2);
+        assert_eq!(sp.width, 2);
+        assert_eq!(sp.text, "AB");
+        assert_eq!(sp.bg, Color::Rgb(245, 205, 50));
+    }
 }

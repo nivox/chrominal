@@ -4,9 +4,194 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
+use super::hints::{HintAlignmentReport, PxRect};
 use super::vterm::{Color, Placement, RgbaImage, VirtualTerm};
 
 const PAGE_Z_THRESHOLD: i32 = -1_073_741_824;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PixelDiff {
+    pub changed_pixels: usize,
+    pub total_pixels: usize,
+    pub changed_ratio: f64,
+    pub bbox: Option<PxRect>,
+}
+
+/// Renders ONLY the Kitty page graphics layer (`z < -2^30`), excluding
+/// ratatui cell backgrounds, mid-layer sprites, and text glyphs.
+pub fn render_page_layer_rgba(term: &VirtualTerm) -> (u32, u32, Vec<u8>) {
+    let w = (term.cols as u32) * (term.cell_w as u32);
+    let h = (term.rows as u32) * (term.cell_h as u32);
+    let mut canvas = vec![0u8; (w * h * 4) as usize];
+    for px in canvas.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[20, 22, 28, 255]);
+    }
+    let mut below: Vec<&Placement> = term
+        .placements
+        .iter()
+        .filter(|p| p.z < PAGE_Z_THRESHOLD)
+        .collect();
+    below.sort_by_key(|p| (p.z, p.seq));
+    for p in below {
+        if let Some(img) = term.images.get(&p.image_id) {
+            blit_placement(&mut canvas, w, h, term.cell_w, term.cell_h, p, img);
+        }
+    }
+    (w, h, canvas)
+}
+
+pub fn diff_rgba(prev: &[u8], curr: &[u8], w: u32, h: u32, tol: u8) -> PixelDiff {
+    let total_pixels = (w as usize) * (h as usize);
+    if prev.len() != curr.len() || prev.len() < total_pixels * 4 {
+        return PixelDiff {
+            changed_pixels: total_pixels,
+            total_pixels,
+            changed_ratio: 1.0,
+            bbox: if w > 0 && h > 0 {
+                Some(PxRect { x: 0, y: 0, w, h })
+            } else {
+                None
+            },
+        };
+    }
+    let t = tol as i16;
+    let mut changed = 0usize;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for y in 0..h {
+        let row_off = (y * w * 4) as usize;
+        for x in 0..w {
+            let idx = row_off + (x as usize) * 4;
+            let diff = (prev[idx] as i16 - curr[idx] as i16).abs() > t
+                || (prev[idx + 1] as i16 - curr[idx + 1] as i16).abs() > t
+                || (prev[idx + 2] as i16 - curr[idx + 2] as i16).abs() > t;
+            if diff {
+                changed += 1;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let bbox = if changed > 0 {
+        Some(PxRect {
+            x: min_x,
+            y: min_y,
+            w: max_x - min_x + 1,
+            h: max_y - min_y + 1,
+        })
+    } else {
+        None
+    };
+    let changed_ratio = if total_pixels > 0 {
+        changed as f64 / total_pixels as f64
+    } else {
+        0.0
+    };
+    PixelDiff {
+        changed_pixels: changed,
+        total_pixels,
+        changed_ratio,
+        bbox,
+    }
+}
+
+pub fn save_annotated_hints_png(
+    term: &VirtualTerm,
+    report: &HintAlignmentReport,
+    path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let (w, h, mut rgba) = render_to_rgba(term);
+    for t in &report.targets {
+        draw_rect_outline(&mut rgba, w, h, t.px_rect, [34, 197, 94, 255], 2);
+    }
+    for p in &report.pills {
+        draw_rect_outline(&mut rgba, w, h, p.px_rect, [6, 182, 212, 255], 2);
+    }
+    for m in &report.matches {
+        let color = if m.ok {
+            [250, 204, 21, 255]
+        } else {
+            [239, 68, 68, 255]
+        };
+        draw_line(
+            &mut rgba,
+            w,
+            h,
+            m.target_rect.x as i32,
+            m.target_rect.y as i32,
+            m.hint_rect.x as i32,
+            m.hint_rect.y as i32,
+            color,
+        );
+    }
+    write_rgba_png(&rgba, w, h, path)
+}
+
+fn draw_rect_outline(canvas: &mut [u8], cw: u32, ch: u32, r: PxRect, color: [u8; 4], t: u32) {
+    fill_rect(canvas, cw, ch, r.x, r.y, r.w, t, color);
+    fill_rect(
+        canvas,
+        cw,
+        ch,
+        r.x,
+        r.bottom().saturating_sub(t),
+        r.w,
+        t,
+        color,
+    );
+    fill_rect(canvas, cw, ch, r.x, r.y, t, r.h, color);
+    fill_rect(
+        canvas,
+        cw,
+        ch,
+        r.right().saturating_sub(t),
+        r.y,
+        t,
+        r.h,
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_line(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 4],
+) {
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+    for i in 0..=steps {
+        let x = x0 + (x1 - x0) * i / steps;
+        let y = y0 + (y1 - y0) * i / steps;
+        if x >= 0 && y >= 0 && (x as u32) < cw && (y as u32) < ch {
+            let idx = ((y as u32 * cw + x as u32) * 4) as usize;
+            canvas[idx..idx + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+fn write_rgba_png(rgba: &[u8], w: u32, h: u32, path: &Path) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 pub fn render_to_rgba(term: &VirtualTerm) -> (u32, u32, Vec<u8>) {
     let w = (term.cols as u32) * (term.cell_w as u32);
@@ -350,5 +535,36 @@ fn ascii_5x7(ch: char) -> [u8; 7] {
         '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
         '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
         _ => [0x00, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_rgba_detects_changed_bbox() {
+        let w = 10u32;
+        let h = 10u32;
+        let prev = vec![10u8; (w * h * 4) as usize];
+        let mut curr = prev.clone();
+        for y in 2..4 {
+            for x in 5..8 {
+                let idx = ((y * w + x) * 4) as usize;
+                curr[idx] = 200;
+            }
+        }
+        let d = diff_rgba(&prev, &curr, w, h, 5);
+        assert_eq!(d.changed_pixels, 6);
+        assert_eq!(d.total_pixels, 100);
+        assert_eq!(
+            d.bbox,
+            Some(PxRect {
+                x: 5,
+                y: 2,
+                w: 3,
+                h: 2
+            })
+        );
     }
 }

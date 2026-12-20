@@ -1,50 +1,89 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread;
+
+use serde_json::Value;
 
 pub struct FixtureServer {
     pub base_url: String,
     stop: Arc<AtomicBool>,
+    beacons: Arc<Mutex<Vec<Value>>>,
 }
 
 impl FixtureServer {
     pub fn start() -> Self {
+        Self::start_with_dir(None)
+    }
+
+    pub fn start_with_dir(root: Option<PathBuf>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture HTTP server");
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let beacons: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let beacons_bg = Arc::clone(&beacons);
 
         thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let root_dir = root.clone();
+                        let beacons_tx = Arc::clone(&beacons_bg);
                         thread::spawn(move || {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream
                                 .set_read_timeout(Some(std::time::Duration::from_millis(500)));
-                            let mut req = [0u8; 2048];
-                            let n = stream.read(&mut req).unwrap_or(0);
-                            if n == 0 {
+                            let req = read_http_request(&mut stream);
+                            if req.is_empty() {
                                 return;
                             }
-                            let req_str = String::from_utf8_lossy(&req[..n]);
-                            let path = req_str
-                                .lines()
-                                .next()
-                                .and_then(|l| l.split_whitespace().nth(1))
-                                .unwrap_or("/");
-                            let body = page_for(path);
+                            let req_str = String::from_utf8_lossy(&req);
+                            let mut parts = req_str.lines().next().unwrap_or("").split_whitespace();
+                            let method = parts.next().unwrap_or("GET");
+                            let raw_path = parts.next().unwrap_or("/");
+                            let path = raw_path.split('?').next().unwrap_or(raw_path);
+
+                            let (status, content_type, body) =
+                                if method == "POST" && path == "/__beacon" {
+                                    if let Some(body_idx) = req_str.find("\r\n\r\n") {
+                                        let body_str = &req_str[body_idx + 4..];
+                                        if let Ok(val) = serde_json::from_str::<Value>(body_str) {
+                                            if let Ok(mut guard) = beacons_tx.lock() {
+                                                guard.push(val);
+                                            }
+                                        }
+                                    }
+                                    ("200 OK", "application/json", b"{\"ok\":true}".to_vec())
+                                } else if let Some(dir) = &root_dir {
+                                    if let Some((ct, bytes)) = serve_static_file(dir, path) {
+                                        ("200 OK", ct, bytes)
+                                    } else {
+                                        (
+                                            "200 OK",
+                                            "text/html; charset=utf-8",
+                                            page_for(path).into_bytes(),
+                                        )
+                                    }
+                                } else {
+                                    (
+                                        "200 OK",
+                                        "text/html; charset=utf-8",
+                                        page_for(path).into_bytes(),
+                                    )
+                                };
+
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
+                                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&body);
                             let _ = stream.flush();
                         });
                     }
@@ -59,8 +98,78 @@ impl FixtureServer {
         Self {
             base_url: format!("http://{addr}"),
             stop,
+            beacons,
         }
     }
+
+    pub fn take_beacons(&self) -> Vec<Value> {
+        let mut guard = self.beacons.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none() {
+                    if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + 4 + content_len);
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if buf.len() >= total {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn serve_static_file(root: &Path, path: &str) -> Option<(&'static str, Vec<u8>)> {
+    let rel = path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    let root_canon = root.canonicalize().ok()?;
+    let candidate = root_canon.join(rel).canonicalize().ok()?;
+    if !candidate.starts_with(&root_canon) || !candidate.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(&candidate).ok()?;
+    let ct = match candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    };
+    Some((ct, bytes))
 }
 
 impl Drop for FixtureServer {

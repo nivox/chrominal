@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/chrominal-harness"]
+
 [package]
 name = "chrominal"
 version = "0.1.0"
@@ -27,6 +30,7 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
+chrominal-harness = { path = "crates/chrominal-harness" }
 oxc_allocator = "0.163.0"
 oxc_parser = "0.163.0"
 oxc_span = "0.163.0"

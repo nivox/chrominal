@@ -1,0 +1,22 @@
+{
+  "name": "smoke_fake",
+  "description": "Fast fake-chrome smoke scenario across 1x-standard and 2x-retina",
+  "url": "https://example.test",
+  "default_profile": "1x-standard",
+  "matrix": [
+    { "profile": "1x-standard" },
+    { "profile": "2x-retina" }
+  ],
+  "steps": [
+    { "op": "wait_image", "timeout_ms": 10000 },
+    { "op": "wait_frame", "timeout_ms": 5000, "after_seq": 0 },
+    { "op": "inspect", "include_spans": false },
+    { "op": "assert_placements", "min": 1, "check_z_contract": true },
+    { "op": "screenshot", "name": "01_initial" },
+    { "op": "resize", "cols": 110, "rows": 32, "cell_w": 8, "cell_h": 16 },
+    { "op": "sleep", "ms": 200 },
+    { "op": "screenshot", "name": "02_resized" },
+    { "op": "text", "text": ":q\r" },
+    { "op": "exit", "timeout_ms": 5000, "expect_success": true }
+  ]
+}

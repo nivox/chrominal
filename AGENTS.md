@@ -26,6 +26,15 @@ compiler, and Rust library sources. Add any additional development dependencies
 to `flake.nix` so the environment remains reproducible. Keep `flake.lock` under
 version control, and update inputs only when needed for the task.
 
+# Interactive testing
+
+When working on a feature or debugging UI behavior, test-drive the real
+`chrominal` executable with `chrominal-harness interactive` (JSONL stdin/stdout
+over a PTY with Kitty graphics emulation, screen inspection, screenshots, and
+optional `--record` to save a replayable regression scenario). See
+`docs/TESTING.md` for the authoritative reference, scenario format, and terminal
+profiles.
+
 # Review
 
 Run `qlty` as part of the review step to check for code smells and complexity regressions:

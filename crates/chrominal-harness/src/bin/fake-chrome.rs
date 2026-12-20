@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::io::FromRawFd;
 
+use base64::Engine;
 use serde_json::{json, Value};
 
 fn main() {
@@ -292,7 +293,7 @@ fn send(writer: &mut File, msg: &Value) {
 
 fn emit_frame(writer: &mut File, sid: &str, seq: i64, w: u32, h: u32) {
     let png_bytes = make_test_png(w, h, seq as u32);
-    let b64 = b64_encode(&png_bytes);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
     send(
         writer,
         &json!({
@@ -339,31 +340,5 @@ fn make_test_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
     let mut writer = enc.write_header().unwrap();
     writer.write_image_data(&rgb).unwrap();
     drop(writer);
-    out
-}
-
-fn b64_encode(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, rem) = input.as_chunks::<3>();
-    for c in chunks {
-        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push(T[(n & 63) as usize] as char);
-    }
-    if rem.len() == 1 {
-        let n = (rem[0] as u32) << 16;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push_str("==");
-    } else if rem.len() == 2 {
-        let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
     out
 }

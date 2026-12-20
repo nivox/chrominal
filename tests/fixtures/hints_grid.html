@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hints Alignment Grid Fixture</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #f8fafc;
+      font-family: sans-serif;
+      overflow: hidden;
+    }
+    .target {
+      position: absolute;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #ffffff;
+      text-decoration: none;
+      font-weight: bold;
+      font-size: 14px;
+      border-radius: 2px;
+      padding: 6px 14px;
+      box-sizing: border-box;
+      min-width: 84px;
+      min-height: 32px;
+    }
+    #t-tl { left: 24px; top: 24px; background: #e11d48; }
+    #t-tr { right: 24px; top: 24px; background: #16a34a; }
+    #t-c  { left: 50%; top: 45%; transform: translate(-50%, -50%); background: #2563eb; }
+    #t-r1 { left: 24px; top: 140px; background: #9333ea; }
+    #t-r2 { left: 132px; top: 140px; background: #ea580c; }
+    #t-b  { left: 24px; bottom: 24px; background: #0891b2; }
+  </style>
+</head>
+<body>
+  <a id="t-tl" class="target" href="#tl">TL</a>
+  <a id="t-tr" class="target" href="#tr">TR</a>
+  <a id="t-c"  class="target" href="#c">CENTER</a>
+  <a id="t-r1" class="target" href="#r1">ROW1</a>
+  <a id="t-r2" class="target" href="#r2">ROW2</a>
+  <a id="t-b"  class="target" href="#b">BOTTOM</a>
+  <script>
+    window.addEventListener('load', function () {
+      var rects = Array.from(document.querySelectorAll('.target')).map(function (el) {
+        var r = el.getBoundingClientRect();
+        return {
+          id: el.id,
+          x: r.x,
+          y: r.y,
+          w: r.width,
+          h: r.height
+        };
+      });
+      fetch('/__beacon', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: 'load',
+          dpr: window.devicePixelRatio,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          scrollX: window.scrollX,
+          scrollY: window.scrollY,
+          targets: rects
+        })
+      }).catch(function () {});
+    });
+  </script>
+</body>
+</html>
