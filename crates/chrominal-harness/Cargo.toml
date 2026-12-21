@@ -2,6 +2,7 @@
 name = "chrominal-harness"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Unified E2E scenario runner and interactive agent driver for chrominal"
 
 [dependencies]

@@ -1,10 +1,14 @@
 [workspace]
 members = [".", "crates/chrominal-harness"]
 
+[workspace.package]
+license = "MIT"
+
 [package]
 name = "chrominal"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "A keyboard-first, Vim-style terminal web browser driven by external Chrome/Chromium via Kitty graphics"
 
 [dependencies]
