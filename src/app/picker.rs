@@ -126,7 +126,16 @@ pub(super) fn handle_picker_key(
             match selected {
                 Some(PickerPayload::Tab(tid)) => {
                     if let Some(idx) = state.tabs.find_by_target(&tid) {
-                        switch_to_tab(state, idx, chrome, term_size, scale, wt, layers, extra_out);
+                        if idx == state.tabs.active_idx {
+                            if let Some(r) = state.suspended_reader.take() {
+                                state.overlay = Overlay::Reader(r);
+                            }
+                        } else {
+                            state.suspended_reader = None;
+                            switch_to_tab(
+                                state, idx, chrome, term_size, scale, wt, layers, extra_out,
+                            );
+                        }
                     }
                 }
                 Some(PickerPayload::Link { idx, .. }) => {
@@ -184,14 +193,17 @@ pub(super) fn handle_picker_key(
                     }
                 }
                 Some(PickerPayload::Cookie { .. }) | Some(PickerPayload::Command(_)) | None => {
+                    let was_live_search = state.live_search_active;
                     state.live_search_active = false;
                     if let Some(mut r) = state.suspended_reader.take() {
-                        if raw_query.is_empty() {
-                            r.clear_search();
-                        } else {
-                            r.search_query = raw_query;
-                            r.current_match_line = None;
-                            state.set_notice("Pattern not found");
+                        if was_live_search {
+                            if raw_query.is_empty() {
+                                r.clear_search();
+                            } else {
+                                r.search_query = raw_query;
+                                r.current_match_line = None;
+                                state.set_notice("Pattern not found");
+                            }
                         }
                         state.overlay = Overlay::Reader(r);
                     } else if let Some(new_tab) = open_new_tab {

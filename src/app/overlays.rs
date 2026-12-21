@@ -3,13 +3,13 @@ use serde_json::{json, Value};
 
 use super::mouse::mouse_to_cell;
 use super::state::{AppState, PendingEditor};
-use super::ui::{emit_osc52, navigate_url, open_url_from_picker, run_window_find};
+use super::ui::{emit_osc52, navigate_url, open_tab_picker, open_url_from_picker, run_window_find};
 use super::viewport::{effective_scale, send_stuck_probe};
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::input::caret::CaretCommand;
 use crate::input::keymap;
-use crate::input::mode::Overlay;
+use crate::input::mode::{Overlay, SelectionMode};
 use crate::term::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
 use crate::term::layers::Layers;
 use crate::term::size::TermSize;
@@ -108,6 +108,7 @@ pub(super) fn handle_reader_key(
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.start_jump(
                     ReaderJumpDest::Caret {
+                        selection: SelectionMode::None,
                         extend_selection: false,
                     },
                     page_h,
@@ -118,6 +119,36 @@ pub(super) fn handle_reader_key(
         (KeyCode::Char('C'), false) => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.enter_caret_at_viewport(page_h);
+            }
+        }
+        (KeyCode::Char('v'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.start_jump(
+                    ReaderJumpDest::Caret {
+                        selection: SelectionMode::Char,
+                        extend_selection: false,
+                    },
+                    page_h,
+                    false,
+                );
+            }
+        }
+        (KeyCode::Char('V'), false) => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                r.start_jump(
+                    ReaderJumpDest::Caret {
+                        selection: SelectionMode::Line,
+                        extend_selection: false,
+                    },
+                    page_h,
+                    false,
+                );
+            }
+        }
+        (KeyCode::Char('T'), false) => {
+            if let Overlay::Reader(r) = std::mem::replace(&mut state.overlay, Overlay::None) {
+                state.suspended_reader = Some(r);
+                open_tab_picker(state);
             }
         }
         (KeyCode::Char('/'), false) => {
@@ -214,20 +245,13 @@ fn handle_reader_jump_key(state: &mut AppState, key: &KeyEvent, chrome: &mut Chr
             state.set_notice(msg);
         }
         ReaderJumpOutcome::ActivatedLink { url, new_tab } => {
-            if new_tab {
-                if let Overlay::Reader(ref mut r) = state.overlay {
-                    r.restore_after_jump(false);
-                }
-                open_url_from_picker(state, chrome, &url, true);
-                state.set_notice(format!("Opened in new tab: {url}"));
-            } else {
-                state.overlay = Overlay::None;
-                open_url_from_picker(state, chrome, &url, false);
-            }
+            state.overlay = Overlay::None;
+            open_url_from_picker(state, chrome, &url, new_tab);
         }
         ReaderJumpOutcome::ActivatedCaret {
             line,
             col,
+            selection,
             extend_selection,
         } => {
             if let Overlay::Reader(ref mut r) = state.overlay {
@@ -237,7 +261,12 @@ fn handle_reader_jump_key(state: &mut AppState, key: &KeyEvent, chrome: &mut Chr
                         .unwrap_or_else(|| ReaderCaret::new(line, col))
                 } else {
                     r.saved_caret = None;
-                    ReaderCaret::new(line, col)
+                    let mut c = ReaderCaret::new(line, col);
+                    if selection.is_active() {
+                        c.anchor = Some((line, col));
+                        c.selection_mode = selection;
+                    }
+                    c
                 };
                 caret.line = line;
                 caret.col = col;
@@ -266,13 +295,16 @@ fn handle_reader_caret_key(
 
     match cmd {
         CaretCommand::None
-        | CaretCommand::SwitchToVisual
+        | CaretCommand::SwitchToPointer
         | CaretCommand::RightClick
         | CaretCommand::InsertClick => {}
         CaretCommand::Exit => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 let clear_only = match r.mode {
-                    ReaderMode::Caret(ref mut c) => c.anchor.take().is_some(),
+                    ReaderMode::Caret(ref mut c) if c.is_selecting() => {
+                        c.clear_selection();
+                        true
+                    }
                     _ => false,
                 };
                 if !clear_only {
@@ -280,18 +312,29 @@ fn handle_reader_caret_key(
                 }
             }
         }
-        CaretCommand::ToggleSelect => {
+        CaretCommand::ToggleVisual => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 if let ReaderMode::Caret(ref mut c) = r.mode {
-                    c.toggle_select();
+                    c.toggle_visual(SelectionMode::Char);
+                }
+            }
+        }
+        CaretCommand::ToggleVisualLine => {
+            if let Overlay::Reader(ref mut r) = state.overlay {
+                if let ReaderMode::Caret(ref mut c) = r.mode {
+                    c.toggle_visual(SelectionMode::Line);
                 }
             }
         }
         CaretCommand::StartJump => {
             if let Overlay::Reader(ref mut r) = state.overlay {
-                let selecting = matches!(r.mode, ReaderMode::Caret(ref c) if c.is_selecting());
+                let (selection, selecting) = match r.mode {
+                    ReaderMode::Caret(ref c) => (c.selection_mode, c.is_selecting()),
+                    _ => (SelectionMode::None, false),
+                };
                 r.start_jump(
                     ReaderJumpDest::Caret {
+                        selection,
                         extend_selection: selecting,
                     },
                     page_h,
@@ -310,13 +353,8 @@ fn handle_reader_caret_key(
                 _ => None,
             };
             if let Some(url) = url {
-                if new_tab {
-                    open_url_from_picker(state, chrome, &url, true);
-                    state.set_notice(format!("Opened in new tab: {url}"));
-                } else {
-                    state.overlay = Overlay::None;
-                    open_url_from_picker(state, chrome, &url, false);
-                }
+                state.overlay = Overlay::None;
+                open_url_from_picker(state, chrome, &url, new_tab);
             }
         }
         CaretCommand::Yank => {
@@ -324,7 +362,7 @@ fn handle_reader_caret_key(
                 Overlay::Reader(ref mut r) => match r.mode {
                     ReaderMode::Caret(ref mut c) => {
                         if let Some(sel) = c.selected_text(&r.wrapped_lines) {
-                            c.anchor = None;
+                            c.clear_selection();
                             Some((sel, "Copied selection"))
                         } else {
                             c.link_at_caret(&r.wrapped_lines, &r.links)

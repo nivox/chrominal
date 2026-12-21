@@ -7,7 +7,7 @@ use crate::cli::ClickBehavior;
 use crate::engine::host::ChromeClient;
 use crate::hints;
 use crate::input::caret::{CaretCommand, CaretDir, CaretUnit};
-use crate::input::mode::Mode;
+use crate::input::mode::{Mode, SelectionMode};
 use crate::term::input::{KeyCode, KeyEvent};
 use crate::term::size::TermSize;
 
@@ -98,7 +98,7 @@ pub(super) fn handle_jump_key(
                 if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
                     let expr = match dest {
                         JumpDest::Link { .. } => hints::link_jump_query_js(&q),
-                        JumpDest::Visual | JumpDest::Caret { .. } => hints::text_jump_query_js(&q),
+                        JumpDest::Pointer | JumpDest::Caret { .. } => hints::text_jump_query_js(&q),
                     };
                     if let Ok(eid) = chrome.send(
                         "Runtime.evaluate",
@@ -232,10 +232,10 @@ pub(super) fn complete_text_jump(
                 click_at(chrome, sid, x, y, "left");
             }
         }
-        JumpDest::Visual => {
-            state.mode = Mode::Visual;
-            state.cursor.anchor = None;
-            state.caret_selecting = false;
+        JumpDest::Pointer => {
+            state.mode = Mode::Pointer;
+            state.cursor.clear_selection();
+            state.caret_selection = SelectionMode::None;
             let (cw, ch) = term_size.cell_px();
             state.cursor.encode_show(
                 cw,
@@ -245,41 +245,90 @@ pub(super) fn complete_text_jump(
                 extra_out,
             );
         }
-        JumpDest::Caret { extend_selection } => {
+        JumpDest::Caret {
+            selection,
+            extend_selection,
+        } => {
             state.mode = Mode::Caret;
-            state.cursor.anchor = None;
+            state.cursor.clear_selection();
             state.caret_keymap.clear();
+            state.caret_selection = selection;
             if extend_selection {
-                extend_caret_to(state, chrome, x, y);
+                extend_caret_to(state, chrome, x, y, selection == SelectionMode::Line);
             } else {
-                state.caret_selecting = false;
-                snap_caret_at(state, chrome, x, y);
+                snap_caret_at(state, chrome, x, y, selection == SelectionMode::Line);
             }
         }
     }
     state.ui_dirty = true;
 }
 
-pub(super) fn extend_caret_to(state: &mut AppState, chrome: &mut ChromeClient, x: i32, y: i32) {
+const JS_EXPAND_VLINE_HELPER: &str = "\
+const expandVLine = (s, anchor, focus) => { \
+    const mk = (p) => { const r = document.createRange(); r.setStart(p.node, p.offset); r.collapse(true); return r; }; \
+    const ra = mk(anchor), rf = mk(focus); \
+    const forward = ra.compareBoundaryPoints(Range.START_TO_START, rf) <= 0; \
+    const first = forward ? anchor : focus; \
+    const second = forward ? focus : anchor; \
+    s.removeAllRanges(); s.addRange(mk(first)); \
+    s.modify('move', 'backward', 'lineboundary'); \
+    const lineStart = { node: s.focusNode, offset: s.focusOffset }; \
+    s.removeAllRanges(); s.addRange(mk(second)); \
+    s.modify('move', 'forward', 'lineboundary'); \
+    const lineEnd = { node: s.focusNode, offset: s.focusOffset }; \
+    if (forward) s.setBaseAndExtent(lineStart.node, lineStart.offset, lineEnd.node, lineEnd.offset); \
+    else s.setBaseAndExtent(lineEnd.node, lineEnd.offset, lineStart.node, lineStart.offset); \
+};";
+
+pub(super) fn extend_caret_to(
+    state: &mut AppState,
+    chrome: &mut ChromeClient,
+    x: i32,
+    y: i32,
+    line_mode: bool,
+) {
     let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
         return;
     };
-    let expr = format!(
-        "(() => {{ \
-            let r = null; \
-            if (document.caretRangeFromPoint) r = document.caretRangeFromPoint({x}, {y}); \
-            else if (document.caretPositionFromPoint) {{ \
-                const p = document.caretPositionFromPoint({x}, {y}); \
-                if (p) {{ r = document.createRange(); r.setStart(p.offsetNode, p.offset); r.collapse(true); }} \
-            }} \
-            const sel = window.getSelection(); \
-            if (!r || !sel) return ''; \
-            if (sel.rangeCount > 0 && sel.extend) sel.extend(r.startContainer, r.startOffset); \
-            else {{ sel.removeAllRanges(); sel.addRange(r); }} \
-            const b = r.getBoundingClientRect(); \
-            return JSON.stringify({{ x: Math.round(b.left || {x}), y: Math.round(b.top || {y}), h: Math.round(b.height || 18) }}); \
-        }})()"
-    );
+    let expr = if line_mode {
+        format!(
+            "(() => {{ \
+                {JS_EXPAND_VLINE_HELPER} \
+                let r = null; \
+                if (document.caretRangeFromPoint) r = document.caretRangeFromPoint({x}, {y}); \
+                else if (document.caretPositionFromPoint) {{ \
+                    const p = document.caretPositionFromPoint({x}, {y}); \
+                    if (p) {{ r = document.createRange(); r.setStart(p.offsetNode, p.offset); r.collapse(true); }} \
+                }} \
+                const sel = window.getSelection(); \
+                if (!r || !sel) return ''; \
+                const focus = {{ node: r.startContainer, offset: r.startOffset }}; \
+                const anchor = window.__chrominal_vline_anchor || (sel.rangeCount > 0 ? {{ node: sel.anchorNode, offset: sel.anchorOffset }} : focus); \
+                window.__chrominal_vline_anchor = anchor; \
+                window.__chrominal_vline_focus = focus; \
+                try {{ expandVLine(sel, anchor, focus); }} catch (_) {{}} \
+                const b = r.getBoundingClientRect(); \
+                return JSON.stringify({{ x: Math.round(b.left || {x}), y: Math.round(b.top || {y}), h: Math.round(b.height || 18) }}); \
+            }})()"
+        )
+    } else {
+        format!(
+            "(() => {{ \
+                let r = null; \
+                if (document.caretRangeFromPoint) r = document.caretRangeFromPoint({x}, {y}); \
+                else if (document.caretPositionFromPoint) {{ \
+                    const p = document.caretPositionFromPoint({x}, {y}); \
+                    if (p) {{ r = document.createRange(); r.setStart(p.offsetNode, p.offset); r.collapse(true); }} \
+                }} \
+                const sel = window.getSelection(); \
+                if (!r || !sel) return ''; \
+                if (sel.rangeCount > 0 && sel.extend) sel.extend(r.startContainer, r.startOffset); \
+                else {{ sel.removeAllRanges(); sel.addRange(r); }} \
+                const b = r.getBoundingClientRect(); \
+                return JSON.stringify({{ x: Math.round(b.left || {x}), y: Math.round(b.top || {y}), h: Math.round(b.height || 18) }}); \
+            }})()"
+        )
+    };
     if let Ok(eid) = chrome.send(
         "Runtime.evaluate",
         json!({ "expression": expr, "returnByValue": true }),
@@ -361,7 +410,7 @@ pub(super) fn handle_hints_key(
     }
 }
 
-pub(super) fn handle_visual_key(
+pub(super) fn handle_pointer_key(
     state: &mut AppState,
     key: &KeyEvent,
     chrome: &mut ChromeClient,
@@ -382,7 +431,11 @@ pub(super) fn handle_visual_key(
     let mut moved = false;
     match (&key.code, key.mods.ctrl) {
         (KeyCode::Esc, _) => {
-            if state.cursor.anchor.take().is_some() {
+            if state.cursor.is_selecting() {
+                state.cursor.clear_selection();
+                if let Some(ref s) = sid {
+                    clear_browser_selection(chrome, s);
+                }
                 return;
             }
             state.cursor.encode_hide(extra_out);
@@ -390,7 +443,7 @@ pub(super) fn handle_visual_key(
             return;
         }
         (KeyCode::Char('f'), false) => {
-            state.jump = Some(JumpSession::new(JumpDest::Visual, Mode::Visual));
+            state.jump = Some(JumpSession::new(JumpDest::Pointer, Mode::Pointer));
             state.mode = Mode::Jump;
             return;
         }
@@ -442,8 +495,24 @@ pub(super) fn handle_visual_key(
             state.cursor.move_by(0, 4, max_x, max_y);
             moved = true;
         }
-        (KeyCode::Enter, _) | (KeyCode::Char(' '), false) => {
-            state.cursor.anchor = None;
+        (KeyCode::Enter, _) => {
+            let new_tab = key.mods.shift || key.mods.ctrl || key.mods.alt;
+            state.cursor.clear_selection();
+            if let Some(ref s) = sid {
+                if new_tab {
+                    open_link_new_tab_at(state, chrome, s, state.cursor.x, state.cursor.y, false);
+                } else {
+                    click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
+                }
+            }
+            if state.after_click == ClickBehavior::Normal {
+                state.cursor.encode_hide(extra_out);
+                state.mode = Mode::Normal;
+                return;
+            }
+        }
+        (KeyCode::Char(' '), false) => {
+            state.cursor.clear_selection();
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
             }
@@ -454,32 +523,21 @@ pub(super) fn handle_visual_key(
             }
         }
         (KeyCode::Char('c'), false) => {
-            state.cursor.anchor = None;
+            state.cursor.clear_selection();
             state.mode = Mode::Caret;
-            state.caret_selecting = false;
+            state.caret_selection = SelectionMode::None;
             state.caret_keymap.clear();
-            snap_caret_at(state, chrome, state.cursor.x, state.cursor.y);
+            snap_caret_at(state, chrome, state.cursor.x, state.cursor.y, false);
             return;
         }
-        (KeyCode::Char('m'), false) => {
-            state.cursor.anchor = None;
-            if let Some(ref s) = sid {
-                click_at(chrome, s, state.cursor.x, state.cursor.y, "middle");
-            }
-            if state.after_click == ClickBehavior::Normal {
-                state.cursor.encode_hide(extra_out);
-                state.mode = Mode::Normal;
-                return;
-            }
-        }
         (KeyCode::Char('R'), false) => {
-            state.cursor.anchor = None;
+            state.cursor.clear_selection();
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "right");
             }
         }
         (KeyCode::Char('i'), false) => {
-            state.cursor.anchor = None;
+            state.cursor.clear_selection();
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
                 if let Ok(eid) = chrome.send(
@@ -492,20 +550,23 @@ pub(super) fn handle_visual_key(
             }
             return;
         }
-        (KeyCode::Char('s'), false) => {
-            if state.cursor.anchor.take().is_none() {
-                let (x, y) = (state.cursor.x, state.cursor.y);
-                state.cursor.anchor = Some((x, y));
-                if let Some(ref s) = sid {
-                    update_visual_selection(chrome, s, x, y, x, y);
-                }
-            }
+        (KeyCode::Char('v'), false) => {
+            toggle_pointer_selection(state, chrome, sid.as_deref(), SelectionMode::Char);
+        }
+        (KeyCode::Char('V'), false) => {
+            toggle_pointer_selection(state, chrome, sid.as_deref(), SelectionMode::Line);
         }
         (KeyCode::Char('y'), false) => {
-            state.cursor.anchor = None;
+            let was_selecting = state.cursor.is_selecting();
+            state.cursor.clear_selection();
             if let Some(ref s) = sid {
+                let clear_js = if was_selecting {
+                    "const s = window.getSelection(); if (s) s.removeAllRanges();"
+                } else {
+                    ""
+                };
                 let expr = format!(
-                    "(() => {{ const sel = String(window.getSelection() || ''); if (sel) return sel; const el = document.elementFromPoint({}, {}); return el ? (el.href || el.innerText || '') : ''; }})()",
+                    "(() => {{ const sel = String(window.getSelection() || ''); {clear_js} if (sel) return sel; const el = document.elementFromPoint({}, {}); return el ? (el.href || el.innerText || '') : ''; }})()",
                     state.cursor.x, state.cursor.y
                 );
                 if let Ok(eid) = chrome.send(
@@ -541,7 +602,15 @@ pub(super) fn handle_visual_key(
             .encode_place(cw, ch, state.row_offset(), eff_scale, extra_out);
         if let Some((ax, ay)) = state.cursor.anchor {
             if let Some(ref s) = sid {
-                update_visual_selection(chrome, s, ax, ay, state.cursor.x, state.cursor.y);
+                update_pointer_selection(
+                    chrome,
+                    s,
+                    ax,
+                    ay,
+                    state.cursor.x,
+                    state.cursor.y,
+                    state.cursor.selection_mode == SelectionMode::Line,
+                );
             }
         } else if state.cursor.should_send_hover() {
             if let Some(ref s) = sid {
@@ -560,14 +629,63 @@ pub(super) fn handle_visual_key(
     }
 }
 
-pub(super) fn update_visual_selection(
+fn toggle_pointer_selection(
+    state: &mut AppState,
+    chrome: &mut ChromeClient,
+    sid: Option<&str>,
+    target: SelectionMode,
+) {
+    if state.cursor.selection_mode == target {
+        state.cursor.clear_selection();
+        if let Some(s) = sid {
+            clear_browser_selection(chrome, s);
+        }
+        return;
+    }
+    let (ax, ay) = state
+        .cursor
+        .anchor
+        .unwrap_or((state.cursor.x, state.cursor.y));
+    state.cursor.anchor = Some((ax, ay));
+    state.cursor.selection_mode = target;
+    if let Some(s) = sid {
+        update_pointer_selection(
+            chrome,
+            s,
+            ax,
+            ay,
+            state.cursor.x,
+            state.cursor.y,
+            target == SelectionMode::Line,
+        );
+    }
+}
+
+pub(super) fn clear_browser_selection(chrome: &mut ChromeClient, sid: &str) {
+    let _ = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": "(() => { const s = window.getSelection(); if (s) s.removeAllRanges(); window.__chrominal_vline_anchor = null; window.__chrominal_vline_focus = null; })()" }),
+        Some(sid),
+    );
+}
+
+pub(super) fn update_pointer_selection(
     chrome: &mut ChromeClient,
     sid: &str,
     ax: i32,
     ay: i32,
     cx: i32,
     cy: i32,
+    line_mode: bool,
 ) {
+    let apply_js = if line_mode {
+        format!(
+            "{JS_EXPAND_VLINE_HELPER} \
+            if (a && b) {{ const s = window.getSelection(); if (s) {{ try {{ expandVLine(s, a, b); }} catch (_) {{ s.setBaseAndExtent(a.node, a.offset, b.node, b.offset); }} }} }}"
+        )
+    } else {
+        "if (a && b) { const s = window.getSelection(); if (s) s.setBaseAndExtent(a.node, a.offset, b.node, b.offset); }".to_string()
+    };
     let expr = format!(
         "(() => {{ \
             const caretAt = (x, y) => {{ \
@@ -576,7 +694,7 @@ pub(super) fn update_visual_selection(
                 return null; \
             }}; \
             const a = caretAt({ax}, {ay}), b = caretAt({cx}, {cy}); \
-            if (a && b) {{ const s = window.getSelection(); if (s) s.setBaseAndExtent(a.node, a.offset, b.node, b.offset); }} \
+            {apply_js} \
         }})()"
     );
     let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
@@ -603,17 +721,13 @@ pub(super) fn handle_caret_key(
 ) {
     state.ui_dirty = true;
     let cmd = state.caret_keymap.handle_key(key);
-    let alter = if state.caret_selecting {
-        "extend"
-    } else {
-        "move"
-    };
 
     match cmd {
         CaretCommand::None => {}
         CaretCommand::Exit => {
-            if state.caret_selecting {
-                state.caret_selecting = false;
+            if state.caret_selection.is_active() {
+                state.caret_selection = SelectionMode::None;
+                collapse_caret_selection(state, chrome);
                 return;
             }
             state.cursor.encode_hide(extra_out);
@@ -622,16 +736,17 @@ pub(super) fn handle_caret_key(
         CaretCommand::StartJump => {
             state.jump = Some(JumpSession::new(
                 JumpDest::Caret {
-                    extend_selection: state.caret_selecting,
+                    selection: state.caret_selection,
+                    extend_selection: state.caret_selection.is_active(),
                 },
                 Mode::Caret,
             ));
             state.mode = Mode::Jump;
         }
-        CaretCommand::SwitchToVisual => {
-            state.caret_selecting = false;
-            state.cursor.anchor = None;
-            state.mode = Mode::Visual;
+        CaretCommand::SwitchToPointer => {
+            state.caret_selection = SelectionMode::None;
+            state.cursor.clear_selection();
+            state.mode = Mode::Pointer;
             let (cw, ch) = term_size.cell_px();
             state.cursor.encode_show(
                 cw,
@@ -641,15 +756,32 @@ pub(super) fn handle_caret_key(
                 extra_out,
             );
         }
-        CaretCommand::ToggleSelect => {
-            state.caret_selecting = !state.caret_selecting;
+        CaretCommand::ToggleVisual => {
+            if state.caret_selection == SelectionMode::Char {
+                state.caret_selection = SelectionMode::None;
+                collapse_caret_selection(state, chrome);
+            } else {
+                state.caret_selection = SelectionMode::Char;
+            }
+        }
+        CaretCommand::ToggleVisualLine => {
+            if state.caret_selection == SelectionMode::Line {
+                state.caret_selection = SelectionMode::None;
+                collapse_caret_selection(state, chrome);
+            } else {
+                state.caret_selection = SelectionMode::Line;
+                enter_caret_vline(state, chrome);
+            }
         }
         CaretCommand::Activate { new_tab } => {
-            state.caret_selecting = false;
+            state.caret_selection = SelectionMode::None;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
-            let button = if new_tab { "middle" } else { "left" };
-            if let Some(sid) = state.tabs.active_session_id() {
-                click_at(chrome, sid, cx, cy, button);
+            if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                if new_tab {
+                    open_link_new_tab_at(state, chrome, &sid, cx, cy, true);
+                } else {
+                    click_at(chrome, &sid, cx, cy, "left");
+                }
             }
             if state.after_click == ClickBehavior::Normal {
                 state.cursor.encode_hide(extra_out);
@@ -657,14 +789,14 @@ pub(super) fn handle_caret_key(
             }
         }
         CaretCommand::RightClick => {
-            state.caret_selecting = false;
+            state.caret_selection = SelectionMode::None;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
             if let Some(sid) = state.tabs.active_session_id() {
                 click_at(chrome, sid, cx, cy, "right");
             }
         }
         CaretCommand::InsertClick => {
-            state.caret_selecting = false;
+            state.caret_selection = SelectionMode::None;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
             if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
                 click_at(chrome, &sid, cx, cy, "left");
@@ -678,12 +810,36 @@ pub(super) fn handle_caret_key(
             }
         }
         CaretCommand::Yank => {
-            state.caret_selecting = false;
+            let was_selecting = state.caret_selection.is_active();
+            state.caret_selection = SelectionMode::None;
             if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                let expr = if was_selecting {
+                    "(() => { \
+                        const s = window.getSelection(); \
+                        const text = String(s || ''); \
+                        if (s && s.focusNode) { \
+                            const r = document.createRange(); \
+                            try { r.setStart(s.focusNode, s.focusOffset); r.collapse(true); s.removeAllRanges(); s.addRange(r); } catch (_) { s.removeAllRanges(); } \
+                        } \
+                        window.__chrominal_vline_anchor = null; \
+                        window.__chrominal_vline_focus = null; \
+                        return text; \
+                    })()"
+                } else {
+                    "(() => { \
+                        const s = window.getSelection(); \
+                        const text = String(s || ''); \
+                        if (text) return text; \
+                        const n = s && s.focusNode; \
+                        const el = n ? (n.nodeType === 1 ? n : n.parentElement) : null; \
+                        const a = el && el.closest ? el.closest('a[href]') : null; \
+                        return a ? a.href : ''; \
+                    })()"
+                };
                 if let Ok(eid) = chrome.send(
                     "Runtime.evaluate",
                     json!({
-                        "expression": "String(window.getSelection() || '')",
+                        "expression": expr,
                         "returnByValue": true,
                     }),
                     Some(&sid),
@@ -704,14 +860,150 @@ pub(super) fn handle_caret_key(
                 CaretUnit::LineBoundary => "lineboundary",
                 CaretUnit::ParagraphBoundary => "paragraphboundary",
             };
-            move_caret(state, chrome, alter, dir_str, unit_str, count);
+            match state.caret_selection {
+                SelectionMode::Line => move_caret_vline(state, chrome, dir_str, unit_str, count),
+                SelectionMode::Char => {
+                    move_caret(state, chrome, "extend", dir_str, unit_str, count);
+                }
+                SelectionMode::None => {
+                    move_caret(state, chrome, "move", dir_str, unit_str, count);
+                }
+            }
         }
     }
 }
 
-pub(super) fn snap_caret_at(state: &mut AppState, chrome: &mut ChromeClient, x: i32, y: i32) {
+fn collapse_caret_selection(state: &mut AppState, chrome: &mut ChromeClient) {
     let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
         return;
+    };
+    let expr = "(() => { \
+        const s = window.getSelection(); \
+        window.__chrominal_vline_anchor = null; \
+        window.__chrominal_vline_focus = null; \
+        if (!s || !s.focusNode) return ''; \
+        const r = document.createRange(); \
+        try { r.setStart(s.focusNode, s.focusOffset); r.collapse(true); s.removeAllRanges(); s.addRange(r); } catch (_) { return ''; } \
+        let b = r.getBoundingClientRect(); \
+        if ((!b || (b.width === 0 && b.height === 0)) && r.getClientRects().length > 0) b = r.getClientRects()[0]; \
+        return b ? JSON.stringify({ x: Math.round(b.left), y: Math.round(b.top), h: Math.round(b.height || 18) }) : ''; \
+    })()";
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+        Some(&sid),
+    ) {
+        state.pending_evals.insert(eid, EvalKind::CaretRect);
+    }
+}
+
+fn enter_caret_vline(state: &mut AppState, chrome: &mut ChromeClient) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    let expr = format!(
+        "(() => {{ \
+            {JS_EXPAND_VLINE_HELPER} \
+            const s = window.getSelection(); \
+            if (!s || s.rangeCount === 0 || !s.focusNode) return ''; \
+            const anchor = {{ node: s.anchorNode, offset: s.anchorOffset }}; \
+            const focus = {{ node: s.focusNode, offset: s.focusOffset }}; \
+            window.__chrominal_vline_anchor = anchor; \
+            window.__chrominal_vline_focus = focus; \
+            try {{ expandVLine(s, anchor, focus); }} catch (_) {{}} \
+            const r = document.createRange(); \
+            try {{ r.setStart(focus.node, focus.offset); r.collapse(true); }} catch (_) {{ return ''; }} \
+            let b = r.getBoundingClientRect(); \
+            if ((!b || (b.width === 0 && b.height === 0)) && r.getClientRects().length > 0) b = r.getClientRects()[0]; \
+            return b ? JSON.stringify({{ x: Math.round(b.left), y: Math.round(b.top), h: Math.round(b.height || 18) }}) : ''; \
+        }})()"
+    );
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+        Some(&sid),
+    ) {
+        state.pending_evals.insert(eid, EvalKind::CaretRect);
+    }
+}
+
+fn move_caret_vline(
+    state: &mut AppState,
+    chrome: &mut ChromeClient,
+    direction: &str,
+    granularity: &str,
+    count: u32,
+) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    let expr = format!(
+        "(() => {{ \
+            {JS_EXPAND_VLINE_HELPER} \
+            const s = window.getSelection(); \
+            if (!s || s.rangeCount === 0) return ''; \
+            const anchor = window.__chrominal_vline_anchor || {{ node: s.anchorNode, offset: s.anchorOffset }}; \
+            const focus = window.__chrominal_vline_focus || {{ node: s.focusNode, offset: s.focusOffset }}; \
+            const fr = document.createRange(); \
+            try {{ fr.setStart(focus.node, focus.offset); fr.collapse(true); }} catch (_) {{ return ''; }} \
+            s.removeAllRanges(); s.addRange(fr); \
+            for (let i = 0; i < {count}; i++) s.modify('move', '{direction}', '{granularity}'); \
+            const newFocus = {{ node: s.focusNode, offset: s.focusOffset }}; \
+            window.__chrominal_vline_anchor = anchor; \
+            window.__chrominal_vline_focus = newFocus; \
+            try {{ expandVLine(s, anchor, newFocus); }} catch (_) {{}} \
+            const focusRect = () => {{ \
+                if (!newFocus.node) return null; \
+                const r = document.createRange(); \
+                try {{ r.setStart(newFocus.node, newFocus.offset); r.collapse(true); }} catch (_) {{ return null; }} \
+                let b = r.getBoundingClientRect(); \
+                if ((!b || (b.width === 0 && b.height === 0)) && r.getClientRects().length > 0) b = r.getClientRects()[0]; \
+                if (!b || (b.width === 0 && b.height === 0)) {{ \
+                    const p = newFocus.node.nodeType === 1 ? newFocus.node : newFocus.node.parentElement; \
+                    if (p) b = p.getBoundingClientRect(); \
+                }} \
+                return b; \
+            }}; \
+            let b = focusRect(); \
+            if (b && (b.top < 0 || b.bottom > window.innerHeight)) {{ \
+                const p = newFocus.node && (newFocus.node.nodeType === 1 ? newFocus.node : newFocus.node.parentElement); \
+                if (p && p.scrollIntoView) p.scrollIntoView({{ block: 'nearest' }}); \
+                b = focusRect(); \
+            }} \
+            return b ? JSON.stringify({{ x: Math.round(b.left), y: Math.round(b.top), h: Math.round(b.height || 18) }}) : ''; \
+        }})()"
+    );
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+        Some(&sid),
+    ) {
+        state.pending_evals.insert(eid, EvalKind::CaretRect);
+    }
+}
+
+pub(super) fn snap_caret_at(
+    state: &mut AppState,
+    chrome: &mut ChromeClient,
+    x: i32,
+    y: i32,
+    line_mode: bool,
+) {
+    let Some(sid) = state.tabs.active_session_id().map(str::to_string) else {
+        return;
+    };
+    let vline_js = if line_mode {
+        format!(
+            "{JS_EXPAND_VLINE_HELPER} \
+            if (s && s.focusNode) {{ \
+                const pt = {{ node: s.focusNode, offset: s.focusOffset }}; \
+                window.__chrominal_vline_anchor = pt; \
+                window.__chrominal_vline_focus = pt; \
+                try {{ expandVLine(s, pt, pt); }} catch (_) {{}} \
+            }}"
+        )
+    } else {
+        "window.__chrominal_vline_anchor = null; window.__chrominal_vline_focus = null;".to_string()
     };
     let expr = format!(
         "(() => {{ \
@@ -754,9 +1046,10 @@ pub(super) fn snap_caret_at(state: &mut AppState, chrome: &mut ChromeClient, x: 
                 }} \
             }} \
             if (!r) return ''; \
+            const b = rectOf(r); \
             const s = window.getSelection(); \
             if (s) {{ s.removeAllRanges(); s.addRange(r); }} \
-            const b = rectOf(r); \
+            {vline_js} \
             return b ? JSON.stringify(b) : ''; \
         }})()"
     );
@@ -812,6 +1105,51 @@ pub(super) fn move_caret(
         Some(&sid),
     ) {
         state.pending_evals.insert(eid, EvalKind::CaretRect);
+    }
+}
+
+fn open_link_new_tab_at(
+    state: &mut AppState,
+    chrome: &mut ChromeClient,
+    sid: &str,
+    x: i32,
+    y: i32,
+    prefer_caret: bool,
+) {
+    let expr = if prefer_caret {
+        format!(
+            "(() => {{ \
+                const s = window.getSelection(); \
+                const n = s && s.focusNode; \
+                const f = n ? (n.nodeType === 1 ? n : n.parentElement) : null; \
+                let a = f && f.closest ? f.closest('a[href]') : null; \
+                if (!a) {{ \
+                    const el = document.elementFromPoint({x}, {y}); \
+                    a = el && el.closest ? el.closest('a[href]') : null; \
+                }} \
+                return a ? a.href : ''; \
+            }})()"
+        )
+    } else {
+        format!(
+            "(() => {{ \
+                const el = document.elementFromPoint({x}, {y}); \
+                const a = el && el.closest ? el.closest('a[href]') : null; \
+                return a ? a.href : ''; \
+            }})()"
+        )
+    };
+    if let Ok(eid) = chrome.send(
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+        Some(sid),
+    ) {
+        state.pending_evals.insert(
+            eid,
+            EvalKind::OpenLinkNewTab {
+                fallback_pos: (x, y),
+            },
+        );
     }
 }
 

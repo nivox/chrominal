@@ -767,13 +767,14 @@ mod tests {
     #[test]
     fn reader_caret_select_and_yank_joins_soft_wraps() {
         use crate::input::caret::{CaretDir, CaretUnit};
+        use crate::input::mode::SelectionMode;
 
         let md = "One two three four five six seven.\n\nSecond paragraph.\n";
         let mut r = ReaderState::new(mk_article(md));
         r.ensure_wrapped(20);
         assert!(r.wrapped_lines.len() >= 3);
         let mut c = ReaderCaret::new(0, 0);
-        c.toggle_select();
+        c.toggle_visual(SelectionMode::Char);
         c.move_caret(&r.wrapped_lines, CaretDir::Forward, CaretUnit::Line, 1);
         c.move_caret(&r.wrapped_lines, CaretDir::Forward, CaretUnit::Word, 1);
         let sel = c.selected_text(&r.wrapped_lines).unwrap();
@@ -781,6 +782,19 @@ mod tests {
             !sel.contains('\n'),
             "soft wrap should join with space: {sel:?}"
         );
+
+        // V-LINE selects full lines regardless of cursor column.
+        let mut c2 = ReaderCaret::new(0, 4);
+        c2.toggle_visual(SelectionMode::Line);
+        assert_eq!(
+            c2.selected_text(&r.wrapped_lines).unwrap(),
+            r.wrapped_lines[0].text
+        );
+        // Switching V-LINE -> VISUAL preserves selection; pressing v again clears it.
+        c2.toggle_visual(SelectionMode::Char);
+        assert_eq!(c2.selection_mode, SelectionMode::Char);
+        c2.toggle_visual(SelectionMode::Char);
+        assert!(!c2.is_selecting());
     }
 
     #[test]

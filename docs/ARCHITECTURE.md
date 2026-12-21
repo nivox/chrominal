@@ -133,15 +133,15 @@ Before launching Chrome:
 4. Send a `DECRQM` query (`CSI ? 1016 $ p`) to confirm SGR pixel-mouse support, plus terminal identity (`XTVERSION` / `TERM_PROGRAM`) to detect known quirks (e.g., WezTerm's overlapping-placement bug → force whole-frame mode).
 
 ### Terminal Modes, Sizing & Input
-* Raw `termios`, alternate screen, synchronized updates (`CSI ? 2026 h/l`), focus reporting (`1004`), bracketed paste (`2004`), SGR mouse (`1000;1003;1006`, plus pixel-mouse `1016` when confirmed by `DECRQM`). Mouse movement, clicks (with multi-click `clickCount` 1–3 tracking for double/triple-click), drags (with `buttons`/`modifiers`), and wheel events are mapped to CSS pixels (accounting for top bar offset, `scale`, and `zoom_pct`) and forwarded in Normal, Browser, and Insert modes (interactive with the context menu overlay when open; ignored over other overlays and in Visual/Caret/Hints). The last mouse CSS position seeds Visual (`v`) and Caret (`c`) entry. Keyboard scrolls (`j`/`k`/`h`/`l`/`d`/`u`) coalesce per batch into a single compositor-level `mouseWheel` event.
-* **Kitty keyboard protocol (level 1, `CSI > 1 u`):** Disambiguates `Esc`, `Shift+Esc`, `Ctrl+I` vs `Tab`, and `Cmd` on macOS. In legacy terminals without Kitty keyboard support, a ~15–25 ms timeout disambiguates a lone `Esc` from an escape sequence prefix.
+* Raw `termios`, alternate screen, synchronized updates (`CSI ? 2026 h/l`), focus reporting (`1004`), bracketed paste (`2004`), SGR mouse (`1000;1003;1006`, plus pixel-mouse `1016` when confirmed by `DECRQM`). Mouse movement, clicks (with multi-click `clickCount` 1–3 tracking for double/triple-click), drags (with `buttons`/`modifiers`), and wheel events are mapped to CSS pixels (accounting for top bar offset, `scale`, and `zoom_pct`) and forwarded in Normal, Browser, and Insert modes (interactive with the context menu overlay when open; ignored over other overlays and in Pointer/Caret/Hints/Jump). The last mouse CSS position seeds direct Pointer (`M`) and Caret (`C`) entry. Keyboard scrolls (`j`/`k`/`h`/`l`/`d`/`u`) coalesce per batch into a single compositor-level `mouseWheel` event.
+* **Kitty keyboard protocol (level 1, `CSI > 1 u`) & xterm `modifyOtherKeys` (`CSI > 4 ; 1 m`):** Disambiguates `Esc`, `Shift+Esc`, `Shift+Enter`, `Ctrl+I` vs `Tab`, and `Cmd` on macOS across both Kitty-protocol and legacy xterm/WezTerm terminals. In terminals without either extension, a ~15–25 ms timeout disambiguates a lone `Esc` from an escape sequence prefix.
 * **Size & DPR:** Reads `TIOCGWINSZ` (falling back to `CSI 16 t` for cell pixel dimensions), refreshed via `SIGWINCH` and a 100 ms poll for late pane-layout updates. When `--scale` is omitted, CSS layout scale is inferred purely from terminal cell pixel dimensions (`2.0` when `cell_h >= 26 || cell_w >= 14`, else `1.0`) and updated on resize so remote clients and mixed-DPI monitors work automatically. CSS layout scale and Chrome render DPR (`--render-scale`) are decoupled: zoom divides the CSS viewport by `scale * (zoom_pct / 100)` while `deviceScaleFactor` uses the active render DPR (scaled by zoom), with Kitty/terminal `target_cells` upscaling when render DPR is below layout scale.
 
 ### Z-Index Layering Contract
 ```text
   Top    │ Terminal text layer (ratatui bars, prompts, Telescope borders/list, hint pills)
   ───────┼────────────────────────────────────────────────────────────────────────────────
-  z = -1 │ Above cell backgrounds, below text: Visual/Caret sprite & Telescope preview
+  z = -1 │ Above cell backgrounds, below text: Pointer/Caret sprite & Telescope preview
   ───────┼────────────────────────────────────────────────────────────────────────────────
   z < -2³⁰│ Below text AND cell backgrounds (base -2_000_000_000): Page base & delta strips
 ```
@@ -195,7 +195,7 @@ src/
 │   ├── viewport.rs    # Zoom, resize, screencast start/stop, frame rendering
 │   ├── ui.rs          # Bar/overlay rendering, pickers, active-input JS helpers
 │   ├── cdp.rs         # CDP response & event dispatch (CdpCtx + typed serde structs)
-│   ├── modes.rs       # Hints, Jump, Visual, Caret mode handlers
+│   ├── modes.rs       # Hints, Jump, Pointer, Caret/Visual mode handlers
 │   ├── picker.rs      # Picker key handling & cookies command
 │   ├── overlays.rs    # Reader, Prompt, ContextMenu, Dialog handlers
 │   ├── commands.rs    # Command picker, Markdown preview adapter, unified execute_command
@@ -218,7 +218,7 @@ src/
 │   ├── tty.rs         # Raw termios, alternate screen, modes, writer thread
 │   ├── input.rs       # Incremental VT/Kitty-keyboard/SGR-mouse/APC parser
 │   ├── size.rs        # TIOCGWINSZ, CSI 16 t, resize polling
-│   ├── cursor.rs      # Visual/Caret RGBA cursor sprite (z = -1)
+│   ├── cursor.rs      # Pointer/Caret RGBA cursor sprite (z = -1)
 │   ├── graphics/      # Kitty probe, shmem/temp/flate2(zlib-rs) transfer, encode/decode
 │   └── layers/        # Scroll-shift detection, diff rects, z-stacked patches, budget
 ├── input/

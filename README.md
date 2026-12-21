@@ -41,8 +41,8 @@
 * **Modal, Vim-native workflow:** The bottom bar always shows the active mode badge:
   * `NORMAL` — Scrolling with repeat counts, history navigation, tab management, URL/search navigation, bookmarks, cookies, and zoom controls.
   * `HINTS` — Incremental word-start **Link Jump** narrows clickable elements as you type and assigns conflict-free 1-char labels; **Semantic Hints** cover all clickable targets with prefix-free Vimium-style labels rendered locally with zero Chrome round-trip.
-  * `VISUAL` — Zero-latency pixel cursor (via word-start jump or at the mouse pointer) drawn as a Kitty sprite at `z = -1` (~60 bytes per move over SSH), with hover feedback, element snapping, visual selection, and left/middle/right-click actions.
-  * `CARET` — Vim-style text navigation by character, word, line, and paragraph, with selection extension and OSC 52 yanking.
+  * `POINTER` — Zero-latency pixel pointer (via word-start jump `m` or direct `M`) drawn as a Kitty sprite at `z = -1` (~60 bytes per move over SSH), with hover feedback, element snapping, `v`/`V` visual selection, and click actions.
+  * `CARET` / `VISUAL` / `V-LINE` — Vim-style text navigation (`c`/`C`) by character, word, line, and paragraph, with character-wise (`v`) and line-wise (`V`) visual selection and OSC 52 yanking.
   * `INSERT` — Automatically entered when focusing `<input>`, `<textarea>`, or `contenteditable` fields, with support for editing the active field in `$VISUAL`/`$EDITOR`. Returning to `NORMAL` blurs the field.
   * `BROWSER` — Passthrough mode forwards every key straight to Chrome for keyboard-heavy web apps (Gmail, GitHub, Figma, Jira).
 * **Telescope-style fuzzy pickers:** One reusable two-pane picker widget powers:
@@ -99,7 +99,7 @@ chrominal rust ratatui
 | `--format <auto\|png\|jpeg>` | `CHROMINAL_FORMAT` | `auto` | Screencast image format |
 | `--quality <1-100>` | `CHROMINAL_QUALITY` | `85` | JPEG screencast quality |
 | `--max-fps <1-60>` | `CHROMINAL_MAX_FPS` | `30` | Maximum screencast frame rate |
-| `--after-click <normal\|stay>` | `CHROMINAL_AFTER_CLICK` | `normal` | Mode after clicking in Visual/Caret mode |
+| `--after-click <normal\|stay>` | `CHROMINAL_AFTER_CLICK` | `normal` | Mode after clicking in Pointer/Caret mode |
 | `--no-autoplay` | — | Off | Require user gesture before media autoplay |
 | `--no-top-bar` | — | Off | Start with the 1-row top bar hidden |
 | `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable layers) |

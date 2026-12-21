@@ -95,9 +95,9 @@ impl RawTty {
         // Alt screen, hide cursor, focus 1004, SGR mouse 1000 + motion 1003 + 1006
         // (+ pixel 1016 when supported), bracketed paste 2004, Kitty keyboard protocol level 1.
         let seq: &[u8] = if pixel_mouse {
-            b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000;1003;1006;1016h\x1b[?2004h\x1b[>1u\x1b[2J\x1b[H"
+            b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000;1003;1006;1016h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[2J\x1b[H"
         } else {
-            b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000;1003;1006h\x1b[?2004h\x1b[>1u\x1b[2J\x1b[H"
+            b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000;1003;1006h\x1b[?2004h\x1b[>4;1m\x1b[>1u\x1b[2J\x1b[H"
         };
         out.write_all(seq)?;
         out.flush()?;
@@ -109,7 +109,7 @@ impl RawTty {
         if self.in_alt_screen {
             let mut out = io::stdout().lock();
             let _ = out.write_all(
-                b"\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[<u\x1b[?2004l\x1b[?1000;1003;1006;1016l\x1b[?1004l\x1b[?25h\x1b[?1049l",
+                b"\x1b_Ga=d,d=A,q=2;\x1b\\\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?1000;1003;1006;1016l\x1b[?1004l\x1b[?25h\x1b[?1049l",
             );
             let _ = out.flush();
             self.in_alt_screen = false;

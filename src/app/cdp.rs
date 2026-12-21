@@ -3,7 +3,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::modes::{apply_jump_recompute, click_at, update_visual_selection};
+use super::modes::{apply_jump_recompute, click_at, update_pointer_selection};
 use super::overlays::open_context_menu;
 use super::picker::handle_cookies_response;
 use super::state::{AppState, EvalKind, PendingEditor};
@@ -16,7 +16,7 @@ use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::hints::{self, GridMetrics, HintSession};
 use crate::input::commands::{AppContext, CommandId};
-use crate::input::mode::{Mode, Overlay, PickerPayload};
+use crate::input::mode::{Mode, Overlay, PickerPayload, SelectionMode};
 use crate::profile;
 use crate::term::layers::Layers;
 use crate::term::size::TermSize;
@@ -336,6 +336,17 @@ fn handle_eval_result(ctx: &mut CdpCtx<'_>, id: u64, kind: EvalKind, msg: &Value
                 ctx.state.set_notice("Copied");
             }
         }
+        EvalKind::OpenLinkNewTab {
+            fallback_pos: (x, y),
+        } => {
+            if !val_str.is_empty() {
+                let _ = ctx
+                    .chrome
+                    .send("Target.createTarget", json!({ "url": val_str }), None);
+            } else if let Some(sid) = ctx.state.tabs.active_session_id() {
+                click_at(ctx.chrome, sid, x, y, "middle");
+            }
+        }
         EvalKind::StuckProbe => {
             if ctx.state.stuck_probe.as_ref().map(|p| p.eval_id) == Some(id) {
                 ctx.state.stuck_probe = None;
@@ -365,9 +376,9 @@ fn handle_focus_input_eval(ctx: &mut CdpCtx<'_>, val_str: &str) {
 
 fn handle_check_insert_eval(ctx: &mut CdpCtx<'_>, val_str: &str) {
     if val_str == "1" {
-        if matches!(ctx.state.mode, Mode::Visual | Mode::Caret) {
+        if matches!(ctx.state.mode, Mode::Pointer | Mode::Caret) {
             ctx.state.cursor.encode_hide(ctx.extra_out);
-            ctx.state.caret_selecting = false;
+            ctx.state.caret_selection = SelectionMode::None;
         }
         ctx.state.mode = Mode::Insert;
         ctx.state.ui_dirty = true;
@@ -557,13 +568,14 @@ fn handle_snap_cursor(ctx: &mut CdpCtx<'_>, val_str: &str) {
     );
     if let Some((ax, ay)) = ctx.state.cursor.anchor {
         if let Some(sid) = ctx.state.tabs.active_session_id() {
-            update_visual_selection(
+            update_pointer_selection(
                 ctx.chrome,
                 sid,
                 ax,
                 ay,
                 ctx.state.cursor.x,
                 ctx.state.cursor.y,
+                ctx.state.cursor.selection_mode == SelectionMode::Line,
             );
         }
     }
@@ -645,6 +657,8 @@ fn handle_target_created(ctx: &mut CdpCtx<'_>, msg: &Value) -> Result<(), String
     }
     ctx.chrome.flush_and_clear_acks();
     let tid = info.target_id.clone();
+    ctx.state.reader_overlay_active = false;
+    ctx.state.last_reader_article = None;
     ctx.state
         .tabs
         .add_tab(info.target_id, info.url, info.title, info.opener_id, true);
@@ -908,10 +922,10 @@ fn handle_binding_called(ctx: &mut CdpCtx<'_>, msg_sid: Option<&str>, msg: &Valu
         }
         "__chrominal_focus" if ctx.state.mode != Mode::Browser => {
             let editable = params.payload == "1";
-            if editable && matches!(ctx.state.mode, Mode::Normal | Mode::Visual | Mode::Caret) {
-                if matches!(ctx.state.mode, Mode::Visual | Mode::Caret) {
+            if editable && matches!(ctx.state.mode, Mode::Normal | Mode::Pointer | Mode::Caret) {
+                if matches!(ctx.state.mode, Mode::Pointer | Mode::Caret) {
                     ctx.state.cursor.encode_hide(ctx.extra_out);
-                    ctx.state.caret_selecting = false;
+                    ctx.state.caret_selection = SelectionMode::None;
                 }
                 ctx.state.mode = Mode::Insert;
                 ctx.state.ui_dirty = true;

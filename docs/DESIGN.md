@@ -9,7 +9,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 * **Keyboard-first, Vim-native:** Every common browsing action — scrolling, clicking links, hovering/selecting with a cursor, searching, switching tabs — works cleanly without touching a mouse.
 * **Single-tab visual focus:** Maximize viewport area. No horizontal tab strip; switch tabs through a fast Telescope-style fuzzy picker.
 * **Modal clarity:** The current mode is always visible in the bottom bar with a distinct color badge, and `Esc` behaves predictably.
-* **Zero-latency local feedback:** Hint filtering, Visual cursor movement, and tab-picker navigation update locally in the terminal without waiting on Chrome round-trips.
+* **Zero-latency local feedback:** Hint filtering, Pointer cursor movement, and tab-picker navigation update locally in the terminal without waiting on Chrome round-trips.
 
 ---
 
@@ -22,7 +22,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 │                                                                            │
 │                                                                            │
 │                         Web Page Viewport                                  │  ← Kitty graphics (z < -2³⁰)
-│                       (full-bleed pixels)                                  │     Visual cursor at z = -1
+│                       (full-bleed pixels)                                  │     Pointer/Caret sprite at z = -1
 │                                                                            │     Hint pills & modals as text
 │                                                                            │
 ├────────────────────────────────────────────────────────────────────────────┤
@@ -32,9 +32,9 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 * **Top bar (optional, 1 row):** Sanitized page title & URL (truncated cleanly with Unicode width awareness), loading spinner while navigating, zoom percentage (shown when ≠ 100%), and tab counter `[current/total]`. Hidden with `--no-top-bar` or `:topbar`.
 * **Bottom bar (always visible, 1 row):**
-  * Left: Color-coded mode badge (`NORMAL` blue, `VISUAL` magenta, `CARET` cyan, `HINTS` yellow, `INSERT` green, `BROWSER` red).
+  * Left: Color-coded mode badge (`NORMAL` blue, `POINTER` indigo, `CARET` cyan, `VISUAL` / `V-LINE` magenta, `HINTS` yellow, `JUMP` orange, `INSERT` green, `BROWSER` red).
   * Middle: Pending key sequence/count (e.g. `5j`, `g`), or active inline prompt (`?`).
-  * Right: Contextual info — scroll percentage, Visual/Caret `(x, y)` coordinates (with `SELECT` when selecting), or transient status notices (`Copied`, `Passkey blocked`, `File chooser blocked`).
+  * Right: Contextual info — scroll percentage, Pointer/Caret `(x, y)` coordinates, or transient status notices (`Copied`, `Passkey blocked`, `File chooser blocked`).
 
 ---
 
@@ -44,12 +44,12 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
                        ┌──────────────────────────┐
            ┌──────────►│          NORMAL          │◄──────────┐
            │           └─┬──────┬──────┬───────┬──┘           │
-           │ Esc         │v     │f/F   │i or   │b             │ Esc
+           │ Esc         │m/c/v │f/F   │i or   │b             │ Esc
            │             ▼      ▼      │focus  ▼              │ (or Ctrl-])
       ┌────┴─────┐  ┌────────┐ ┌─────┐ │  ┌─────────┐         │
-      │  INSERT  │◄─┤ VISUAL │ │HINTS│ │  │ BROWSER │─────────┘
-      └──────────┘  └────────┘ └─────┘ │  └─────────┘
-           ▲          (Esc→Normal)     │  (all keys to Chrome)
+      │  INSERT  │◄─┤POINTER/│ │HINTS│ │  │ BROWSER │─────────┘
+      └──────────┘  │ CARET  │ └─────┘ │  └─────────┘
+           ▲        └────────┘         │  (all keys to Chrome)
            └───────────────────────────┘
                      (Esc→Normal + blur)
 
@@ -86,8 +86,9 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `gO` | Open Telescope **Outline Picker** (headings `h1`–`h4` and ARIA landmarks) |
 | `]h` / `[h` | Jump to next / previous heading (`h1`–`h4`) |
 | `gr` / `gR` | Open native `ratatui` **Text Reader** (`gr`) / toggle **Reader Mode** in-page HTML overlay (`gR`; `Tab` switches views with synchronized viewport, `Ctrl-G` opens in `$EDITOR`) |
-| `v` / `V` | Enter **Visual** (cursor) mode via incremental word-start **Jump** (`v`) or directly at mouse pointer (`V`) |
+| `m` / `M` | Enter **Pointer** (mouse cursor) mode via incremental word-start **Jump** (`m`) or directly at last mouse position (`M`) |
 | `c` / `C` | Enter **Caret** (text) mode via incremental word-start **Jump** (`c`) or directly at active selection/mouse (`C`) |
+| `v` / `V` | Jump via incremental word-start **Jump** and immediately start character-wise **Visual** (`v`) or line-wise **V-Line** (`V`) selection |
 | `i` | Enter **Insert** mode (only when an editable input is focused; use `gi` to focus an input, or `b` for Browser mode) |
 | `b` | Enter **Browser** (passthrough) mode |
 | `T` | Open Telescope-style **Tab Switcher** |
@@ -100,37 +101,39 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `+` / `-` / `0` | Zoom in / out / reset |
 | `:` | Open context-aware **Command Picker** with Markdown preview of description, bound shortcuts, and arguments (`Tab` completes command name; `Enter` runs with optional arguments, e.g. `:reader [text\|html]`, `:cookies [clear [domain\|.]]`, `:q`, `:open`, `:tabnew`, `:reload [hard]`, `:bm`, `:chrome`, `:topbar`, `:help`) |
 
-### Visual (Cursor) Mode
+### Pointer (Mouse Cursor) Mode
 | Keys | Action |
 | :--- | :--- |
-| `h` / `j` / `k` / `l` | Move cursor by 1 terminal cell (supports counts) |
+| `h` / `j` / `k` / `l` | Move pointer by 1 terminal cell |
 | `H` / `J` / `K` / `L` | Coarse jump (5 cells) |
 | `Ctrl-h` / `j` / `k` / `l` | Fine pixel step (4 px) for small targets |
-| `Enter` / `Space` | Left-click at cursor |
-| `m` | Middle-click at cursor (open in new tab) |
-| `R` | Right-click at cursor |
-| `c` | Switch to **Caret** mode at the current cursor position |
-| `s` | Start/toggle visual selection at cursor marker (moving cursor selects from marker to cursor) |
-| `y` | Copy active selection (or yank link/text under cursor if none) |
-| `i` | Left-click at cursor and enter **Insert** mode |
-| `e` / `Tab` | Snap cursor to nearest clickable element |
-| `Esc` | Exit visual selection keeping the selection (or hide cursor and return to **Normal** mode) |
+| `Enter` / `Space` | Left-click at pointer (returns to Normal by default; see `--after-click`) |
+| `Shift-Enter` | Open link at pointer in a new tab and switch to it (falls back to middle-click for non-links) |
+| `R` | Right-click at pointer |
+| `c` | Switch to **Caret** mode at the current pointer position |
+| `f` | Incremental word-start **Jump** to reposition the pointer |
+| `v` / `V` | Toggle or switch between character-wise (`POINTER · VISUAL`) and line-wise (`POINTER · V-LINE`) selection from anchor to pointer |
+| `y` | Copy active selection (or yank link/text under pointer if none), clearing selection and staying in **Pointer** mode |
+| `i` | Left-click at pointer and enter **Insert** mode |
+| `e` / `Tab` | Snap pointer to nearest clickable element |
+| `Esc` | Clear active selection and return to **Pointer** mode (or hide pointer and return to **Normal** mode) |
 
-### Caret (Text) Mode
+### Caret / Visual / V-Line (Text) Mode
 | Keys | Action |
 | :--- | :--- |
 | `h` / `j` / `k` / `l` | Move caret by character / line (supports counts, e.g. `5j`) |
 | `w` / `b` | Move caret forward / backward by word (supports counts) |
 | `^` / `0` / `$` | Move caret to start / end of visual line |
 | `{` / `}` | Move caret to start / end of paragraph (supports counts) |
-| `s` | Toggle text selection (motions extend selection instead of moving) |
+| `v` / `V` | Toggle or switch between character-wise (**VISUAL**) and line-wise (**V-LINE**) selection (pressing the active mode's key again clears selection back to **CARET**) |
+| `f` | Incremental word-start **Jump** (moves caret, or extends selection in **VISUAL** / **V-LINE**) |
 | `Enter` / `Space` | Left-click at caret (returns to Normal by default; see `--after-click`) |
-| `m` | Middle-click at caret (open link in new tab) |
+| `Shift-Enter` | Open link at caret in a new tab and switch to it (falls back to middle-click for non-links) |
 | `R` | Right-click at caret |
 | `i` | Left-click at caret and enter **Insert** mode |
-| `y` | Copy active selection via OSC 52 |
-| `v` | Switch to **Visual** mode at the current caret position |
-| `Esc` | Exit selection keeping the selection (or hide caret and return to **Normal** mode) |
+| `y` | Copy active selection via OSC 52, clear selection, and return to **Caret** mode (or copy link URL under caret if not selecting) |
+| `m` | Switch to **Pointer** mode at the current caret position |
+| `Esc` | Clear active selection and return to **Caret** mode (or hide caret and return to **Normal** mode) |
 
 ### Hints Mode
 | Keys | Action |
@@ -140,9 +143,9 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 | `Esc` | Cancel hints and return to **Normal** mode |
 
 ### Insert & Browser Modes
-* **Insert:** Activated automatically whenever an editable input field is focused (`gi`, clicking an input in Visual/Caret/Normal mode, or `i` when an input is already focused). All text and editing keys go to Chrome; `Ctrl-G` opens the focused input's current text in `$VISUAL`/`$EDITOR` and replaces the field's content on exit; `Esc` blurs the focused element and returns to `Normal`. Bracketed paste forwards via `Input.insertText`.
+* **Insert:** Activated automatically whenever an editable input field is focused (`gi`, clicking an input in Pointer/Caret/Normal mode, or `i` when an input is already focused). All text and editing keys go to Chrome; `Ctrl-G` opens the focused input's current text in `$VISUAL`/`$EDITOR` and replaces the field's content on exit; `Esc` blurs the focused element and returns to `Normal`. Bracketed paste forwards via `Input.insertText`.
 * **Browser:** Entered with `b`; keys go straight to Chrome; `Esc` (or `Ctrl-]`) returns to `Normal`.
-* **Mouse:** Pointer movement, clicks (including double/triple-click tracking), drags, and wheel scrolling are forwarded to Chrome in `Normal`, `Browser`, and `Insert` modes (ignored over modals and in `Visual`/`Hints`). Unhandled right-clicks open a mouse- and keyboard-navigable TUI context menu (links, images, selection, navigation) without interfering with web apps that provide their own `contextmenu` handler.
+* **Mouse:** Pointer movement, clicks (including double/triple-click tracking), drags, and wheel scrolling are forwarded to Chrome in `Normal`, `Browser`, and `Insert` modes (ignored over modals and in `Pointer`/`Caret`/`Hints`/`Jump`). Unhandled right-clicks open a mouse- and keyboard-navigable TUI context menu (links, images, selection, navigation) without interfering with web apps that provide their own `contextmenu` handler.
 
 ### Inline Prompt (`?`)
 * Standard single-line editing (`Left`/`Right`, `Home`/`End`, `Ctrl-a`/`Ctrl-e`, `Ctrl-w`, `Ctrl-u`, `Backspace`, `Delete`, bracketed paste).
@@ -150,13 +153,13 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 ---
 
-## 5. Visual (Cursor) & Caret (Text) Mode Details
+## 5. Pointer & Caret / Visual Mode Details
 
-* **Rendering:** In Visual mode, a high-contrast RGBA pointer sprite (and in Caret mode, a terminal-style translucent cyan block cursor sprite with high-contrast border) is scaled by effective DPR at upload time (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the Visual cursor costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
-* **Caret text navigation:** Entering Caret mode (`c` via incremental word-start jump, or `C` directly) snaps to the nearest visible text node; motions use Blink's `Selection.modify` (supporting counts and auto-scroll) and update the Kitty block caret sprite to the focus caret's bounding rect.
-* **Post-click mode (`--after-click`):** Clicking (`Enter`/`Space`/`m`) in Visual or Caret mode returns to `Normal` by default; pass `--after-click stay` (or `CHROMINAL_AFTER_CLICK=stay`) to remain in Visual/Caret mode.
-* **Hover feedback:** Visual mode sends throttled `Input.dispatchMouseEvent(mouseMoved)` (at most every ~50 ms while moving without selection) so CSS `:hover` menus and tooltips respond naturally.
-* **Coordinates:** Bottom bar shows the cursor/caret CSS pixel coordinates `(x, y)` and `SELECT` when selection is active.
+* **Rendering:** In Pointer mode, a high-contrast RGBA pointer sprite (and in Caret/Visual/V-Line mode, a terminal-style translucent cyan block cursor sprite with high-contrast border) is scaled by effective DPR at upload time (`a=t,f=32`) and repositioned via `a=p` at `z = -1` (above page pixels, below text). Moving the Pointer sprite costs ~60 bytes over SSH, has zero Chrome round-trip latency, and never repaints the page.
+* **Caret & Visual text navigation:** Entering Caret mode (`c` via incremental word-start jump, `C` directly) or jumping straight into Visual (`v`) / V-Line (`V`) snaps to the nearest visible text node; motions use Blink's `Selection.modify` (supporting counts, line-wise visual bounds, and auto-scroll) and update the Kitty block caret sprite to the focus caret's bounding rect.
+* **Post-click mode (`--after-click`):** Clicking (`Enter`/`Space`/`Shift-Enter`) in Pointer or Caret mode returns to `Normal` by default; pass `--after-click stay` (or `CHROMINAL_AFTER_CLICK=stay`) to remain in Pointer/Caret mode.
+* **Hover feedback:** Pointer mode sends throttled `Input.dispatchMouseEvent(mouseMoved)` (at most every ~50 ms while moving without selection) so CSS `:hover` menus and tooltips respond naturally.
+* **Coordinates:** Bottom bar shows the pointer/caret CSS pixel coordinates `(x, y)` on the right while the mode badge on the left reflects `POINTER`, `POINTER · VISUAL`, `POINTER · V-LINE`, `CARET`, `VISUAL`, or `V-LINE`.
 
 ---
 
@@ -171,7 +174,7 @@ User experience, visual layout, interaction modes, and keybindings for **chromin
 
 ## 7. First-Class Tabs & Telescope-Style Tab Switcher
 
-Pressing `T` opens a centered floating overlay (collapsing to a single list pane when terminal width `< 90` columns):
+Pressing `T` (in Normal mode or Text Reader) opens a centered floating overlay (collapsing to a single list pane when terminal width `< 90` columns):
 
 ```text
 ╭─ Tabs (3/7) ───────────────╮╭─ Preview ──────────────────╮
@@ -220,7 +223,7 @@ chrominal [OPTIONS] [URL]
 | `--format <auto\|png\|jpeg>` | `CHROMINAL_FORMAT` | `auto` | Screencast image format (`auto` switches dynamically between PNG and JPEG) |
 | `--quality <1-100>` | `CHROMINAL_QUALITY` | `85` | JPEG screencast quality |
 | `--max-fps <1-60>` | `CHROMINAL_MAX_FPS` | `30` | Maximum screencast frame rate |
-| `--after-click <normal\|stay>` | `CHROMINAL_AFTER_CLICK` | `normal` | Mode after clicking in Visual/Caret mode (`normal` exits to Normal, `stay` remains in mode) |
+| `--after-click <normal\|stay>` | `CHROMINAL_AFTER_CLICK` | `normal` | Mode after clicking in Pointer/Caret mode (`normal` exits to Normal, `stay` remains in mode) |
 | `--no-autoplay` | — | Off | Require user gesture before media autoplay |
 | `--no-top-bar` | — | Off | Start with the 1-row top bar hidden |
 | `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable layers) |

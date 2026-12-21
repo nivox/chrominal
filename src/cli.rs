@@ -101,7 +101,7 @@ struct RawCli {
     #[arg(long, value_name = "1-60", value_parser = parse_max_fps)]
     max_fps: Option<u8>,
 
-    /// Mode after clicking in Visual/Caret mode (default: normal; env: CHROMINAL_AFTER_CLICK)
+    /// Mode after clicking in Pointer/Caret mode (default: normal; env: CHROMINAL_AFTER_CLICK)
     #[arg(long, value_name = "normal|stay", value_parser = parse_after_click)]
     after_click: Option<ClickBehavior>,
 

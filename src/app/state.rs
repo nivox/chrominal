@@ -11,9 +11,9 @@ use crate::hints::{self, HintSession};
 use crate::input::caret::CaretKeymap;
 use crate::input::commands::{AppContext, OverlayKind};
 use crate::input::keymap::Keymap;
-use crate::input::mode::{Mode, Overlay};
+use crate::input::mode::{Mode, Overlay, SelectionMode};
 use crate::tabs::TabManager;
-use crate::term::cursor::VisualCursor;
+use crate::term::cursor::PointerCursor;
 use crate::term::graphics::TermColors;
 use crate::term::input::TermEvent;
 use crate::ui::reader::{ExtractedArticle, ReaderState};
@@ -40,9 +40,14 @@ pub(super) enum AppEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JumpDest {
-    Caret { extend_selection: bool },
-    Visual,
-    Link { new_tab: bool },
+    Caret {
+        selection: SelectionMode,
+        extend_selection: bool,
+    },
+    Pointer,
+    Link {
+        new_tab: bool,
+    },
 }
 
 pub(super) struct JumpSession {
@@ -96,6 +101,7 @@ pub(super) enum EvalKind {
     SnapCursor,
     CaretRect,
     YankUnderCursor,
+    OpenLinkNewTab { fallback_pos: (i32, i32) },
     StuckProbe,
 }
 
@@ -107,7 +113,7 @@ pub(super) struct AppState {
     pub(super) hints: Option<HintSession>,
     pub(super) hint_overlay: hints::HintOverlay,
     pub(super) jump: Option<JumpSession>,
-    pub(super) cursor: VisualCursor,
+    pub(super) cursor: PointerCursor,
     pub(super) show_top_bar: bool,
     pub(super) spinner_tick: usize,
     pub(super) zoom_pct: u16,
@@ -133,7 +139,7 @@ pub(super) struct AppState {
     pub(super) click_tracker: ClickTracker,
     pub(super) last_mouse_css: Option<(i32, i32)>,
     pub(super) has_selection: bool,
-    pub(super) caret_selecting: bool,
+    pub(super) caret_selection: SelectionMode,
     pub(super) caret_height: i32,
     pub(super) caret_keymap: CaretKeymap,
     pub(super) after_click: ClickBehavior,
@@ -171,7 +177,7 @@ impl AppState {
             hints: None,
             hint_overlay: hints::HintOverlay::new(),
             jump: None,
-            cursor: VisualCursor::new(),
+            cursor: PointerCursor::new(),
             show_top_bar: !args.no_top_bar,
             spinner_tick: 0,
             zoom_pct: 100,
@@ -197,7 +203,7 @@ impl AppState {
             click_tracker: ClickTracker::default(),
             last_mouse_css: None,
             has_selection: false,
-            caret_selecting: false,
+            caret_selection: SelectionMode::None,
             caret_height: 18,
             caret_keymap: CaretKeymap::default(),
             after_click: args.after_click,

@@ -1,5 +1,6 @@
 use super::markdown::{ReaderLink, WrappedLine};
 use crate::input::caret::{CaretDir, CaretKeymap, CaretUnit};
+use crate::input::mode::SelectionMode;
 
 #[derive(Debug, Clone)]
 pub struct ReaderCaret {
@@ -7,6 +8,7 @@ pub struct ReaderCaret {
     pub col: usize,
     pub desired_col: usize,
     pub anchor: Option<(usize, usize)>,
+    pub selection_mode: SelectionMode,
     pub keymap: CaretKeymap,
 }
 
@@ -17,27 +19,58 @@ impl ReaderCaret {
             col,
             desired_col: col,
             anchor: None,
+            selection_mode: SelectionMode::None,
             keymap: CaretKeymap::default(),
         }
     }
 
     pub fn is_selecting(&self) -> bool {
-        self.anchor.is_some()
+        self.anchor.is_some() && self.selection_mode.is_active()
     }
 
-    pub fn toggle_select(&mut self) {
-        if self.anchor.take().is_none() {
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.selection_mode = SelectionMode::None;
+    }
+
+    pub fn toggle_visual(&mut self, target: SelectionMode) {
+        if self.selection_mode == target {
+            self.clear_selection();
+            return;
+        }
+        if self.anchor.is_none() {
             self.anchor = Some((self.line, self.col));
         }
+        self.selection_mode = target;
     }
 
-    pub fn ordered_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+    pub fn ordered_selection(
+        &self,
+        lines: &[WrappedLine],
+    ) -> Option<((usize, usize), (usize, usize))> {
+        if !self.is_selecting() {
+            return None;
+        }
         let a = self.anchor?;
         let b = (self.line, self.col);
-        if a <= b {
-            Some((a, b))
-        } else {
-            Some((b, a))
+        match self.selection_mode {
+            SelectionMode::None => None,
+            SelectionMode::Line => {
+                let sl = a.0.min(b.0);
+                let el = a.0.max(b.0);
+                let end_col = lines
+                    .get(el)
+                    .map(|l| l.char_len().saturating_sub(1))
+                    .unwrap_or(0);
+                Some(((sl, 0), (el, end_col)))
+            }
+            SelectionMode::Char => {
+                if a <= b {
+                    Some((a, b))
+                } else {
+                    Some((b, a))
+                }
+            }
         }
     }
 
@@ -230,7 +263,7 @@ impl ReaderCaret {
     /// Extract selected text, joining soft-wrapped continuation lines with a space
     /// and hard line breaks with `\n`.
     pub fn selected_text(&self, lines: &[WrappedLine]) -> Option<String> {
-        let ((sl, sc), (el, ec)) = self.ordered_selection()?;
+        let ((sl, sc), (el, ec)) = self.ordered_selection(lines)?;
         if sl >= lines.len() {
             return None;
         }

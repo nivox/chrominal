@@ -9,7 +9,7 @@ use super::viewport::send_stuck_probe;
 use crate::engine::host::ChromeClient;
 use crate::hints;
 use crate::input::keymap;
-use crate::input::mode::{Mode, Overlay, PickerPayload};
+use crate::input::mode::{Mode, Overlay, PickerPayload, SelectionMode};
 use crate::profile;
 use crate::ui::backend::AnsiBackend;
 use crate::ui::bars::{self, BottomBarInfo, TopBarInfo};
@@ -335,32 +335,41 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
     };
     let right_info = if let Some((ref msg, _)) = state.status_notice {
         msg.clone()
-    } else if state.mode == Mode::Visual {
-        if state.cursor.is_selecting() {
-            format!("({}, {}) SELECT", state.cursor.x, state.cursor.y)
-        } else {
-            format!("({}, {})", state.cursor.x, state.cursor.y)
-        }
-    } else if state.mode == Mode::Caret {
-        if state.caret_selecting {
-            format!("({}, {}) SELECT", state.cursor.x, state.cursor.y)
-        } else {
-            format!("({}, {})", state.cursor.x, state.cursor.y)
-        }
+    } else if matches!(state.mode, Mode::Pointer | Mode::Caret) {
+        format!("({}, {})", state.cursor.x, state.cursor.y)
     } else {
         format!("{}%", state.scroll_pct)
+    };
+    let active_selection = match state.mode {
+        Mode::Caret => state.caret_selection,
+        Mode::Pointer => state.cursor.selection_mode,
+        _ => SelectionMode::None,
     };
     let pending = if state.mode == Mode::Jump {
         if let Some(ref js) = state.jump {
             let kind = match js.dest {
                 JumpDest::Link { new_tab: true } => "link+tab",
                 JumpDest::Link { new_tab: false } => "link",
-                _ => "jump",
+                JumpDest::Pointer => "pointer",
+                JumpDest::Caret {
+                    selection: SelectionMode::Char,
+                    ..
+                } => "visual",
+                JumpDest::Caret {
+                    selection: SelectionMode::Line,
+                    ..
+                } => "v-line",
+                JumpDest::Caret {
+                    selection: SelectionMode::None,
+                    ..
+                } => "caret",
             };
             format!("{kind}: {}_", js.query)
         } else {
             String::new()
         }
+    } else if state.mode == Mode::Caret {
+        state.caret_keymap.pending_display()
     } else {
         state.keymap.pending_display()
     };
@@ -398,6 +407,7 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
             chunks[2],
             &BottomBarInfo {
                 mode: state.mode,
+                selection: active_selection,
                 pending_keys: &pending,
                 prompt: prompt_opt.as_ref(),
                 right_info: &right_info,

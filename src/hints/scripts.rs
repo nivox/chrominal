@@ -7,7 +7,7 @@ pub const OUTLINE_QUERY_JS: &str = include_str!("../js/outline_query.js");
 const LINK_JUMP_SELECTOR: &str = r#"a[href],button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],summary,input[type="submit"],input[type="button"],[onclick]"#;
 
 /// Shared DOM word-measurement helper injected into both `text_jump_query_js`
-/// and `link_jump_query_js` so links (`f`/`F`), caret (`c`), and visual (`v`)
+/// and `link_jump_query_js` so links (`f`/`F`), caret (`c`), visual (`v`/`V`), and pointer (`m`)
 /// jumps compute identical sub-pixel prefix right-edges (`rights`) and vertical
 /// midpoints (`cy`).
 const MEASURE_WORD_JS: &str = r#"

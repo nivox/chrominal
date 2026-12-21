@@ -125,7 +125,7 @@ pub fn render_help(frame: &mut Frame, area: Rect) {
             Style::default().bg(bg),
         ),
         Line::styled(
-            "  v / c, V / C          Incremental jump Visual / Caret, direct V / C",
+            "  c/C, v/V, m/M         Caret, Visual/V-Line, Pointer (m/c/v/V jump)",
             Style::default().bg(bg),
         ),
         Line::styled(

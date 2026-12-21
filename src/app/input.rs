@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::commands::execute_command;
-use super::modes::{handle_caret_key, handle_hints_key, handle_jump_key, handle_visual_key};
+use super::modes::{handle_caret_key, handle_hints_key, handle_jump_key, handle_pointer_key};
 use super::overlays::{
     handle_context_menu_key, handle_dialog_key, handle_prompt_key, handle_reader_key,
 };
@@ -183,8 +183,8 @@ pub(super) fn handle_key(
         Mode::Jump => {
             handle_jump_key(state, key, chrome, term_size, scale, extra_out);
         }
-        Mode::Visual => {
-            handle_visual_key(state, key, chrome, term_size, scale, extra_out);
+        Mode::Pointer => {
+            handle_pointer_key(state, key, chrome, term_size, scale, extra_out);
         }
         Mode::Caret => {
             handle_caret_key(state, key, chrome, term_size, scale, extra_out);

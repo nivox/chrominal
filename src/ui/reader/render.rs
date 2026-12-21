@@ -7,6 +7,7 @@ use ratatui::Frame;
 use super::jump::ReaderJumpDest;
 use super::markdown::{InlineKind, LineKind, WrappedLine};
 use super::{ReaderMode, ReaderState};
+use crate::input::mode::SelectionMode;
 use crate::ui::sanitize;
 
 const BG: Color = Color::Reset;
@@ -45,7 +46,12 @@ fn render_header(state: &ReaderState, frame: &mut Frame, area: Rect) {
         .add_modifier(Modifier::BOLD);
     let (badge, badge_bg) = match &state.mode {
         ReaderMode::Normal => (" READER ", Color::Rgb(95, 195, 155)),
-        ReaderMode::Caret(c) if c.is_selecting() => (" READER · SELECT ", Color::Rgb(165, 65, 195)),
+        ReaderMode::Caret(c) if c.selection_mode == SelectionMode::Char => {
+            (" READER · VISUAL ", Color::Rgb(165, 65, 195))
+        }
+        ReaderMode::Caret(c) if c.selection_mode == SelectionMode::Line => {
+            (" READER · V-LINE ", Color::Rgb(165, 65, 195))
+        }
         ReaderMode::Caret(_) => (" READER · CARET ", Color::Rgb(45, 175, 195)),
         ReaderMode::Jump(_) => (" READER · JUMP ", Color::Rgb(220, 125, 40)),
     };
@@ -81,7 +87,7 @@ fn render_body(state: &mut ReaderState, frame: &mut Frame, area: Rect) -> (usize
     let q_hl = state.search_query.trim().to_lowercase();
 
     let sel_range = match &state.mode {
-        ReaderMode::Caret(c) => c.ordered_selection(),
+        ReaderMode::Caret(c) => c.ordered_selection(&state.wrapped_lines),
         _ => None,
     };
     let caret_pos = match &state.mode {
@@ -320,7 +326,18 @@ fn render_footer(
             let kind = match j.dest {
                 ReaderJumpDest::Link { new_tab: true } => "link+tab",
                 ReaderJumpDest::Link { new_tab: false } => "link",
-                ReaderJumpDest::Caret { .. } => "caret",
+                ReaderJumpDest::Caret {
+                    selection: SelectionMode::Char,
+                    ..
+                } => "visual",
+                ReaderJumpDest::Caret {
+                    selection: SelectionMode::Line,
+                    ..
+                } => "v-line",
+                ReaderJumpDest::Caret {
+                    selection: SelectionMode::None,
+                    ..
+                } => "caret",
             };
             format!(" {kind}: {}_ | Esc cancel   {pct}%", sanitize(&j.query))
         }
@@ -334,12 +351,17 @@ fn render_footer(
             if let Some(link) = c.link_at_caret(&state.wrapped_lines, &state.links) {
                 format!(" -> {}{count_str}   {pct}%", sanitize(&link.url))
             } else if c.is_selecting() {
+                let label = if c.selection_mode == SelectionMode::Line {
+                    "V-LINE"
+                } else {
+                    "VISUAL"
+                };
                 format!(
-                    " SELECT | h/j/k/l w/b {{/}} | y yank | s stop | Esc clear{count_str}   {pct}%"
+                    " {label} | h/j/k/l w/b {{/}} | y yank | v/V switch | Esc caret{count_str}   {pct}%"
                 )
             } else {
                 format!(
-                    " h/j/k/l w/b {{/}} | s select | f jump | y yank | Enter open link | Esc exit{count_str}   {pct}%"
+                    " h/j/k/l w/b {{/}} | v/V visual | f jump | y yank | Enter open | Esc exit{count_str}   {pct}%"
                 )
             }
         }
@@ -347,12 +369,12 @@ fn render_footer(
             let q_hl = state.search_query.trim();
             if !q_hl.is_empty() {
                 format!(
-                    " /{} | n/N next/prev | f/F links | c/C caret | j/k scroll | Tab HTML overlay | q close   {pct}%",
+                    " /{} | n/N next/prev | f/F links | c/C caret | v/V visual | j/k scroll | Tab HTML | q close   {pct}%",
                     sanitize(q_hl)
                 )
             } else {
                 format!(
-                    " j/k scroll | f/F links | c/C caret | / search | Tab HTML overlay | Ctrl-G $EDITOR | y yank | q close   {pct}%"
+                    " j/k scroll | f/F links | c/C caret | v/V visual | / search | Tab HTML | Ctrl-G $EDITOR | y yank | q close   {pct}%"
                 )
             }
         }

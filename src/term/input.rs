@@ -257,6 +257,15 @@ impl InputParser {
                 }));
                 self.state = State::Esc;
             }
+            b'\r' | b'\n' => {
+                out.push(TermEvent::Key(KeyEvent {
+                    code: KeyCode::Enter,
+                    mods: Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                }));
+            }
             b if (0x20..0x7f).contains(&b) => {
                 out.push(TermEvent::Key(KeyEvent {
                     code: KeyCode::Char(b as char),
@@ -361,6 +370,13 @@ impl InputParser {
             return;
         }
 
+        if final_byte == b'~' {
+            if let Some(ev) = parse_modify_other_keys(&s) {
+                out.push(TermEvent::Key(ev));
+                return;
+            }
+        }
+
         let mods = parse_csi_mods(&s);
         let code = match final_byte {
             b'A' => Some(KeyCode::Up),
@@ -416,6 +432,24 @@ fn parse_csi_mods(s: &str) -> Modifiers {
         .and_then(|p| p.parse::<u32>().ok())
         .map(decode_kitty_mods)
         .unwrap_or_default()
+}
+
+fn parse_modify_other_keys(s: &str) -> Option<KeyEvent> {
+    let mut parts = s.split(';');
+    if parts.next()? != "27" {
+        return None;
+    }
+    let m: u32 = parts.next()?.parse().ok()?;
+    let cp: u32 = parts.next()?.parse().ok()?;
+    let mods = decode_kitty_mods(m);
+    let code = match cp {
+        27 => KeyCode::Esc,
+        13 => KeyCode::Enter,
+        9 => KeyCode::Tab,
+        127 | 8 => KeyCode::Backspace,
+        _ => KeyCode::Char(char::from_u32(cp)?),
+    };
+    Some(KeyEvent { code, mods })
 }
 
 fn parse_kitty_key(s: &str) -> Option<KeyEvent> {
@@ -515,6 +549,39 @@ mod tests {
                 code: KeyCode::Esc,
                 mods: Modifiers {
                     shift: true,
+                    ..Default::default()
+                }
+            })]
+        );
+
+        // Shift+Enter in Kitty protocol (CSI 13;2u) and xterm modifyOtherKeys (CSI 27;2;13~)
+        assert_eq!(
+            p.feed(b"\x1b[13;2u"),
+            vec![TermEvent::Key(KeyEvent {
+                code: KeyCode::Enter,
+                mods: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            })]
+        );
+        assert_eq!(
+            p.feed(b"\x1b[27;2;13~"),
+            vec![TermEvent::Key(KeyEvent {
+                code: KeyCode::Enter,
+                mods: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            })]
+        );
+        // Alt+Enter (ESC CR)
+        assert_eq!(
+            p.feed(b"\x1b\r"),
+            vec![TermEvent::Key(KeyEvent {
+                code: KeyCode::Enter,
+                mods: Modifiers {
+                    alt: true,
                     ..Default::default()
                 }
             })]

@@ -21,7 +21,7 @@ use crate::engine::window::WindowTracker;
 use crate::hints;
 use crate::input::commands::{available_commands, CommandId, CommandSpec};
 use crate::input::keymap::{self, ShortcutInfo};
-use crate::input::mode::{Mode, Overlay, PickerPayload};
+use crate::input::mode::{Mode, Overlay, PickerPayload, SelectionMode};
 use crate::profile;
 use crate::term::layers::Layers;
 use crate::term::size::TermSize;
@@ -361,11 +361,11 @@ pub(super) fn execute_command(
             }
         }
         CommandId::EnterBrowser => state.mode = Mode::Browser,
-        CommandId::EnterVisual => {
+        CommandId::EnterPointer => {
             seed_cursor_from_mouse(state, term_size, scale);
-            state.mode = Mode::Visual;
-            state.cursor.anchor = None;
-            state.caret_selecting = false;
+            state.mode = Mode::Pointer;
+            state.cursor.clear_selection();
+            state.caret_selection = SelectionMode::None;
             let (cw, ch) = term_size.cell_px();
             state.cursor.encode_show(
                 cw,
@@ -376,27 +376,50 @@ pub(super) fn execute_command(
             );
             state.ui_dirty = true;
         }
-        CommandId::JumpToVisual => {
-            state.jump = Some(JumpSession::new(JumpDest::Visual, Mode::Normal));
+        CommandId::JumpToPointer => {
+            state.jump = Some(JumpSession::new(JumpDest::Pointer, Mode::Normal));
             state.mode = Mode::Jump;
             state.ui_dirty = true;
         }
         CommandId::EnterCaret => {
             seed_cursor_from_mouse(state, term_size, scale);
             state.mode = Mode::Caret;
-            state.cursor.anchor = None;
-            state.caret_selecting = false;
+            state.cursor.clear_selection();
+            state.caret_selection = SelectionMode::None;
             state.caret_keymap.clear();
             if state.has_selection {
                 snap_caret_to_active_selection(state, chrome);
             } else {
-                snap_caret_at(state, chrome, state.cursor.x, state.cursor.y);
+                snap_caret_at(state, chrome, state.cursor.x, state.cursor.y, false);
             }
             state.ui_dirty = true;
         }
         CommandId::JumpToCaret => {
             state.jump = Some(JumpSession::new(
                 JumpDest::Caret {
+                    selection: SelectionMode::None,
+                    extend_selection: false,
+                },
+                Mode::Normal,
+            ));
+            state.mode = Mode::Jump;
+            state.ui_dirty = true;
+        }
+        CommandId::JumpToVisual => {
+            state.jump = Some(JumpSession::new(
+                JumpDest::Caret {
+                    selection: SelectionMode::Char,
+                    extend_selection: false,
+                },
+                Mode::Normal,
+            ));
+            state.mode = Mode::Jump;
+            state.ui_dirty = true;
+        }
+        CommandId::JumpToVisualLine => {
+            state.jump = Some(JumpSession::new(
+                JumpDest::Caret {
+                    selection: SelectionMode::Line,
                     extend_selection: false,
                 },
                 Mode::Normal,

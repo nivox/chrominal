@@ -205,7 +205,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         } else if matches!(state.overlay, Overlay::None)
                             && !matches!(
                                 state.mode,
-                                Mode::Visual | Mode::Caret | Mode::Hints | Mode::Jump
+                                Mode::Pointer | Mode::Caret | Mode::Hints | Mode::Jump
                             )
                         {
                             match m.kind {

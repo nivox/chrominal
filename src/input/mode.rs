@@ -11,10 +11,24 @@ pub enum Mode {
     Normal,
     Insert,
     Browser,
-    Visual,
+    Pointer,
     Caret,
     Hints,
     Jump,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectionMode {
+    #[default]
+    None,
+    Char,
+    Line,
+}
+
+impl SelectionMode {
+    pub fn is_active(self) -> bool {
+        self != Self::None
+    }
 }
 
 #[derive(Debug, Clone)]

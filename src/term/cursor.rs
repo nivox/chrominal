@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 
+use crate::input::mode::SelectionMode;
+
 pub const CURSOR_IMAGE_ID: u32 = 950_000;
 pub const CURSOR_Z: i32 = -1;
 const SPRITE_SIZE: u32 = 16;
@@ -13,27 +15,34 @@ enum SpriteKind {
     Caret(u32, u32),
 }
 
-pub struct VisualCursor {
+pub struct PointerCursor {
     pub x: i32,
     pub y: i32,
     pub anchor: Option<(i32, i32)>,
+    pub selection_mode: SelectionMode,
     uploaded: Option<SpriteKind>,
     last_hover_sent: Instant,
 }
 
-impl VisualCursor {
+impl PointerCursor {
     pub fn new() -> Self {
         Self {
             x: 100,
             y: 100,
             anchor: None,
+            selection_mode: SelectionMode::None,
             uploaded: None,
             last_hover_sent: Instant::now() - Duration::from_secs(1),
         }
     }
 
     pub fn is_selecting(&self) -> bool {
-        self.anchor.is_some()
+        self.anchor.is_some() && self.selection_mode.is_active()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.selection_mode = SelectionMode::None;
     }
 
     pub fn invalidate(&mut self) {
@@ -126,7 +135,7 @@ impl VisualCursor {
         out.extend_from_slice(
             format!("\x1b_Ga=d,d=i,i={CURSOR_IMAGE_ID},p=1,q=2;\x1b\\").as_bytes(),
         );
-        self.anchor = None;
+        self.clear_selection();
     }
 }
 
@@ -199,7 +208,7 @@ mod tests {
 
     #[test]
     fn emits_upload_place_and_hide_sequences() {
-        let mut c = VisualCursor::new();
+        let mut c = PointerCursor::new();
         let mut out = Vec::new();
         c.encode_show(8, 16, 1, 1.0, &mut out);
         let s = String::from_utf8_lossy(&out);
@@ -220,7 +229,7 @@ mod tests {
 
     #[test]
     fn scales_sprite_and_reuploads_on_scale_change_or_invalidate() {
-        let mut c = VisualCursor::new();
+        let mut c = PointerCursor::new();
         let mut out = Vec::new();
         c.encode_show(8, 16, 1, 2.0, &mut out);
         let s = String::from_utf8_lossy(&out);
@@ -242,7 +251,7 @@ mod tests {
 
     #[test]
     fn uploads_caches_and_switches_caret_sprite() {
-        let mut c = VisualCursor::new();
+        let mut c = PointerCursor::new();
         let mut out = Vec::new();
         c.encode_show_caret(8, 16, 1, 1.0, 18, &mut out);
         let s = String::from_utf8_lossy(&out);

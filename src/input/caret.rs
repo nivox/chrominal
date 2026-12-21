@@ -19,9 +19,10 @@ pub enum CaretUnit {
 pub enum CaretCommand {
     None,
     Exit,
-    ToggleSelect,
+    ToggleVisual,
+    ToggleVisualLine,
     StartJump,
-    SwitchToVisual,
+    SwitchToPointer,
     Activate {
         new_tab: bool,
     },
@@ -74,12 +75,13 @@ impl CaretKeymap {
         match (&key.code, key.mods.ctrl) {
             (KeyCode::Esc, _) => CaretCommand::Exit,
             (KeyCode::Char('f'), false) => CaretCommand::StartJump,
-            (KeyCode::Char('v'), false) => CaretCommand::SwitchToVisual,
-            (KeyCode::Char('s'), false) => CaretCommand::ToggleSelect,
-            (KeyCode::Enter, _) | (KeyCode::Char(' '), false) => {
-                CaretCommand::Activate { new_tab: false }
-            }
-            (KeyCode::Char('m'), false) => CaretCommand::Activate { new_tab: true },
+            (KeyCode::Char('m'), false) => CaretCommand::SwitchToPointer,
+            (KeyCode::Char('v'), false) => CaretCommand::ToggleVisual,
+            (KeyCode::Char('V'), false) => CaretCommand::ToggleVisualLine,
+            (KeyCode::Enter, _) => CaretCommand::Activate {
+                new_tab: key.mods.shift || key.mods.ctrl || key.mods.alt,
+            },
+            (KeyCode::Char(' '), false) => CaretCommand::Activate { new_tab: false },
             (KeyCode::Char('R'), false) => CaretCommand::RightClick,
             (KeyCode::Char('i'), false) => CaretCommand::InsertClick,
             (KeyCode::Char('y'), false) => CaretCommand::Yank,
@@ -175,7 +177,9 @@ mod tests {
                 count: 1,
             }
         );
-        assert_eq!(km.handle_key(&ch('s')), CaretCommand::ToggleSelect);
+        assert_eq!(km.handle_key(&ch('v')), CaretCommand::ToggleVisual);
+        assert_eq!(km.handle_key(&ch('V')), CaretCommand::ToggleVisualLine);
+        assert_eq!(km.handle_key(&ch('m')), CaretCommand::SwitchToPointer);
         assert_eq!(km.handle_key(&ch('f')), CaretCommand::StartJump);
         assert_eq!(km.handle_key(&ch('y')), CaretCommand::Yank);
         assert_eq!(
@@ -183,7 +187,13 @@ mod tests {
             CaretCommand::Activate { new_tab: false }
         );
         assert_eq!(
-            km.handle_key(&ch('m')),
+            km.handle_key(&KeyEvent {
+                code: KeyCode::Enter,
+                mods: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            }),
             CaretCommand::Activate { new_tab: true }
         );
         assert_eq!(

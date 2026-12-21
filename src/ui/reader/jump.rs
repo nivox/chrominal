@@ -2,12 +2,18 @@ use std::collections::HashMap;
 
 use super::markdown::{ReaderLink, WrappedLine};
 use crate::hints::{resolve_prefix_jump, PrefixJumpMatch};
+use crate::input::mode::SelectionMode;
 use crate::term::input::KeyCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReaderJumpDest {
-    Link { new_tab: bool },
-    Caret { extend_selection: bool },
+    Link {
+        new_tab: bool,
+    },
+    Caret {
+        selection: SelectionMode,
+        extend_selection: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +44,7 @@ pub enum ReaderJumpOutcome {
     ActivatedCaret {
         line: usize,
         col: usize,
+        selection: SelectionMode,
         extend_selection: bool,
     },
 }
@@ -131,9 +138,13 @@ impl ReaderJumpState {
                 url: c.link_url.clone().unwrap_or_default(),
                 new_tab,
             },
-            ReaderJumpDest::Caret { extend_selection } => ReaderJumpOutcome::ActivatedCaret {
+            ReaderJumpDest::Caret {
+                selection,
+                extend_selection,
+            } => ReaderJumpOutcome::ActivatedCaret {
                 line: c.line_idx,
                 col: c.start_col,
+                selection,
                 extend_selection,
             },
         }

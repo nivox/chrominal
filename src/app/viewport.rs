@@ -97,7 +97,7 @@ pub(super) fn reset_viewport_graphics(
     layers.reset(out);
     state.cursor.invalidate();
     state.hint_overlay.invalidate();
-    if state.mode == Mode::Visual {
+    if state.mode == Mode::Pointer {
         let (cw, ch) = term_size.cell_px();
         state.cursor.encode_show(
             cw,

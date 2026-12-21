@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::input::mode::Mode;
+use crate::input::mode::{Mode, SelectionMode};
 use crate::ui::prompt::PromptState;
 use crate::ui::sanitize;
 
@@ -22,6 +22,7 @@ pub struct TopBarInfo<'a> {
 
 pub struct BottomBarInfo<'a> {
     pub mode: Mode,
+    pub selection: SelectionMode,
     pub pending_keys: &'a str,
     pub prompt: Option<&'a PromptState>,
     pub right_info: &'a str,
@@ -100,14 +101,18 @@ pub fn render_bottom_bar(frame: &mut Frame, area: Rect, info: &BottomBarInfo<'_>
         return;
     }
 
-    let (badge_text, badge_bg) = match info.mode {
-        Mode::Normal => (" NORMAL ", Color::Rgb(45, 110, 210)),
-        Mode::Visual => (" VISUAL ", Color::Rgb(165, 65, 195)),
-        Mode::Caret => (" CARET ", Color::Rgb(45, 175, 195)),
-        Mode::Hints => (" HINTS ", Color::Rgb(210, 165, 35)),
-        Mode::Jump => (" JUMP ", Color::Rgb(220, 125, 40)),
-        Mode::Insert => (" INSERT ", Color::Rgb(45, 160, 85)),
-        Mode::Browser => (" BROWSER ", Color::Rgb(200, 55, 65)),
+    let (badge_text, badge_bg) = match (info.mode, info.selection) {
+        (Mode::Normal, _) => (" NORMAL ", Color::Rgb(45, 110, 210)),
+        (Mode::Pointer, SelectionMode::None) => (" POINTER ", Color::Rgb(130, 110, 215)),
+        (Mode::Pointer, SelectionMode::Char) => (" POINTER · VISUAL ", Color::Rgb(165, 65, 195)),
+        (Mode::Pointer, SelectionMode::Line) => (" POINTER · V-LINE ", Color::Rgb(165, 65, 195)),
+        (Mode::Caret, SelectionMode::None) => (" CARET ", Color::Rgb(45, 175, 195)),
+        (Mode::Caret, SelectionMode::Char) => (" VISUAL ", Color::Rgb(165, 65, 195)),
+        (Mode::Caret, SelectionMode::Line) => (" V-LINE ", Color::Rgb(165, 65, 195)),
+        (Mode::Hints, _) => (" HINTS ", Color::Rgb(210, 165, 35)),
+        (Mode::Jump, _) => (" JUMP ", Color::Rgb(220, 125, 40)),
+        (Mode::Insert, _) => (" INSERT ", Color::Rgb(45, 160, 85)),
+        (Mode::Browser, _) => (" BROWSER ", Color::Rgb(200, 55, 65)),
     };
 
     let mid = if info.pending_keys.is_empty() {

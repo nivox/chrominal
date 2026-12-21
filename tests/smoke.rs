@@ -330,7 +330,7 @@ fn real_m4_tabs_popup_picker() {
 }
 
 #[test]
-fn fake_m5_hints_and_visual() {
+fn fake_m5_hints_and_pointer() {
     let fake = fake_chrome_bin();
     let fake_str = fake.to_str().unwrap();
     let mut sess = PtySession::spawn(
@@ -354,9 +354,9 @@ fn fake_m5_hints_and_visual() {
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
 
-    // Enter Visual mode via V, move cursor, verify z = -1 sprite placement.
-    sess.send_str("V");
-    assert!(sess.wait_for_text("VISUAL", Duration::from_secs(5)));
+    // Enter Pointer mode via M, move cursor, verify z = -1 sprite placement.
+    sess.send_str("M");
+    assert!(sess.wait_for_text("POINTER", Duration::from_secs(5)));
     sess.send_str("lljj");
     assert!(sess.wait_for(
         |vt| vt
@@ -365,7 +365,15 @@ fn fake_m5_hints_and_visual() {
             .any(|p| p.z == -1 && p.image_id == 950_000),
         Duration::from_secs(5)
     ));
-    sess.dump_if_configured("m5_fake_visual");
+    sess.dump_if_configured("m5_fake_pointer");
+
+    // Toggle Visual and V-Line selection inside Pointer mode.
+    sess.send_str("v");
+    assert!(sess.wait_for_text("POINTER · VISUAL", Duration::from_secs(5)));
+    sess.send_str("V");
+    assert!(sess.wait_for_text("POINTER · V-LINE", Duration::from_secs(5)));
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for_text("POINTER ", Duration::from_secs(5)));
 
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
@@ -374,7 +382,7 @@ fn fake_m5_hints_and_visual() {
 }
 
 #[test]
-fn real_m5_hints_and_visual() {
+fn real_m5_hints_and_pointer() {
     if std::env::var("CHROMINAL_SMOKE").is_err() {
         return;
     }
@@ -399,9 +407,9 @@ fn real_m5_hints_and_visual() {
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
 
-    // Enter Visual cursor mode and move cursor.
-    sess.send_str("V");
-    assert!(sess.wait_for_text("VISUAL", Duration::from_secs(5)));
+    // Enter Pointer cursor mode and move cursor.
+    sess.send_str("M");
+    assert!(sess.wait_for_text("POINTER", Duration::from_secs(5)));
     sess.send_str("LLJJ");
     assert!(sess.wait_for(
         |vt| vt
@@ -410,7 +418,7 @@ fn real_m5_hints_and_visual() {
             .any(|p| p.z == -1 && p.image_id == 950_000),
         Duration::from_secs(5)
     ));
-    sess.dump_if_configured("m5_real_visual");
+    sess.dump_if_configured("m5_real_pointer");
 
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for_text("NORMAL", Duration::from_secs(5)));
@@ -717,6 +725,138 @@ fn real_reader_viewport_sync() {
     // Exit Text Reader -> Normal (q)
     sess.send_str("q");
     std::thread::sleep(Duration::from_millis(300));
+
+    sess.send_str(":q\r");
+    let _ = sess.wait_for_exit(Duration::from_secs(10));
+}
+
+#[test]
+fn real_shift_enter_opens_new_tab_in_all_views() {
+    if std::env::var("CHROMINAL_SMOKE").is_err() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let url = format!("{}/", server.base_url);
+    let mut sess = PtySession::spawn(&[&url], 100, 30, 8, 16, TermConfig::default());
+
+    assert!(sess.wait_for_image(Duration::from_secs(20)));
+    assert!(sess.wait_for_text("Chrominal Home", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(400));
+
+    // 1. Standard view — Caret mode + Kitty Shift-Enter (CSI 13;2u)
+    sess.send_str("c");
+    assert!(sess.wait_for_text("JUMP", Duration::from_secs(5)));
+    sess.send_str("second");
+    assert!(sess.wait_for_text("CARET", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send_bytes(b"\x1b[13;2u");
+    assert!(
+        sess.wait_for_text("[2/2]", Duration::from_secs(10)),
+        "Caret Shift-Enter should open new tab, got:\n{}",
+        sess.text()
+    );
+    assert!(sess.wait_for_text("Second Page", Duration::from_secs(10)));
+    sess.send_str("x");
+    assert!(sess.wait_for_text("[1/1]", Duration::from_secs(5)));
+    assert!(sess.wait_for_text("Chrominal Home", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(200));
+
+    // 2. Standard view — Pointer mode + modifyOtherKeys Shift-Enter (CSI 27;2;13~)
+    sess.send_str("m");
+    assert!(sess.wait_for_text("JUMP", Duration::from_secs(5)));
+    sess.send_str("second");
+    assert!(sess.wait_for_text("POINTER", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send_bytes(b"\x1b[27;2;13~");
+    assert!(
+        sess.wait_for_text("[2/2]", Duration::from_secs(10)),
+        "Pointer Shift-Enter should open new tab, got:\n{}",
+        sess.text()
+    );
+    assert!(sess.wait_for_text("Second Page", Duration::from_secs(10)));
+    sess.send_str("x");
+    assert!(sess.wait_for_text("[1/1]", Duration::from_secs(5)));
+    assert!(sess.wait_for_text("Chrominal Home", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(200));
+
+    // 3. HTML Reader overlay — Caret mode + Shift-Enter
+    sess.send_str("gR");
+    assert!(sess.wait_for_text("Reader overlay", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(300));
+    sess.send_str("c");
+    assert!(sess.wait_for_text("JUMP", Duration::from_secs(5)));
+    sess.send_str("second");
+    assert!(sess.wait_for_text("CARET", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send_bytes(b"\x1b[13;2u");
+    assert!(
+        sess.wait_for_text("[2/2]", Duration::from_secs(10)),
+        "HTML Reader Caret Shift-Enter should open new tab, got:\n{}",
+        sess.text()
+    );
+    assert!(sess.wait_for_text("Second Page", Duration::from_secs(10)));
+    sess.send_str("x");
+    assert!(sess.wait_for_text("[1/1]", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(200));
+
+    // 4. HTML Reader overlay — Pointer mode + Shift-Enter
+    sess.send_str("m");
+    assert!(sess.wait_for_text("JUMP", Duration::from_secs(5)));
+    sess.send_str("second");
+    assert!(sess.wait_for_text("POINTER", Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send_bytes(b"\x1b[13;2u");
+    assert!(
+        sess.wait_for_text("[2/2]", Duration::from_secs(10)),
+        "HTML Reader Pointer Shift-Enter should open new tab, got:\n{}",
+        sess.text()
+    );
+    assert!(sess.wait_for_text("Second Page", Duration::from_secs(10)));
+    sess.send_str("x");
+    assert!(sess.wait_for_text("[1/1]", Duration::from_secs(5)));
+    // Exit HTML Reader overlay back to standard view
+    sess.send_bytes(&[0x1b]);
+    std::thread::sleep(Duration::from_millis(200));
+
+    // 5. Text Reader — Caret mode + Shift-Enter moves directly to the new tab
+    sess.send_str("gr");
+    assert!(sess.wait_for_text("READER", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send_str("c");
+    assert!(sess.wait_for_text("READER · JUMP", Duration::from_secs(5)));
+    sess.send_str("second");
+    assert!(sess.wait_for_text("READER · CARET", Duration::from_secs(5)));
+    sess.send_bytes(b"\x1b[13;2u");
+    assert!(
+        sess.wait_for_text("[2/2]", Duration::from_secs(10)),
+        "Text Reader Caret Shift-Enter should open new tab and move there, got:\n{}",
+        sess.text()
+    );
+    assert!(sess.wait_for_text("Second Page", Duration::from_secs(10)));
+
+    // 6. Tab switcher (T) works directly from Text Reader
+    sess.send_str("gr");
+    assert!(sess.wait_for_text("READER", Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send_str("T");
+    assert!(
+        sess.wait_for_text("Tabs (", Duration::from_secs(5)),
+        "expected Tab picker from Text Reader, got:\n{}",
+        sess.text()
+    );
+    // Cancel picker returns to Text Reader
+    sess.send_bytes(&[0x1b]);
+    assert!(sess.wait_for_text("READER", Duration::from_secs(5)));
+    // Re-open Tab picker and switch to the other tab
+    sess.send_str("T");
+    assert!(sess.wait_for_text("Tabs (", Duration::from_secs(5)));
+    sess.send_bytes(b"\x1b[B");
+    sess.send_str("\r");
+    assert!(
+        sess.wait_for_text("Chrominal Home", Duration::from_secs(10)),
+        "expected switching tabs from Text Reader to land on Chrominal Home, got:\n{}",
+        sess.text()
+    );
 
     sess.send_str(":q\r");
     let _ = sess.wait_for_exit(Duration::from_secs(10));
