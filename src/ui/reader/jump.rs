@@ -167,6 +167,25 @@ impl ReaderJumpState {
             })
             .collect()
     }
+
+    /// Returns `(line_idx, start_col, prefix_len, word_len)` for every word
+    /// matching the current non-empty query across all active candidates.
+    pub fn matching_word_spans(&self) -> Vec<(usize, usize, usize, usize)> {
+        let q = self.query.to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let q_len = q.chars().count();
+        let mut out = Vec::new();
+        for c in &self.candidates {
+            for (word, line_idx, start_col) in &c.words {
+                if word.starts_with(&q) {
+                    out.push((*line_idx, *start_col, q_len, word.chars().count()));
+                }
+            }
+        }
+        out
+    }
 }
 
 fn collect_link_candidates(
@@ -253,4 +272,91 @@ fn tokenize_words(text: &str, line_idx: usize, base_col: usize) -> Vec<(String, 
         out.push((cur, line_idx, base_col + start));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::reader::markdown::{LineKind, LinkSpan};
+
+    #[test]
+    fn matching_word_spans_highlights_candidates_even_when_too_many() {
+        // 30 words starting with "t" -> TooMany for 1-char hints, but all should be highlighted.
+        let words: Vec<String> = (0..30).map(|i| format!("term{i}")).collect();
+        let line = WrappedLine {
+            text: words.join(" "),
+            kind: LineKind::Normal,
+            soft_wrapped: false,
+            inlines: Vec::new(),
+            links: Vec::new(),
+        };
+        let mut st = ReaderJumpState::start(
+            ReaderJumpDest::Caret {
+                selection: SelectionMode::None,
+                extend_selection: false,
+            },
+            false,
+            &[line],
+            &[],
+            0,
+            10,
+        );
+        assert!(st.matching_word_spans().is_empty());
+
+        st.query = "t".into();
+        let _ = st.recompute();
+        assert!(st.hints.is_empty(), "expected TooMany -> no hints yet");
+        let spans = st.matching_word_spans();
+        assert_eq!(spans.len(), 30);
+        assert_eq!(spans[0], (0, 0, 1, 5)); // "term0"
+
+        st.query = "term1".into();
+        let _ = st.recompute();
+        // Matches term1, term10..term19 = 11 matches -> hints appear AND spans narrow to 11.
+        assert_eq!(st.matching_word_spans().len(), 11);
+        assert_eq!(st.hints.len(), 11);
+    }
+
+    #[test]
+    fn matching_word_spans_narrows_link_candidates() {
+        let line = WrappedLine {
+            text: "alpha beta".into(),
+            kind: LineKind::Normal,
+            soft_wrapped: false,
+            inlines: Vec::new(),
+            links: vec![
+                LinkSpan {
+                    start_col: 0,
+                    end_col: 5,
+                    link_id: 0,
+                },
+                LinkSpan {
+                    start_col: 6,
+                    end_col: 10,
+                    link_id: 1,
+                },
+            ],
+        };
+        let links = vec![
+            ReaderLink {
+                text: "alpha".into(),
+                url: "https://a.example".into(),
+            },
+            ReaderLink {
+                text: "beta".into(),
+                url: "https://b.example".into(),
+            },
+        ];
+        let mut st = ReaderJumpState::start(
+            ReaderJumpDest::Link { new_tab: false },
+            false,
+            &[line],
+            &links,
+            0,
+            10,
+        );
+        assert!(st.matching_word_spans().is_empty());
+        st.query = "al".into();
+        assert_eq!(st.matching_word_spans(), vec![(0, 0, 2, 5)]);
+    }
 }

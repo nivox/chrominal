@@ -62,6 +62,10 @@ fn all_hints_js_scripts_and_builders_parse_cleanly() {
         "LINK_JUMP_CLEAR_HIGHLIGHT_JS",
         hints::LINK_JUMP_CLEAR_HIGHLIGHT_JS,
     );
+    assert_valid_js(
+        "TEXT_JUMP_CLEAR_HIGHLIGHT_JS",
+        hints::TEXT_JUMP_CLEAR_HIGHLIGHT_JS,
+    );
     assert_valid_js("OUTLINE_QUERY_JS", hints::OUTLINE_QUERY_JS);
     assert_valid_js("jump_heading_js(false)", &hints::jump_heading_js(false));
     assert_valid_js("jump_heading_js(true)", &hints::jump_heading_js(true));
@@ -69,6 +73,10 @@ fn all_hints_js_scripts_and_builders_parse_cleanly() {
 
     for input in TRICKY_INPUTS {
         assert_valid_js("text_jump_query_js", &hints::text_jump_query_js(input));
+        assert_valid_js(
+            "text_jump_highlight_js",
+            &hints::text_jump_highlight_js(input),
+        );
         assert_valid_js(
             "link_jump_highlight_js",
             &hints::link_jump_highlight_js(input),

@@ -22,9 +22,7 @@ pub(super) fn handle_jump_key(
     state.ui_dirty = true;
     if key.code == KeyCode::Esc {
         if let Some(js) = state.jump.take() {
-            if matches!(js.dest, JumpDest::Link { .. }) {
-                clear_link_jump_highlights(state, chrome);
-            }
+            clear_jump_highlights(js.dest, state, chrome);
             state.mode = js.return_mode;
         } else {
             state.mode = Mode::Normal;
@@ -34,7 +32,7 @@ pub(super) fn handle_jump_key(
 
     match key.code {
         KeyCode::Backspace => {
-            let (is_link, became_empty, has_cands) = if let Some(ref mut js) = state.jump {
+            let (dest, became_empty, has_cands) = if let Some(ref mut js) = state.jump {
                 js.query.pop();
                 let empty = js.query.is_empty();
                 if empty {
@@ -42,17 +40,18 @@ pub(super) fn handle_jump_key(
                     js.hints = None;
                     js.gen = js.gen.wrapping_add(1);
                 }
-                (
-                    matches!(js.dest, JumpDest::Link { .. }),
-                    empty,
-                    js.candidates.is_some(),
-                )
+                (Some(js.dest), empty, js.candidates.is_some())
             } else {
-                (false, false, false)
+                (None, false, false)
             };
             if became_empty {
-                if is_link {
-                    update_link_jump_highlights(state, chrome, "");
+                if let Some(d) = dest {
+                    match d {
+                        JumpDest::Link { .. } => update_link_jump_highlights(state, chrome, ""),
+                        JumpDest::Pointer | JumpDest::Caret { .. } => {
+                            clear_text_jump_highlights(state, chrome);
+                        }
+                    }
                 }
             } else if has_cands {
                 apply_jump_recompute(state, chrome, term_size, scale, extra_out);
@@ -145,9 +144,7 @@ pub(super) fn apply_jump_recompute(
     match result {
         hints::JumpMatchResult::NoMatches => {
             if let Some(js) = state.jump.take() {
-                if matches!(js.dest, JumpDest::Link { .. }) {
-                    clear_link_jump_highlights(state, chrome);
-                }
+                clear_jump_highlights(js.dest, state, chrome);
                 state.mode = js.return_mode;
                 state.set_notice(format!("No matches for '{}'", js.query));
             }
@@ -158,26 +155,26 @@ pub(super) fn apply_jump_recompute(
             }
         }
         hints::JumpMatchResult::Hints(sess) => {
-            let link_q = if let Some(ref mut js) = state.jump {
+            let hl = if let Some(ref mut js) = state.jump {
                 js.hints = Some(sess);
-                matches!(js.dest, JumpDest::Link { .. }).then(|| js.query.clone())
+                Some((js.dest, js.query.clone()))
             } else {
                 None
             };
-            if let Some(q) = link_q {
-                update_link_jump_highlights(state, chrome, &q);
+            if let Some((dest, q)) = hl {
+                update_jump_highlights(dest, state, chrome, &q);
             }
             state.ui_dirty = true;
         }
         hints::JumpMatchResult::TooMany => {
-            let link_q = if let Some(ref mut js) = state.jump {
+            let hl = if let Some(ref mut js) = state.jump {
                 js.hints = None;
-                matches!(js.dest, JumpDest::Link { .. }).then(|| js.query.clone())
+                Some((js.dest, js.query.clone()))
             } else {
                 None
             };
-            if let Some(q) = link_q {
-                update_link_jump_highlights(state, chrome, &q);
+            if let Some((dest, q)) = hl {
+                update_jump_highlights(dest, state, chrome, &q);
             }
             state.ui_dirty = true;
         }
@@ -205,6 +202,44 @@ pub(super) fn clear_link_jump_highlights(state: &AppState, chrome: &mut ChromeCl
     }
 }
 
+fn update_text_jump_highlights(state: &AppState, chrome: &mut ChromeClient, filter: &str) {
+    if let Some(sid) = state.tabs.active_session_id() {
+        let expr = hints::text_jump_highlight_js(filter);
+        let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
+    }
+}
+
+fn clear_text_jump_highlights(state: &AppState, chrome: &mut ChromeClient) {
+    if let Some(sid) = state.tabs.active_session_id() {
+        let _ = chrome.send(
+            "Runtime.evaluate",
+            json!({ "expression": hints::TEXT_JUMP_CLEAR_HIGHLIGHT_JS }),
+            Some(sid),
+        );
+    }
+}
+
+fn update_jump_highlights(
+    dest: JumpDest,
+    state: &AppState,
+    chrome: &mut ChromeClient,
+    filter: &str,
+) {
+    match dest {
+        JumpDest::Link { .. } => update_link_jump_highlights(state, chrome, filter),
+        JumpDest::Pointer | JumpDest::Caret { .. } => {
+            update_text_jump_highlights(state, chrome, filter);
+        }
+    }
+}
+
+fn clear_jump_highlights(dest: JumpDest, state: &AppState, chrome: &mut ChromeClient) {
+    match dest {
+        JumpDest::Link { .. } => clear_link_jump_highlights(state, chrome),
+        JumpDest::Pointer | JumpDest::Caret { .. } => clear_text_jump_highlights(state, chrome),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn complete_text_jump(
     state: &mut AppState,
@@ -215,12 +250,12 @@ pub(super) fn complete_text_jump(
     scale: f64,
     extra_out: &mut Vec<u8>,
 ) {
+    clear_jump_highlights(dest, state, chrome);
     let (x, y) = (target.x, target.y);
     state.cursor.x = x;
     state.cursor.y = y;
     match dest {
         JumpDest::Link { new_tab } => {
-            clear_link_jump_highlights(state, chrome);
             state.mode = Mode::Normal;
             if new_tab {
                 if !target.href.is_empty() {

@@ -11,8 +11,8 @@ pub use layout::{
 };
 pub use scripts::{
     jump_heading_js, link_jump_highlight_js, link_jump_query_js, search_jump_js, search_next_js,
-    search_page_js, text_jump_query_js, HINTS_QUERY_JS, INPUTS_QUERY_JS, LINKS_QUERY_JS,
-    LINK_JUMP_CLEAR_HIGHLIGHT_JS, OUTLINE_QUERY_JS,
+    search_page_js, text_jump_highlight_js, text_jump_query_js, HINTS_QUERY_JS, INPUTS_QUERY_JS,
+    LINKS_QUERY_JS, LINK_JUMP_CLEAR_HIGHLIGHT_JS, OUTLINE_QUERY_JS, TEXT_JUMP_CLEAR_HIGHLIGHT_JS,
 };
 pub use sprite::HintOverlay;
 

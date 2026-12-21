@@ -20,6 +20,8 @@ const CARET_FG: Color = Color::Black;
 const CARET_BG: Color = Color::Cyan;
 const HINT_FG: Color = Color::Black;
 const HINT_BG: Color = Color::Yellow;
+const JUMP_PREFIX_FG: Color = Color::Rgb(255, 230, 120);
+const JUMP_PREFIX_BG: Color = Color::Rgb(70, 58, 22);
 
 pub fn render_reader(state: &mut ReaderState, frame: &mut Frame, area: Rect) {
     frame.render_widget(Clear, area);
@@ -98,6 +100,10 @@ fn render_body(state: &mut ReaderState, frame: &mut Frame, area: Rect) -> (usize
         ReaderMode::Jump(j) => j.pill_positions(),
         _ => Vec::new(),
     };
+    let jump_match_spans = match &state.mode {
+        ReaderMode::Jump(j) => j.matching_word_spans(),
+        _ => Vec::new(),
+    };
     let jump_active_query = match &state.mode {
         ReaderMode::Jump(j) => Some((j.dest, j.query.to_lowercase())),
         _ => None,
@@ -114,6 +120,11 @@ fn render_body(state: &mut ReaderState, frame: &mut Frame, area: Rect) -> (usize
                 .filter(|&&(li, _, _)| li == line_idx)
                 .map(|&(_, col, lbl)| (col, lbl))
                 .collect();
+            let line_jump_matches: Vec<(usize, usize, usize)> = jump_match_spans
+                .iter()
+                .filter(|&&(li, _, _, _)| li == line_idx)
+                .map(|&(_, col, p_len, w_len)| (col, p_len, w_len))
+                .collect();
             render_line(
                 wline,
                 line_idx,
@@ -123,6 +134,7 @@ fn render_body(state: &mut ReaderState, frame: &mut Frame, area: Rect) -> (usize
                 sel_range,
                 caret_pos,
                 &line_pills,
+                &line_jump_matches,
                 jump_active_query.as_ref().map(|(d, q)| (*d, q.as_str())),
             )
         })
@@ -145,6 +157,7 @@ fn render_line(
     sel_range: Option<((usize, usize), (usize, usize))>,
     caret_pos: Option<(usize, usize)>,
     pills: &[(usize, char)],
+    jump_matches: &[(usize, usize, usize)],
     jump_info: Option<(ReaderJumpDest, &str)>,
 ) -> Line<'static> {
     if wline.kind == LineKind::CodeFence {
@@ -200,12 +213,12 @@ fn render_line(
     }
 
     // Layer 3: links
-    let jump_link_mode = matches!(jump_info, Some((ReaderJumpDest::Link { .. }, _)));
+    let jump_link_all = matches!(jump_info, Some((ReaderJumpDest::Link { .. }, "")));
     for ls in &wline.links {
         let s = ls.start_col.min(styles.len());
         let e = ls.end_col.min(styles.len());
         for st in &mut styles[s..e] {
-            if jump_link_mode {
+            if jump_link_all {
                 *st = st
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::UNDERLINED | Modifier::BOLD);
@@ -258,6 +271,22 @@ fn render_line(
             for st in &mut styles[from..to] {
                 *st = Style::default().fg(SELECT_FG).bg(SELECT_BG);
             }
+        }
+    }
+
+    // Layer 5.5: type-as-you-go jump candidate prefix/word highlights
+    for &(col, p_len, w_len) in jump_matches {
+        let s = col.min(styles.len());
+        let p_end = col.saturating_add(p_len).min(styles.len());
+        let w_end = col.saturating_add(w_len).min(styles.len());
+        for st in &mut styles[s..p_end] {
+            *st = Style::default()
+                .fg(JUMP_PREFIX_FG)
+                .bg(JUMP_PREFIX_BG)
+                .add_modifier(Modifier::BOLD);
+        }
+        for st in &mut styles[p_end..w_end] {
+            *st = st.add_modifier(Modifier::UNDERLINED);
         }
     }
 

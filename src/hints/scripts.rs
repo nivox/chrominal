@@ -2,6 +2,7 @@ pub const HINTS_QUERY_JS: &str = include_str!("../js/hints_query.js");
 pub const INPUTS_QUERY_JS: &str = include_str!("../js/inputs_query.js");
 pub const LINKS_QUERY_JS: &str = include_str!("../js/links_query.js");
 pub const LINK_JUMP_CLEAR_HIGHLIGHT_JS: &str = include_str!("../js/link_jump_clear_highlight.js");
+pub const TEXT_JUMP_CLEAR_HIGHLIGHT_JS: &str = include_str!("../js/text_jump_clear_highlight.js");
 pub const OUTLINE_QUERY_JS: &str = include_str!("../js/outline_query.js");
 
 const LINK_JUMP_SELECTOR: &str = r#"a[href],button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],summary,input[type="submit"],input[type="button"],[onclick]"#;
@@ -53,6 +54,7 @@ pub fn text_jump_query_js(query: &str) -> String {
   if (!root) return JSON.stringify({{ items: [], scrollX: 0, scrollY: 0 }});
   {MEASURE_WORD_JS}
   const items = [];
+  const cached = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {{
@@ -84,6 +86,7 @@ pub fn text_jump_query_js(query: &str) -> String {
               const m = measureWord(node, pos, end, r);
               const inMain = !!(parent.closest && parent.closest('main,article,[role="main"]'));
               const priority = inMain ? 100 : 0;
+              cached.push({{ node, pos, end, word }});
               items.push({{
                 x: rx,
                 y: ry,
@@ -103,7 +106,65 @@ pub fn text_jump_query_js(query: &str) -> String {
     }}
     if (items.length >= 250) break;
   }}
+  window.__chrominal_text_jump_matches = cached;
   return JSON.stringify({{ items, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) }});
+}})()
+"#
+    )
+}
+
+pub fn text_jump_highlight_js(filter: &str) -> String {
+    let escaped = serde_json::to_string(&filter.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"
+(() => {{
+  if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') return;
+  const q = {escaped};
+  if (!q) {{
+    CSS.highlights.delete('chrominal-jump-prefix');
+    CSS.highlights.delete('chrominal-jump-word');
+    return;
+  }}
+  let st = document.getElementById('__chrominal_text_hl_style');
+  if (!st) {{
+    st = document.createElement('style');
+    st.id = '__chrominal_text_hl_style';
+    st.textContent = '::highlight(chrominal-jump-prefix) {{ background-color: rgba(245, 205, 65, 0.85); color: #141418; }} ::highlight(chrominal-jump-word) {{ background-color: rgba(245, 205, 65, 0.28); }}';
+    (document.head || document.documentElement).appendChild(st);
+  }}
+  const matches = window.__chrominal_text_jump_matches || [];
+  const prefixRanges = [];
+  const wordRanges = [];
+  for (const m of matches) {{
+    if (!m || !m.word || !m.word.startsWith(q)) continue;
+    if (!m.node || !m.node.isConnected) continue;
+    const rawLen = (m.node.nodeValue || '').length;
+    const pEnd = Math.min(m.pos + q.length, rawLen);
+    const wEnd = Math.min(m.end, rawLen);
+    if (m.pos >= pEnd) continue;
+    try {{
+      const pr = document.createRange();
+      pr.setStart(m.node, m.pos);
+      pr.setEnd(m.node, pEnd);
+      prefixRanges.push(pr);
+      if (wEnd > pEnd) {{
+        const wr = document.createRange();
+        wr.setStart(m.node, pEnd);
+        wr.setEnd(m.node, wEnd);
+        wordRanges.push(wr);
+      }}
+    }} catch (_) {{}}
+  }}
+  if (prefixRanges.length > 0) {{
+    CSS.highlights.set('chrominal-jump-prefix', new Highlight(...prefixRanges));
+  }} else {{
+    CSS.highlights.delete('chrominal-jump-prefix');
+  }}
+  if (wordRanges.length > 0) {{
+    CSS.highlights.set('chrominal-jump-word', new Highlight(...wordRanges));
+  }} else {{
+    CSS.highlights.delete('chrominal-jump-word');
+  }}
 }})()
 "#
     )
@@ -122,7 +183,7 @@ pub fn link_jump_highlight_js(filter: &str) -> String {
   if (!st) {{
     st = document.createElement('style');
     st.id = '__chrominal_link_hl_style';
-    st.textContent = '[data-chrominal-link-hl="1"] {{ outline: 2px solid #f5cd41 !important; outline-offset: 1px !important; background-color: rgba(245, 205, 65, 0.22) !important; border-radius: 3px !important; }}';
+    st.textContent = '[data-chrominal-link-hl="1"], #__chrominal_reader [data-chrominal-link-hl="1"] {{ outline: 2px solid #f5cd41 !important; outline-offset: 1px !important; background-color: rgba(245, 205, 65, 0.22) !important; border-radius: 3px !important; }}';
     (document.head || document.documentElement).appendChild(st);
   }}
   const matchesWordStart = (lower, q) => {{
