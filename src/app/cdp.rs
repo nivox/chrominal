@@ -15,7 +15,9 @@ use super::viewport::{
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::hints::{self, GridMetrics, HintSession};
+use crate::input::commands::{AppContext, CommandId};
 use crate::input::mode::{Mode, Overlay, PickerPayload};
+use crate::profile;
 use crate::term::layers::Layers;
 use crate::term::size::TermSize;
 use crate::ui::dialog::DialogState;
@@ -205,8 +207,11 @@ fn handle_get_targets_response(ctx: &mut CdpCtx<'_>, msg: &Value) -> Result<(), 
         found = true;
     }
     if !found {
-        ctx.chrome
-            .send("Target.createTarget", json!({ "url": "about:blank" }), None)?;
+        ctx.chrome.send(
+            "Target.createTarget",
+            json!({ "url": ctx.state.start_page_url }),
+            None,
+        )?;
     }
     Ok(())
 }
@@ -812,6 +817,41 @@ fn handle_page_loaded(ctx: &mut CdpCtx<'_>, method: &str, msg_sid: Option<&str>)
     ) {
         ctx.state.pending_evals.insert(eid, EvalKind::Title);
     }
+    inject_start_page_hints(ctx, sid);
+}
+
+fn inject_start_page_hints(ctx: &mut CdpCtx<'_>, sid: &str) {
+    let is_start = ctx
+        .state
+        .tabs
+        .find_by_session(sid)
+        .is_some_and(|idx| ctx.state.tabs.tabs[idx].url == ctx.state.start_page_url);
+    if !is_start {
+        return;
+    }
+    let default_ctx = AppContext::default();
+    let specs = [
+        (CommandId::Open, "open"),
+        (CommandId::LinkJump, "jump"),
+        (CommandId::JumpToCaret, "caret"),
+        (CommandId::TabPicker, "tabs"),
+        (CommandId::OpenCommandPicker, "commands"),
+    ];
+    let items: Vec<(String, &str)> = specs
+        .into_iter()
+        .filter_map(|(cmd, label)| {
+            let bindings = ctx.state.keymap.bindings_for(cmd, &default_ctx);
+            let primary = bindings
+                .iter()
+                .find(|b| b.label.is_empty())
+                .or_else(|| bindings.first())?;
+            Some((primary.keys.clone(), label))
+        })
+        .collect();
+    let expr = profile::start_page_hints_js(&items);
+    let _ = ctx
+        .chrome
+        .send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
 }
 
 fn handle_javascript_dialog(ctx: &mut CdpCtx<'_>, msg: &Value) {

@@ -188,6 +188,7 @@ impl ChromeProcess {
         if no_autoplay {
             cmd.arg("--autoplay-policy=user-gesture-required");
         }
+        cmd.arg(crate::profile::start_page_url(profile_dir));
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr_stdio);

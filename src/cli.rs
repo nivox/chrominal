@@ -3,7 +3,6 @@ use std::env;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 
-pub const DEFAULT_URL: &str = "about:blank";
 pub const DEFAULT_HINT_SCALE: f64 = 1.5;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -40,7 +39,7 @@ pub struct CliArgs {
     pub no_top_bar: bool,
     pub whole_frame: bool,
     pub trace: Option<String>,
-    pub url: String,
+    pub url: Option<String>,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -60,7 +59,7 @@ impl Default for CliArgs {
             no_top_bar: false,
             whole_frame: false,
             trace: None,
-            url: DEFAULT_URL.to_string(),
+            url: None,
             show_help: false,
             show_version: false,
         }
@@ -241,10 +240,7 @@ where
         no_top_bar: raw.no_top_bar,
         whole_frame,
         trace,
-        url: raw
-            .url
-            .map(|u| crate::input::keymap::normalize_url(&u))
-            .unwrap_or_else(|| DEFAULT_URL.to_string()),
+        url: raw.url.map(|u| crate::input::keymap::normalize_url(&u)),
         show_help: false,
         show_version: false,
     })
@@ -343,7 +339,7 @@ mod tests {
     #[test]
     fn defaults_and_env_overrides() {
         let cli = parse(&[], &[]).unwrap();
-        assert_eq!(cli.url, DEFAULT_URL);
+        assert_eq!(cli.url, None);
         assert_eq!(cli.scale, None);
         assert_eq!(cli.render_scale, RenderScale::Auto);
         assert_eq!(cli.hint_scale, DEFAULT_HINT_SCALE);
@@ -370,7 +366,7 @@ mod tests {
         assert_eq!(cli.hint_scale, 2.0);
         assert_eq!(cli.max_fps, 15);
         assert!(cli.whole_frame);
-        assert_eq!(cli.url, "https://example.com");
+        assert_eq!(cli.url.as_deref(), Some("https://example.com"));
     }
 
     #[test]
@@ -409,7 +405,7 @@ mod tests {
         assert!(cli.no_autoplay);
         assert!(cli.no_top_bar);
         assert!(cli.whole_frame);
-        assert_eq!(cli.url, "http://localhost:8080");
+        assert_eq!(cli.url.as_deref(), Some("http://localhost:8080"));
 
         assert!(parse(&["--scale", "0"], &[]).is_err());
         assert!(parse(&["--scale", "-1"], &[]).is_err());
@@ -443,8 +439,8 @@ mod tests {
         assert!(parse(&["--version"], &[]).unwrap().show_version);
         assert!(parse(&["-V"], &[]).unwrap().show_version);
         assert_eq!(
-            parse(&["--", "example.com"], &[]).unwrap().url,
-            "https://example.com"
+            parse(&["--", "example.com"], &[]).unwrap().url.as_deref(),
+            Some("https://example.com")
         );
         assert!(usage().contains("--render-scale"));
         assert!(usage().contains("--hint-scale"));
@@ -461,26 +457,26 @@ mod tests {
 
     #[test]
     fn normalizes_cli_url_arguments() {
-        assert_eq!(parse(&[], &[]).unwrap().url, "about:blank");
+        assert_eq!(parse(&[], &[]).unwrap().url, None);
         assert_eq!(
-            parse(&["example.com"], &[]).unwrap().url,
-            "https://example.com"
+            parse(&["example.com"], &[]).unwrap().url.as_deref(),
+            Some("https://example.com")
         );
         assert_eq!(
-            parse(&["example.com/docs"], &[]).unwrap().url,
-            "https://example.com/docs"
+            parse(&["example.com/docs"], &[]).unwrap().url.as_deref(),
+            Some("https://example.com/docs")
         );
         assert_eq!(
-            parse(&["localhost:8080"], &[]).unwrap().url,
-            "http://localhost:8080"
+            parse(&["localhost:8080"], &[]).unwrap().url.as_deref(),
+            Some("http://localhost:8080")
         );
         assert_eq!(
-            parse(&["https://example.com"], &[]).unwrap().url,
-            "https://example.com"
+            parse(&["https://example.com"], &[]).unwrap().url.as_deref(),
+            Some("https://example.com")
         );
         assert_eq!(
-            parse(&["rust ratatui"], &[]).unwrap().url,
-            "https://duckduckgo.com/?q=rust+ratatui"
+            parse(&["rust ratatui"], &[]).unwrap().url.as_deref(),
+            Some("https://duckduckgo.com/?q=rust+ratatui")
         );
     }
 }

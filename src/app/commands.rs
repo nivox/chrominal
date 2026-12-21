@@ -174,7 +174,7 @@ pub(super) fn execute_command(
                 open_bookmark_picker(state, true);
             } else {
                 let url = if arg.is_empty() {
-                    "about:blank".to_string()
+                    state.start_page_url.clone()
                 } else {
                     keymap::normalize_url(arg)
                 };

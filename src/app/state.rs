@@ -123,6 +123,7 @@ pub(super) struct AppState {
     pub(super) pending_resize: Option<Instant>,
     pub(super) stuck_probe: Option<StuckProbe>,
     pub(super) initial_url: String,
+    pub(super) start_page_url: String,
     pub(super) initial_navigated: bool,
     pub(super) user_agent: Option<String>,
     pub(super) frame_gen: u64,
@@ -156,7 +157,12 @@ pub(super) struct AppState {
 }
 
 impl AppState {
-    pub(super) fn new(args: &CliArgs, profile_dir: std::path::PathBuf) -> Self {
+    pub(super) fn new(
+        args: &CliArgs,
+        profile_dir: std::path::PathBuf,
+        start_page_url: String,
+    ) -> Self {
+        let initial_url = args.url.clone().unwrap_or_else(|| start_page_url.clone());
         Self {
             mode: Mode::Normal,
             overlay: Overlay::None,
@@ -180,7 +186,8 @@ impl AppState {
             pending_window_req: None,
             pending_resize: None,
             stuck_probe: None,
-            initial_url: args.url.clone(),
+            initial_url,
+            start_page_url,
             initial_navigated: false,
             user_agent: None,
             frame_gen: 0,

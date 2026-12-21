@@ -8,6 +8,190 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+const START_PAGE_LOGO: &[u8] = include_bytes!("../logo.webp");
+const START_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>chrominal</title>
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, #0f1f26 0%, #091016 42%, #060a0e 100%);
+    color: #e6edf3;
+    font-family: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  main {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    max-width: 680px;
+    width: 100%;
+  }
+  img {
+    width: min(290px, 40vh, 62vw);
+    height: auto;
+    display: block;
+    margin-bottom: 18px;
+    filter: drop-shadow(0 18px 40px rgba(0, 0, 0, 0.55));
+    user-select: none;
+    -webkit-user-drag: none;
+  }
+  h1 {
+    margin: 0 0 10px 0;
+    font-size: clamp(28px, 4.2vw, 42px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+  }
+  .prompt {
+    color: #38d9e8;
+    margin-right: 10px;
+  }
+  .tagline {
+    margin: 0 0 28px 0;
+    font-size: clamp(13px, 1.5vw, 15px);
+    color: #9aa7b4;
+    line-height: 1.45;
+  }
+  .hints[hidden] {
+    display: none;
+  }
+  .hints {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px 16px;
+    padding: 12px 18px;
+    border-radius: 10px;
+    background: rgba(15, 25, 34, 0.68);
+    border: 1px solid rgba(56, 217, 232, 0.16);
+  }
+  .hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: #8b98a5;
+  }
+  kbd {
+    display: inline-block;
+    padding: 2px 7px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: #dbe7f3;
+    background: #14202b;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    line-height: 1.3;
+  }
+</style>
+</head>
+<body>
+  <main>
+    <img src="logo.webp" alt="chrominal">
+    <h1><span class="prompt">&gt;_</span>chrominal</h1>
+    <p class="tagline">a criminally nerdy way to use Chrome from the terminal</p>
+    <div class="hints" id="hints" hidden></div>
+  </main>
+</body>
+</html>
+"#;
+
+pub fn start_page_hints_js(hints: &[(String, &str)]) -> String {
+    let json = serde_json::to_string(hints).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        r#"(() => {{
+  const el = document.getElementById('hints');
+  if (!el) return;
+  const items = {json};
+  el.textContent = '';
+  for (const [key, label] of items) {{
+    const span = document.createElement('span');
+    span.className = 'hint';
+    const kbd = document.createElement('kbd');
+    kbd.textContent = key;
+    span.appendChild(kbd);
+    span.appendChild(document.createTextNode(' ' + label));
+    el.appendChild(span);
+  }}
+  el.hidden = items.length === 0;
+}})()"#
+    )
+}
+
+pub fn start_page_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("start.html")
+}
+
+pub fn start_page_logo_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("logo.webp")
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            url.push(b as char);
+        } else {
+            url.push('%');
+            let hex = b"0123456789ABCDEF";
+            url.push(hex[(b >> 4) as usize] as char);
+            url.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    url
+}
+
+pub fn start_page_url(profile_dir: &Path) -> String {
+    path_to_file_url(&start_page_path(profile_dir))
+}
+
+pub fn is_start_page_url(profile_dir: &Path, url: &str) -> bool {
+    url.trim() == start_page_url(profile_dir)
+}
+
+fn write_if_changed(path: &Path, content: &[u8]) -> Result<(), String> {
+    if fs::read(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    f.write_all(content)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    drop(f);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to chmod {}: {e}", path.display()))?;
+    Ok(())
+}
+
+pub fn ensure_start_page(profile_dir: &Path) -> Result<String, String> {
+    ensure_secure_dir(profile_dir)?;
+    write_if_changed(&start_page_logo_path(profile_dir), START_PAGE_LOGO)?;
+    write_if_changed(&start_page_path(profile_dir), START_PAGE_HTML.as_bytes())?;
+    Ok(start_page_url(profile_dir))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     #[serde(default)]
@@ -69,7 +253,10 @@ pub fn save_bookmarks(profile_dir: &Path, bookmarks: &[Bookmark]) -> Result<(), 
 /// Returns `Ok(true)` if added, `Ok(false)` if removed.
 pub fn toggle_bookmark(profile_dir: &Path, title: &str, url: &str) -> Result<bool, String> {
     let clean_url = url.trim();
-    if clean_url.is_empty() || clean_url == "about:blank" {
+    if clean_url.is_empty()
+        || clean_url == "about:blank"
+        || is_start_page_url(profile_dir, clean_url)
+    {
         return Err("cannot bookmark empty page".to_string());
     }
     let clean_title = title.trim();
@@ -225,6 +412,7 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
 }
 
 pub fn seed_preferences(profile_dir: &Path) -> Result<(), String> {
+    let start_url = ensure_start_page(profile_dir)?;
     let default_dir = profile_dir.join("Default");
     if !default_dir.exists() {
         fs::DirBuilder::new()
@@ -245,6 +433,16 @@ pub fn seed_preferences(profile_dir: &Path) -> Result<(), String> {
     };
 
     root.insert("credentials_enable_service".to_string(), json!(false));
+    root.insert("homepage".to_string(), json!(start_url));
+    root.insert("homepage_is_newtabpage".to_string(), json!(false));
+
+    let session_obj = root
+        .entry("session".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(obj) = session_obj.as_object_mut() {
+        obj.insert("restore_on_startup".to_string(), json!(4));
+        obj.insert("startup_urls".to_string(), json!([start_url]));
+    }
 
     let profile_obj = root
         .entry("profile".to_string())
@@ -355,5 +553,52 @@ mod tests {
         assert!(!def.join("History-wal").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_start_page_writes_assets_and_seeds_prefs() {
+        let dir = temp_dir("start-page");
+        let url = ensure_start_page(&dir).unwrap();
+        assert!(url.starts_with("file://") && url.ends_with("/start.html"));
+
+        let html_path = start_page_path(&dir);
+        let logo_path = start_page_logo_path(&dir);
+        assert_eq!(
+            fs::symlink_metadata(&html_path).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&logo_path).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&logo_path).unwrap(), START_PAGE_LOGO);
+        assert!(is_start_page_url(&dir, &url));
+        assert!(toggle_bookmark(&dir, "chrominal", &url).is_err());
+
+        fs::create_dir_all(dir.join("Default")).unwrap();
+        fs::write(
+            dir.join("Default/Preferences"),
+            r#"{"session": {"existing": true}}"#,
+        )
+        .unwrap();
+        seed_preferences(&dir).unwrap();
+        let prefs: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("Default/Preferences")).unwrap())
+                .unwrap();
+        assert_eq!(prefs["homepage"], json!(url));
+        assert_eq!(prefs["homepage_is_newtabpage"], json!(false));
+        assert_eq!(prefs["session"]["existing"], json!(true));
+        assert_eq!(prefs["session"]["restore_on_startup"], json!(4));
+        assert_eq!(prefs["session"]["startup_urls"], json!([url]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_to_file_url_encodes_special_chars() {
+        assert_eq!(
+            path_to_file_url(Path::new("/tmp/my profile/100% #1?a/start.html")),
+            "file:///tmp/my%20profile/100%25%20%231%3Fa/start.html"
+        );
     }
 }

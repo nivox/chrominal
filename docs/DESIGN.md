@@ -209,7 +209,7 @@ Pressing `T` opens a centered floating overlay (collapsing to a single list pane
 chrominal [OPTIONS] [URL]
 ```
 
-`[URL]` is normalized using the same rules as `o`/`O` (bare domains default to `https://`, `localhost` to `http://`, omitted defaults to `about:blank`). Running `chrominal` multiple times shares the same profile as independent browser windows.
+`[URL]` is normalized using the same rules as `o`/`O` (bare domains default to `https://`, `localhost` to `http://`, omitted opens the chrominal start page). Running `chrominal` multiple times shares the same profile as independent browser windows.
 
 | Flag | Env var | Default | Description |
 | :--- | :--- | :--- | :--- |

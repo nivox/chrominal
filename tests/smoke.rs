@@ -497,6 +497,30 @@ fn real_m6_dialog_zoom_sighup() {
 }
 
 #[test]
+fn fake_default_page_opens_start_html() {
+    let fake = fake_chrome_bin();
+    let fake_str = fake.to_str().unwrap();
+    let mut sess = PtySession::spawn(
+        &["--chrome", fake_str],
+        180,
+        30,
+        8,
+        16,
+        TermConfig::default(),
+    );
+
+    assert!(sess.wait_for_image(Duration::from_secs(10)));
+    assert!(
+        sess.wait_for_text("start.html", Duration::from_secs(5)),
+        "expected start.html in top bar, got:\n{}",
+        sess.text()
+    );
+
+    sess.send_str(":q\r");
+    assert!(sess.wait_for_exit(Duration::from_secs(5)).success());
+}
+
+#[test]
 fn fake_cli_normalizes_bare_domain() {
     let fake = fake_chrome_bin();
     let fake_str = fake.to_str().unwrap();

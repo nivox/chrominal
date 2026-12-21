@@ -62,6 +62,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let chrome_bin = chrome::discover_chrome(args.chrome.as_deref())?;
     let profile_dir = profile::default_profile_dir()?;
     profile::ensure_secure_dir(&profile_dir)?;
+    let start_page_url = profile::ensure_start_page(&profile_dir)?;
 
     let mut raw_tty = RawTty::enter()?;
     let (caps, mut local_tx) = graphics::probe_terminal_caps()?;
@@ -118,7 +119,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let force_whole = args.whole_frame || caps.force_whole_frame;
     let mut layers = Layers::new();
     let mut window_tracker = WindowTracker::new(cfg!(target_os = "macos"));
-    let mut state = AppState::new(&args, profile_dir.clone());
+    let mut state = AppState::new(&args, profile_dir.clone(), start_page_url);
     state.term_colors = caps.colors;
 
     let version_id = chrome.send("Browser.getVersion", json!({}), None)?;
