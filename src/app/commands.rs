@@ -544,19 +544,31 @@ pub(super) fn execute_command(
         }
         CommandId::ToggleTopBar => {
             state.show_top_bar = !state.show_top_bar;
-            reset_viewport_graphics(state, layers, term_size, scale, extra_out);
-            if let Some(ref s) = sid {
-                let _ = resize_viewport_zoomed(
-                    chrome,
-                    s,
-                    term_size,
-                    state.viewport_rows(term_size.rows),
-                    scale,
-                    state.zoom_pct,
-                    &state.screencast,
-                    wt,
-                );
-            }
+            resize_after_bar_toggle(
+                state,
+                sid.as_deref(),
+                chrome,
+                term_size,
+                scale,
+                wt,
+                layers,
+                extra_out,
+            );
+        }
+        CommandId::TogglePerfBar => {
+            state.show_perf_bar = !state.show_perf_bar;
+            state.perf.invalidate_ui();
+            resize_after_bar_toggle(
+                state,
+                sid.as_deref(),
+                chrome,
+                term_size,
+                scale,
+                wt,
+                layers,
+                extra_out,
+            );
+            state.ui_dirty = true;
         }
         CommandId::OpenChrome => {
             state.overlay = Overlay::Dialog(DialogState::new(
@@ -596,6 +608,32 @@ pub(super) fn execute_command(
             state.overlay = Overlay::Help;
             state.ui_dirty = true;
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_after_bar_toggle(
+    state: &mut AppState,
+    sid: Option<&str>,
+    chrome: &mut ChromeClient,
+    term_size: TermSize,
+    scale: f64,
+    wt: &mut WindowTracker,
+    layers: &mut Layers,
+    extra_out: &mut Vec<u8>,
+) {
+    reset_viewport_graphics(state, layers, term_size, scale, extra_out);
+    if let Some(s) = sid {
+        let _ = resize_viewport_zoomed(
+            chrome,
+            s,
+            term_size,
+            state.viewport_rows(term_size.rows),
+            scale,
+            state.zoom_pct,
+            &state.screencast,
+            wt,
+        );
     }
 }
 

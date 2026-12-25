@@ -9,7 +9,7 @@ use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::input::mode::{Mode, Overlay};
 use crate::term::graphics::{self, CellRect, LocalTransfer};
-use crate::term::layers::{FrameView, Layers};
+use crate::term::layers::{FrameView, Layers, UpdateStats};
 use crate::term::size::TermSize;
 
 pub(super) const ZOOM_LEVELS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
@@ -169,7 +169,7 @@ pub(super) fn render_decoded_frame(
     layers: &mut Layers,
     local_tx: &mut LocalTransfer,
     out: &mut Vec<u8>,
-) -> (&'static str, usize, f64) {
+) -> (UpdateStats, f64) {
     let t_lay0 = Instant::now();
     let before_out = out.len();
     let fmt_str = if df.is_jpeg { "jpeg" } else { "png" };
@@ -206,11 +206,8 @@ pub(super) fn render_decoded_frame(
                 );
             }
             let (_, cell_h) = term_size.cell_px();
-            (
-                "whole_png",
-                (term_size.width_px as usize) * (vp_rows as usize * cell_h as usize),
-                lay_ms,
-            )
+            let total_px = (term_size.width_px as u64) * (vp_rows as u64 * cell_h as u64);
+            (UpdateStats::whole("whole_png", 1, total_px), lay_ms)
         }
         DecodedPayload::Rgb {
             png_bytes,
@@ -267,7 +264,7 @@ pub(super) fn render_decoded_frame(
                     }),
                 );
             }
-            (stats.mode, stats.changed_px, lay_ms)
+            (stats, lay_ms)
         }
     }
 }

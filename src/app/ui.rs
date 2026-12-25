@@ -1,18 +1,22 @@
+use std::time::Instant;
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::Terminal;
 use serde_json::json;
 
+use super::screencast::ActiveFormat;
 use super::state::{AppState, EvalKind, JumpDest};
 use super::viewport::send_stuck_probe;
+use crate::cli::ScreencastFormat;
 use crate::engine::host::ChromeClient;
 use crate::hints;
 use crate::input::keymap;
 use crate::input::mode::{Mode, Overlay, PickerPayload, SelectionMode};
 use crate::profile;
 use crate::ui::backend::AnsiBackend;
-use crate::ui::bars::{self, BottomBarInfo, TopBarInfo};
+use crate::ui::bars::{self, BottomBarInfo, PerfBarInfo, PerfLayerInfo, TopBarInfo};
 use crate::ui::dialog;
 use crate::ui::picker::{PickerItem, PickerState};
 use crate::ui::reader;
@@ -310,7 +314,11 @@ pub(super) fn trigger_reader(state: &mut AppState, chrome: &mut ChromeClient, te
     }
 }
 
-pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState) {
+pub(super) fn draw_ui(
+    terminal: &mut Terminal<AnsiBackend>,
+    state: &mut AppState,
+    layout_scale: f64,
+) {
     if let Overlay::Reader(ref mut r) = state.overlay {
         let _ = terminal.draw(|frame| {
             let area = frame.area();
@@ -374,14 +382,22 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
         state.keymap.pending_display()
     };
 
+    let perf_data = if state.show_perf_bar {
+        Some(build_perf_bar_data(state, layout_scale))
+    } else {
+        None
+    };
+
     let _ = terminal.draw(|frame| {
         let area = frame.area();
         let top_h = if state.show_top_bar { 1 } else { 0 };
+        let perf_h = if state.show_perf_bar { 1 } else { 0 };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(top_h),
                 Constraint::Min(0),
+                Constraint::Length(perf_h),
                 Constraint::Length(1),
             ])
             .split(area);
@@ -402,9 +418,32 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
             );
         }
 
+        if let Some(ref pd) = perf_data {
+            bars::render_perf_bar(
+                frame,
+                chunks[2],
+                &PerfBarInfo {
+                    format_label: &pd.format_label,
+                    format_is_jpeg: pd.format_is_jpeg,
+                    format_suffix: pd.format_suffix,
+                    fps: pd.snap.fps,
+                    render_dpr: pd.render_dpr,
+                    every_nth_frame: pd.every_nth_frame,
+                    is_idle: pd.snap.is_idle,
+                    layers: pd.snap.layers.map(|l| PerfLayerInfo {
+                        mode: l.mode,
+                        placed_count: l.placed_count,
+                        kept_pct: l.kept_pct,
+                        shifted_pct: l.shifted_pct,
+                        replaced_pct: l.replaced_pct,
+                    }),
+                },
+            );
+        }
+
         bars::render_bottom_bar(
             frame,
-            chunks[2],
+            chunks[3],
             &BottomBarInfo {
                 mode: state.mode,
                 selection: active_selection,
@@ -424,4 +463,38 @@ pub(super) fn draw_ui(terminal: &mut Terminal<AnsiBackend>, state: &mut AppState
             dialog::render_help(frame, area);
         }
     });
+}
+
+struct PerfBarData {
+    format_label: String,
+    format_is_jpeg: bool,
+    format_suffix: &'static str,
+    render_dpr: f64,
+    every_nth_frame: u8,
+    snap: super::perf::PerfSnapshot,
+}
+
+fn build_perf_bar_data(state: &mut AppState, layout_scale: f64) -> PerfBarData {
+    let now = Instant::now();
+    let snap = state.perf.snapshot(now);
+    state.perf.record_rendered(snap, now);
+    let fmt_suffix = if state.force_whole {
+        "whole"
+    } else if state.screencast.pref == ScreencastFormat::Auto {
+        "auto"
+    } else {
+        ""
+    };
+    let (format_label, format_is_jpeg) = match state.screencast.active {
+        ActiveFormat::Jpeg => (format!("JPG {}%", state.screencast.quality), true),
+        ActiveFormat::Png => ("PNG".to_string(), false),
+    };
+    PerfBarData {
+        format_label,
+        format_is_jpeg,
+        format_suffix: fmt_suffix,
+        render_dpr: state.screencast.render_dpr(layout_scale, state.zoom_pct),
+        every_nth_frame: state.screencast.every_nth_frame(),
+        snap,
+    }
 }

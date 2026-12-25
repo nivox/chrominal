@@ -5,6 +5,7 @@ mod input;
 mod modes;
 mod mouse;
 mod overlays;
+mod perf;
 mod picker;
 mod screencast;
 mod state;
@@ -121,6 +122,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let mut window_tracker = WindowTracker::new(cfg!(target_os = "macos"));
     let mut state = AppState::new(&args, profile_dir.clone(), start_page_url);
     state.term_colors = caps.colors;
+    state.force_whole = force_whole;
 
     let version_id = chrome.send("Browser.getVersion", json!({}), None)?;
     chrome.send(
@@ -511,7 +513,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         || last_scroll_input.elapsed() <= Duration::from_millis(300);
                     let encoded_len = df.encoded_len;
                     let decode_total_ms = df.b64_ms + df.decode_ms;
-                    let (mode, changed_px, layers_ms) = render_decoded_frame(
+                    let (stats, layers_ms) = render_decoded_frame(
                         df,
                         term_size,
                         row_offset,
@@ -523,21 +525,26 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                         &mut local_tx,
                         &mut frame_buf,
                     );
-                    if mode != "noop" && changed_px >= SUBSTANTIAL_PX {
-                        last_substantial_change = Instant::now();
-                    }
                     let now = Instant::now();
+                    state.perf.on_frame(&stats, now);
+                    if stats.mode != "noop" && stats.changed_px >= SUBSTANTIAL_PX {
+                        last_substantial_change = now;
+                    }
                     if let Some(action) = state.screencast.on_frame(
                         encoded_len,
                         decode_total_ms,
                         layers_ms,
-                        mode == "noop",
-                        changed_px,
+                        stats.mode == "noop",
+                        stats.changed_px,
                         effective_force_whole,
                         layout_scale,
                         state.zoom_pct,
                         now,
                     ) {
+                        if state.show_perf_bar {
+                            state.perf.invalidate_ui();
+                            state.ui_dirty = true;
+                        }
                         if let Some(sid) = state.tabs.active_session_id() {
                             match action {
                                 ScreencastAction::RestartScreencast => {
@@ -573,6 +580,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                     .maybe_idle_upgrade(last_scroll_input, effective_force_whole, Instant::now())
                     .is_some()
                 {
+                    if state.show_perf_bar {
+                        state.perf.invalidate_ui();
+                        state.ui_dirty = true;
+                    }
                     if let Some(sid) = state.tabs.active_session_id() {
                         let _ = start_screencast(
                             &mut chrome,
@@ -587,16 +598,20 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 }
                 let idle_start = Instant::now();
                 let before = frame_buf.len();
-                if layers.maybe_idle_flatten(row_offset, &mut local_tx, &mut frame_buf)
-                    && crate::trace::is_enabled()
-                {
-                    crate::trace::log(
-                        "idle_flatten",
-                        json!({
-                            "ms": (idle_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
-                            "bytes_out": frame_buf.len().saturating_sub(before),
-                        }),
-                    );
+                if layers.maybe_idle_flatten(row_offset, &mut local_tx, &mut frame_buf) {
+                    state.perf.on_idle_flatten(layers.placed_count());
+                    if state.show_perf_bar {
+                        state.ui_dirty = true;
+                    }
+                    if crate::trace::is_enabled() {
+                        crate::trace::log(
+                            "idle_flatten",
+                            json!({
+                                "ms": (idle_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                                "bytes_out": frame_buf.len().saturating_sub(before),
+                            }),
+                        );
+                    }
                 }
             }
         }
@@ -667,8 +682,12 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             continue;
         }
 
+        if state.show_perf_bar && state.perf.tick(Instant::now()) {
+            state.ui_dirty = true;
+        }
+
         if state.ui_dirty {
-            draw_ui(&mut terminal, &mut state);
+            draw_ui(&mut terminal, &mut state, layout_scale);
             frame_buf.extend_from_slice(&terminal.backend_mut().take_bytes());
             let active_hints = if matches!(state.overlay, Overlay::None) {
                 state

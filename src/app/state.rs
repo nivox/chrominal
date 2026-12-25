@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::decoder::DecodedFrame;
 use super::mouse::ClickTracker;
+use super::perf::PerfStats;
 use super::screencast::ScreencastController;
 use crate::cli::{CliArgs, ClickBehavior};
 use crate::hints::{self, HintSession};
@@ -115,6 +116,9 @@ pub(super) struct AppState {
     pub(super) jump: Option<JumpSession>,
     pub(super) cursor: PointerCursor,
     pub(super) show_top_bar: bool,
+    pub(super) show_perf_bar: bool,
+    pub(super) force_whole: bool,
+    pub(super) perf: PerfStats,
     pub(super) spinner_tick: usize,
     pub(super) zoom_pct: u16,
     pub(super) scroll_pct: u8,
@@ -179,6 +183,9 @@ impl AppState {
             jump: None,
             cursor: PointerCursor::new(),
             show_top_bar: !args.no_top_bar,
+            show_perf_bar: false,
+            force_whole: args.whole_frame,
+            perf: PerfStats::new(),
             spinner_tick: 0,
             zoom_pct: 100,
             scroll_pct: 0,
@@ -266,8 +273,18 @@ impl AppState {
         }
     }
 
+    pub(super) fn bottom_rows(&self) -> u16 {
+        if self.show_perf_bar {
+            2
+        } else {
+            1
+        }
+    }
+
     pub(super) fn viewport_rows(&self, total_rows: u16) -> u16 {
-        total_rows.saturating_sub(1 + self.row_offset()).max(1)
+        total_rows
+            .saturating_sub(self.bottom_rows() + self.row_offset())
+            .max(1)
     }
 
     pub(super) fn active_url(&self) -> &str {

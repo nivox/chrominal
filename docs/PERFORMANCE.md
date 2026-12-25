@@ -6,8 +6,9 @@ Reference for **chrominal**'s JSONL observability tracer and `chrominal-harness`
 
 ## 1. Overview
 
-`chrominal` includes two complementary performance tools:
+`chrominal` includes three complementary performance tools:
 
+* **Live performance bar (`:perfbar`):** Optional 1-row bar above the bottom status bar displaying the active rendering format/quality (`PNG`/`JPG <q>%` with `auto`/`whole`), rolling 1 s rendered FPS, effective render DPR and `everyNthFrame` tier, Kitty layer area breakdown (`keep`/`shift`/`repl` %, retaining the last non-noop frame while `idle`), and compositor mode + live placement count.
 * **Built-in JSONL tracer (`src/trace.rs`):** Disabled by default (a single `AtomicBool::load` check). When enabled, emits timestamped JSON lines across terminal probing, CDP round-trips, key input, PNG decoding, `Layers` compositing, and PTY flushing.
 * **`chrominal-harness` (`run --summary` & `analyze`):** Runs declarative JSON scenarios inside a real Unix PTY backed by the virtual Kitty terminal emulator, captures screenshots and logs, and summarizes trace latency breakdowns (`--summary`). `chrominal-harness analyze <trace.jsonl>` also summarizes traces captured directly in a real terminal.
 

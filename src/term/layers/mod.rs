@@ -62,6 +62,79 @@ pub struct UpdateStats {
     pub strips: usize,
     pub placed_count: usize,
     pub changed_px: usize,
+    pub total_px: u64,
+    pub kept_px: u64,
+    pub shifted_px: u64,
+    pub replaced_px: u64,
+}
+
+impl UpdateStats {
+    pub fn whole(mode: &'static str, placed_count: usize, total_px: u64) -> Self {
+        Self {
+            mode,
+            strips: 0,
+            placed_count,
+            changed_px: total_px as usize,
+            total_px,
+            kept_px: 0,
+            shifted_px: 0,
+            replaced_px: total_px,
+        }
+    }
+
+    pub fn noop(placed_count: usize, total_px: u64) -> Self {
+        Self {
+            mode: "noop",
+            strips: 0,
+            placed_count,
+            changed_px: 0,
+            total_px,
+            kept_px: total_px,
+            shifted_px: 0,
+            replaced_px: 0,
+        }
+    }
+}
+
+fn rect_overlap_area(r: ChangedRect, x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
+    let ox0 = r.x.max(x0);
+    let oy0 = r.y.max(y0);
+    let ox1 = (r.x + r.w).min(x1);
+    let oy1 = (r.y + r.h).min(y1);
+    if ox1 > ox0 && oy1 > oy0 {
+        (ox1 - ox0) as u64 * (oy1 - oy0) as u64
+    } else {
+        0
+    }
+}
+
+fn compute_layer_breakdown(
+    w: u32,
+    h: u32,
+    exposed: Option<ExposedBand>,
+    rects: &[ChangedRect],
+) -> (u64, u64, u64, u64) {
+    let total_px = (w as u64) * (h as u64);
+    let replaced_px = rects
+        .iter()
+        .map(|r| (r.w as u64) * (r.h as u64))
+        .sum::<u64>()
+        .min(total_px);
+    let shifted_px = if let Some(exp) = exposed {
+        let (sy0, sy1) = if exp.y0 > 0 { (0, exp.y0) } else { (exp.y1, h) };
+        let band_area = (exp.x1.saturating_sub(exp.x0) as u64) * (sy1.saturating_sub(sy0) as u64);
+        let overwritten: u64 = rects
+            .iter()
+            .map(|&r| rect_overlap_area(r, exp.x0, sy0, exp.x1, sy1))
+            .sum();
+        band_area
+            .saturating_sub(overwritten)
+            .min(total_px.saturating_sub(replaced_px))
+    } else {
+        0
+    };
+    let kept_px = total_px.saturating_sub(shifted_px.saturating_add(replaced_px));
+    (total_px, kept_px, shifted_px, replaced_px)
 }
 
 pub struct Layers {
@@ -133,14 +206,10 @@ impl Layers {
             || self.height != view.h
             || self.prev_rgb.len() != view.rgb.len()
             || target_changed;
+        let total_px_u64 = (view.w as u64) * (view.h as u64);
         if view.force_whole || size_changed {
             let mode = self.emit_whole(view, local_tx, out);
-            return UpdateStats {
-                mode,
-                strips: 0,
-                placed_count: self.placed.len(),
-                changed_px: (view.w as usize) * (view.h as usize),
-            };
+            return UpdateStats::whole(mode, self.placed.len(), total_px_u64);
         }
 
         let is_lossy = view.diff_tolerance > 0;
@@ -151,12 +220,7 @@ impl Layers {
         };
 
         if self.prev_rgb == view.rgb {
-            return UpdateStats {
-                mode: "noop",
-                strips: 0,
-                placed_count: self.placed.len(),
-                changed_px: 0,
-            };
+            return UpdateStats::noop(self.placed.len(), total_px_u64);
         }
 
         let regions = if view.detect_scroll && view.target_cells.is_none() {
@@ -173,26 +237,16 @@ impl Layers {
         let (changed_px, rects) =
             find_changed_rects(&self.prev_rgb, view.rgb, view.w, view.h, exposed, eff_tol);
         if rects.is_empty() && exposed.is_none() {
-            return UpdateStats {
-                mode: "noop",
-                strips: 0,
-                placed_count: self.placed.len(),
-                changed_px: 0,
-            };
+            return UpdateStats::noop(self.placed.len(), total_px_u64);
         }
-        let total_px = (view.w as usize) * (view.h as usize);
+        let total_px = total_px_u64 as usize;
         let over_half = total_px > 0 && changed_px * 2 > total_px;
         let over_limits = self.placed.len() + rects.len() > MAX_PLACEMENTS
             || self.total_bytes >= MAX_TERMINAL_BYTES
             || self.next_z + (rects.len() as i32) >= MAX_Z;
         if over_half || over_limits {
             let mode = self.emit_whole(view, local_tx, out);
-            return UpdateStats {
-                mode,
-                strips: 0,
-                placed_count: self.placed.len(),
-                changed_px: total_px,
-            };
+            return UpdateStats::whole(mode, self.placed.len(), total_px_u64);
         }
 
         self.emit_delta_rects(view, &rects, is_lossy, local_tx, out);
@@ -200,6 +254,8 @@ impl Layers {
         // only update the pixels that were actually uploaded so unchanged crisp
         // PNG regions retain their exact lossless reference pixels during JPEG mode.
         copy_rects_into_prev(&mut self.prev_rgb, view.rgb, view.w, &rects);
+        let (total_px, kept_px, shifted_px, replaced_px) =
+            compute_layer_breakdown(view.w, view.h, exposed, &rects);
         UpdateStats {
             mode: if exposed.is_some() {
                 "scroll_delta"
@@ -209,7 +265,15 @@ impl Layers {
             strips: rects.len(),
             placed_count: self.placed.len(),
             changed_px,
+            total_px,
+            kept_px,
+            shifted_px,
+            replaced_px,
         }
+    }
+
+    pub fn placed_count(&self) -> usize {
+        self.placed.len()
     }
 
     pub fn maybe_idle_flatten(
@@ -1323,5 +1387,56 @@ mod tests {
             .find(|p| p.x == 0 && p.w == sidebar_w && p.h == h)
             .expect("split left base piece");
         assert!(base_left.z < sidebar_z);
+    }
+
+    #[test]
+    fn compute_layer_breakdown_handles_scroll_and_overwrite() {
+        // Full width 100x100, scrolled up by 20px (exposed band at bottom y=[80, 100)).
+        let exp = Some(ExposedBand {
+            x0: 0,
+            x1: 100,
+            y0: 80,
+            y1: 100,
+        });
+        let rects = vec![
+            // Exposed bottom band: 100x20 = 2000px
+            ChangedRect {
+                x: 0,
+                y: 80,
+                w: 100,
+                h: 20,
+            },
+            // Sticky header inside shifted region overwritten: 100x10 = 1000px
+            ChangedRect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 10,
+            },
+        ];
+        let (total, kept, shifted, replaced) = compute_layer_breakdown(100, 100, exp, &rects);
+        assert_eq!(total, 10_000);
+        assert_eq!(replaced, 3_000);
+        assert_eq!(shifted, 7_000);
+        assert_eq!(kept, 0);
+
+        // Partial horizontal scroll band [20, 100), leaving left sidebar [0, 20) kept.
+        let side_exp = Some(ExposedBand {
+            x0: 20,
+            x1: 100,
+            y0: 0,
+            y1: 20,
+        });
+        let side_rects = vec![ChangedRect {
+            x: 20,
+            y: 0,
+            w: 80,
+            h: 20,
+        }];
+        let (t2, k2, s2, r2) = compute_layer_breakdown(100, 100, side_exp, &side_rects);
+        assert_eq!(t2, 10_000);
+        assert_eq!(r2, 1_600);
+        assert_eq!(s2, 6_400);
+        assert_eq!(k2, 2_000);
     }
 }
