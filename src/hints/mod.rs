@@ -4,9 +4,11 @@ mod sprite;
 
 use layout::assign_cells_subset;
 #[cfg(test)]
+use layout::generate_labels;
+#[cfg(test)]
 use layout::JumpWord;
 pub use layout::{
-    assign_cells, compute_jump_hints, generate_labels, parse_jump_candidates_json,
+    assign_cells, compute_jump_hints, generate_labels_with, parse_jump_candidates_json,
     resolve_prefix_jump, JumpCandidate, JumpMatchResult, PrefixJumpMatch, HINT_ALPHABET,
 };
 pub use scripts::{
@@ -174,11 +176,28 @@ pub struct HintSession {
     pub yank: bool,
     pub scroll_x: i32,
     pub scroll_y: i32,
+    alphabet: Vec<char>,
     grid: GridMetrics,
 }
 
 impl HintSession {
+    #[allow(dead_code)]
     pub fn from_json(raw: &str, new_tab: bool, yank: bool, grid: GridMetrics) -> Option<Self> {
+        Self::from_json_with_alphabet(raw, new_tab, yank, grid, HINT_ALPHABET)
+    }
+
+    pub fn from_json_with_alphabet(
+        raw: &str,
+        new_tab: bool,
+        yank: bool,
+        grid: GridMetrics,
+        alphabet: &[char],
+    ) -> Option<Self> {
+        let alphabet: Vec<char> = if alphabet.len() < 2 {
+            HINT_ALPHABET.to_vec()
+        } else {
+            alphabet.to_vec()
+        };
         let val: Value = serde_json::from_str(raw).ok()?;
         let scroll_x = val.get("scrollX").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         let scroll_y = val.get("scrollY").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -221,7 +240,7 @@ impl HintSession {
         }
         // Highest semantic priority gets the shortest home-row labels first.
         targets.sort_by_key(|t| (-t.priority, t.top, t.left, t.y, t.x));
-        let labels = generate_labels(targets.len());
+        let labels = generate_labels_with(targets.len(), &alphabet);
         for (t, label) in targets.iter_mut().zip(labels) {
             t.label = label;
         }
@@ -233,6 +252,7 @@ impl HintSession {
             yank,
             scroll_x,
             scroll_y,
+            alphabet,
             grid,
         })
     }
@@ -251,7 +271,7 @@ impl HintSession {
     /// Pushes a hint character. Returns `Some(target)` if a unique match is activated.
     pub fn push_char(&mut self, ch: char) -> Option<HintTarget> {
         let lower = ch.to_ascii_lowercase();
-        if !HINT_ALPHABET.contains(&lower) {
+        if !self.alphabet.contains(&lower) {
             return None;
         }
         self.typed.push(lower);

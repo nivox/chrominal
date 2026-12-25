@@ -1,0 +1,124 @@
+# Chrominal default configuration reference.
+#
+# Copy this file to:
+#   $XDG_CONFIG_HOME/chrominal/config.toml
+#   (fallback: ~/.config/chrominal/config.toml)
+#
+# Or pass an explicit path via:
+#   --config <path>   (env: CHROMINAL_CONFIG)
+#
+# Pass --no-config to ignore config files completely.
+# Precedence: CLI flags > environment variables > config file > built-in defaults.
+
+[browser]
+# Path or binary name of system Chrome/Chromium.
+# Empty string means auto-discover.
+# CLI: --chrome <path> | Env: CHROMINAL_CHROME
+chrome = ""
+
+# Extra flags appended to Chrome's default command-line arguments.
+# Note: applied when the per-profile Chrome host spawns Chrome.
+# Examples: ["--use-mock-keychain"], ["--password-store=basic"], ["--proxy-server=http://127.0.0.1:8080"]
+chrome_args = []
+
+# Directory used to store the Chrome profile, cookies, and bookmarks.
+# Empty string uses $XDG_DATA_HOME/chrominal/profile (fallback: ~/.local/share/chrominal/profile).
+# Supports leading "~/" expansion.
+profile_dir = ""
+
+# URL opened when starting without a URL argument or when opening a blank new tab.
+# Empty string uses the built-in chrominal start page.
+homepage = ""
+
+# Search engine URL template used when input is not a URL.
+# Must contain "{}" where the percent-encoded query is inserted.
+search_engine = "https://duckduckgo.com/?q={}"
+
+# Allow media autoplay without a user gesture.
+# Note: applied when the per-profile Chrome host spawns Chrome.
+# CLI: --autoplay / --no-autoplay
+autoplay = true
+
+# Delete Chrome's SQLite History files when the Chrome host exits.
+# Note: applied when the per-profile Chrome host shuts down.
+clear_history_on_exit = true
+
+# External editor command used for Ctrl-G in Insert mode and Reader mode.
+# Empty string falls back to $VISUAL, then $EDITOR, then "vi".
+editor = ""
+
+[display]
+# CSS layout scale factor: "auto" (inferred from terminal cell DPI) or a positive number.
+# CLI: --scale <f64> | Env: CHROMINAL_SCALE
+scale = "auto"
+
+# Chrome render DPR: "auto" (adaptive) or a fixed number in 0.25..=4.0.
+# CLI: --render-scale <auto|f64> | Env: CHROMINAL_RENDER_SCALE
+render_scale = "auto"
+
+# Screencast image format: "auto", "png", or "jpeg".
+# CLI: --format <auto|png|jpeg> | Env: CHROMINAL_FORMAT
+format = "auto"
+
+# JPEG screencast quality (1..=100).
+# CLI: --quality <1-100> | Env: CHROMINAL_QUALITY
+quality = 85
+
+# Maximum screencast frame rate (1..=60).
+# CLI: --max-fps <1-60> | Env: CHROMINAL_MAX_FPS
+max_fps = 30
+
+# Force whole-frame PNG rendering instead of incremental Kitty layers.
+# CLI: --whole-frame / --no-whole-frame | Env: CHROMINAL_TRANSFER=png
+whole_frame = false
+
+# Show the 1-row top bar on startup.
+# CLI: --top-bar / --no-top-bar
+top_bar = true
+
+# Show the 1-row performance info bar on startup.
+perf_bar = false
+
+# Initial and reset zoom percentage (25..=400).
+default_zoom = 100
+
+# Strictly ascending zoom steps in percent (each 25..=400).
+zoom_levels = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]
+
+[navigation]
+# CSS pixels scrolled per j/k/h/l step (1..=2000).
+scroll_step = 80
+
+# Mode after clicking in Visual/Caret mode: "normal" or "stay".
+# CLI: --after-click <normal|stay> | Env: CHROMINAL_AFTER_CLICK
+after_click = "normal"
+
+# Coarse cursor step in terminal cells for H/J/K/L in Visual mode (1..=100).
+visual_coarse_cells = 5
+
+# Fine cursor step in CSS pixels for Ctrl-h/j/k/l in Visual mode (1..=200).
+visual_fine_px = 4
+
+[hints]
+# Hint badge and font scale factor (0.5..=4.0).
+# CLI: --hint-scale <f64> | Env: CHROMINAL_HINT_SCALE
+scale = 1.5
+
+# Hint label alphabet (at least 2 unique ASCII lowercase letters a-z).
+alphabet = "sadfjklewcmpgh"
+
+[reader]
+# Maximum text column width for the native TUI markdown reader (20..=300).
+max_width = 88
+
+# Maximum content width in `ch` units for the in-page HTML reader overlay (20..=200).
+html_max_width_ch = 72
+
+# Font size in pixels for the in-page HTML reader overlay (8..=48).
+html_font_size_px = 18
+
+[debug]
+# Write JSONL observability trace to this file path.
+# Empty string disables tracing.
+# CLI: --trace <path> | Env: CHROMINAL_TRACE
+trace = ""

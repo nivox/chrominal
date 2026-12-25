@@ -1,5 +1,6 @@
 mod app;
 mod cli;
+mod config;
 mod engine;
 mod hints;
 mod input;
@@ -36,22 +37,26 @@ fn main() {
         println!("chrominal {}", cli::VERSION);
         return;
     }
-    trace::init(args.trace.as_deref());
+    trace::init(args.config.debug.trace.as_deref());
     if trace::is_enabled() {
-        let render_scale_str = match args.render_scale {
+        let render_scale_str = match args.config.display.render_scale {
             cli::RenderScale::Auto => "auto".to_string(),
             cli::RenderScale::Fixed(v) => format!("{v}"),
+        };
+        let scale_str = match args.config.display.scale {
+            config::LayoutScale::Auto => "auto".to_string(),
+            config::LayoutScale::Fixed(v) => format!("{v}"),
         };
         trace::log(
             "startup",
             serde_json::json!({
-                "scale": args.scale,
+                "scale": scale_str,
                 "render_scale": render_scale_str,
-                "format": format!("{:?}", args.format),
-                "quality": args.quality,
-                "max_fps": args.max_fps,
-                "no_autoplay": args.no_autoplay,
-                "whole_frame": args.whole_frame,
+                "format": format!("{:?}", args.config.display.format),
+                "quality": args.config.display.quality,
+                "max_fps": args.config.display.max_fps,
+                "no_autoplay": !args.config.browser.autoplay,
+                "whole_frame": args.config.display.whole_frame,
                 "url": args.url,
             }),
         );

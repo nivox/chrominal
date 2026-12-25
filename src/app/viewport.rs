@@ -14,10 +14,21 @@ use crate::term::size::TermSize;
 
 pub(super) const ZOOM_LEVELS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
 
+#[allow(dead_code)]
 pub fn step_zoom(current: u16, delta: i32) -> u16 {
-    let idx = ZOOM_LEVELS.iter().position(|&z| z >= current).unwrap_or(5);
-    let next = (idx as i32 + delta).clamp(0, (ZOOM_LEVELS.len() - 1) as i32) as usize;
-    ZOOM_LEVELS[next]
+    step_zoom_in(current, delta, ZOOM_LEVELS)
+}
+
+pub fn step_zoom_in(current: u16, delta: i32, levels: &[u16]) -> u16 {
+    if levels.is_empty() {
+        return current;
+    }
+    let idx = levels
+        .iter()
+        .position(|&z| z >= current)
+        .unwrap_or(levels.len() - 1);
+    let next = (idx as i32 + delta).clamp(0, (levels.len() - 1) as i32) as usize;
+    levels[next]
 }
 
 pub fn effective_scale(scale: f64, zoom_pct: u16) -> f64 {

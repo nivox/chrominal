@@ -260,6 +260,8 @@ pub fn reader_overlay_mount_js(
     art: &ExtractedArticle,
     pos: Option<&ReaderScrollPos>,
     colors: &TermColors,
+    max_width_ch: u16,
+    font_size_px: u16,
 ) -> String {
     let bg = colors.bg.unwrap_or((22, 24, 29));
     let fg = colors.fg.unwrap_or((226, 229, 236));
@@ -301,7 +303,7 @@ pub fn reader_overlay_mount_js(
   if (old) old.remove();
   const root = document.createElement('div');
   root.id = '__chrominal_reader';
-  root.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:{bg_hex};color:{fg_hex};overflow-y:auto;padding:40px 24px 96px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:18px;line-height:1.7;box-sizing:border-box;';
+  root.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:{bg_hex};color:{fg_hex};overflow-y:auto;padding:40px 24px 96px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:{font_size_px}px;line-height:1.7;box-sizing:border-box;';
   const style = document.createElement('style');
   style.textContent = `
     #__chrominal_reader {{
@@ -316,7 +318,7 @@ pub fn reader_overlay_mount_js(
       color: var(--cr-fg) !important;
     }}
     #__chrominal_reader * {{ color: var(--cr-fg) !important; background-color: transparent !important; border-color: var(--cr-border) !important; }}
-    #__chrominal_reader .cr-inner {{ max-width: 72ch; margin: 0 auto; }}
+    #__chrominal_reader .cr-inner {{ max-width: {max_width_ch}ch; margin: 0 auto; }}
     #__chrominal_reader h1 {{ font-size: 1.9em; line-height: 1.25; margin: 0 0 12px; color: var(--cr-fg) !important; }}
     #__chrominal_reader h2, #__chrominal_reader h3, #__chrominal_reader h4 {{ color: var(--cr-subheading) !important; margin-top: 1.6em; line-height: 1.3; }}
     #__chrominal_reader a, #__chrominal_reader a * {{ color: var(--cr-link) !important; text-decoration: underline !important; }}

@@ -124,6 +124,7 @@ pub struct ReaderState {
     pub search_query: String,
     pub current_match_line: Option<usize>,
     pub last_rendered_width: u16,
+    pub max_width: u16,
     pub mode: ReaderMode,
     pub saved_caret: Option<ReaderCaret>,
     pub(crate) pending_sync: Option<ReaderScrollPos>,
@@ -139,6 +140,7 @@ impl ReaderState {
             search_query: String::new(),
             current_match_line: None,
             last_rendered_width: 0,
+            max_width: 88,
             mode: ReaderMode::Normal,
             saved_caret: None,
             pending_sync: None,
@@ -151,6 +153,11 @@ impl ReaderState {
         let mut s = Self::new(article);
         s.pending_sync = Some(pos);
         s
+    }
+
+    pub fn with_max_width(mut self, max_width: u16) -> Self {
+        self.max_width = max_width.max(20);
+        self
     }
 
     pub fn ensure_wrapped(&mut self, content_w: u16) {
@@ -169,7 +176,7 @@ impl ReaderState {
 
     pub fn ensure_wrapped_default(&mut self, cols: u16) {
         if self.wrapped_lines.is_empty() {
-            let w = cols.saturating_sub(4).clamp(20, 88);
+            let w = cols.saturating_sub(4).clamp(20, self.max_width.max(20));
             self.ensure_wrapped(w);
         }
     }
@@ -356,15 +363,21 @@ impl ReaderState {
         render::render_reader(self, frame, area);
     }
 
-    pub fn open_in_editor(&self) -> Result<(), String> {
-        edit_in_external_editor(&self.article.markdown, "md").map(|_| ())
+    pub fn open_in_editor(&self, editor_override: Option<&str>) -> Result<(), String> {
+        edit_in_external_editor(&self.article.markdown, "md", editor_override).map(|_| ())
     }
 }
 
-pub fn edit_in_external_editor(initial: &str, ext: &str) -> Result<String, String> {
-    let editor = env::var("VISUAL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+pub fn edit_in_external_editor(
+    initial: &str,
+    ext: &str,
+    editor_override: Option<&str>,
+) -> Result<String, String> {
+    let editor = editor_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| "vi".to_string());
     let mut parts = editor.split_whitespace();

@@ -499,35 +499,43 @@ pub(super) fn handle_pointer_key(
             moved = true;
         }
         (KeyCode::Char('H'), false) => {
-            state.cursor.move_by(-step_x * 5, 0, max_x, max_y);
+            let coarse = state.config.navigation.visual_coarse_cells;
+            state.cursor.move_by(-step_x * coarse, 0, max_x, max_y);
             moved = true;
         }
         (KeyCode::Char('L'), false) => {
-            state.cursor.move_by(step_x * 5, 0, max_x, max_y);
+            let coarse = state.config.navigation.visual_coarse_cells;
+            state.cursor.move_by(step_x * coarse, 0, max_x, max_y);
             moved = true;
         }
         (KeyCode::Char('K'), false) => {
-            state.cursor.move_by(0, -step_y * 5, max_x, max_y);
+            let coarse = state.config.navigation.visual_coarse_cells;
+            state.cursor.move_by(0, -step_y * coarse, max_x, max_y);
             moved = true;
         }
         (KeyCode::Char('J'), false) => {
-            state.cursor.move_by(0, step_y * 5, max_x, max_y);
+            let coarse = state.config.navigation.visual_coarse_cells;
+            state.cursor.move_by(0, step_y * coarse, max_x, max_y);
             moved = true;
         }
         (KeyCode::Char('h'), true) => {
-            state.cursor.move_by(-4, 0, max_x, max_y);
+            let fine = state.config.navigation.visual_fine_px;
+            state.cursor.move_by(-fine, 0, max_x, max_y);
             moved = true;
         }
         (KeyCode::Char('l'), true) => {
-            state.cursor.move_by(4, 0, max_x, max_y);
+            let fine = state.config.navigation.visual_fine_px;
+            state.cursor.move_by(fine, 0, max_x, max_y);
             moved = true;
         }
         (KeyCode::Char('k'), true) => {
-            state.cursor.move_by(0, -4, max_x, max_y);
+            let fine = state.config.navigation.visual_fine_px;
+            state.cursor.move_by(0, -fine, max_x, max_y);
             moved = true;
         }
         (KeyCode::Char('j'), true) => {
-            state.cursor.move_by(0, 4, max_x, max_y);
+            let fine = state.config.navigation.visual_fine_px;
+            state.cursor.move_by(0, fine, max_x, max_y);
             moved = true;
         }
         (KeyCode::Enter, _) => {

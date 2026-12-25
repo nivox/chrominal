@@ -9,39 +9,56 @@ pub const HINT_ALPHABET: &[char] = &[
     's', 'a', 'd', 'f', 'j', 'k', 'l', 'e', 'w', 'c', 'm', 'p', 'g', 'h',
 ];
 
+#[cfg(test)]
 pub fn generate_labels(count: usize) -> Vec<String> {
+    generate_labels_with(count, HINT_ALPHABET)
+}
+
+pub fn generate_labels_with(count: usize, alphabet: &[char]) -> Vec<String> {
+    let alphabet = if alphabet.len() < 2 {
+        HINT_ALPHABET
+    } else {
+        alphabet
+    };
     if count == 0 {
         return Vec::new();
     }
-    let k = HINT_ALPHABET.len();
+    let k = alphabet.len();
     if count <= k {
-        return HINT_ALPHABET[..count]
-            .iter()
-            .map(|c| c.to_string())
-            .collect();
+        return alphabet[..count].iter().map(|c| c.to_string()).collect();
     }
     if count <= k * k {
-        // Reserve `prefixes` letters from the end of HINT_ALPHABET for 2-char codes,
-        // keeping `singles = k - prefixes` home-row letters as 1-char codes.
-        let prefixes = (count - k).div_ceil(k - 1).min(k);
-        let singles = k - prefixes;
-        let mut labels = Vec::with_capacity(count);
-        for &c in &HINT_ALPHABET[..singles] {
-            labels.push(c.to_string());
-        }
-        'outer: for &p in &HINT_ALPHABET[singles..] {
-            for &s in HINT_ALPHABET {
-                if labels.len() >= count {
-                    break 'outer;
-                }
-                let mut code = String::with_capacity(2);
-                code.push(p);
-                code.push(s);
-                labels.push(code);
-            }
-        }
-        return labels;
+        return generate_two_char_labels(count, alphabet);
     }
+    generate_multi_char_labels(count, alphabet)
+}
+
+fn generate_two_char_labels(count: usize, alphabet: &[char]) -> Vec<String> {
+    let k = alphabet.len();
+    // Reserve `prefixes` letters from the end of `alphabet` for 2-char codes,
+    // keeping `singles = k - prefixes` home-row letters as 1-char codes.
+    let prefixes = (count - k).div_ceil(k - 1).min(k);
+    let singles = k - prefixes;
+    let mut labels = Vec::with_capacity(count);
+    for &c in &alphabet[..singles] {
+        labels.push(c.to_string());
+    }
+    'outer: for &p in &alphabet[singles..] {
+        for &s in alphabet {
+            if labels.len() >= count {
+                break 'outer;
+            }
+            let mut code = String::with_capacity(2);
+            code.push(p);
+            code.push(s);
+            labels.push(code);
+        }
+    }
+    labels
+}
+
+fn generate_multi_char_labels(count: usize, alphabet: &[char]) -> Vec<String> {
+    let k = alphabet.len();
     let mut len = 3usize;
     let mut cap = k * k * k;
     while cap < count {
@@ -51,9 +68,9 @@ pub fn generate_labels(count: usize) -> Vec<String> {
     let mut labels = Vec::with_capacity(count);
     for idx in 0..count {
         let mut n = idx;
-        let mut chars = vec!['a'; len];
+        let mut chars = vec![alphabet[0]; len];
         for pos in (0..len).rev() {
-            chars[pos] = HINT_ALPHABET[n % k];
+            chars[pos] = alphabet[n % k];
             n /= k;
         }
         labels.push(chars.into_iter().collect());
@@ -474,6 +491,7 @@ pub fn compute_jump_hints(
                 yank: false,
                 scroll_x,
                 scroll_y,
+                alphabet: HINT_ALPHABET.to_vec(),
                 grid,
             })
         }

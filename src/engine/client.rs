@@ -24,6 +24,15 @@ pub struct ChromeClient {
     pending_rtts: VecDeque<(u64, Instant)>,
 }
 
+pub struct ChromeHostConfig<'a> {
+    pub chrome_bin: &'a Path,
+    pub profile_dir: &'a Path,
+    pub scale: f64,
+    pub no_autoplay: bool,
+    pub chrome_args: &'a [String],
+    pub clear_history_on_exit: bool,
+}
+
 impl ChromeClient {
     fn from_stream(stream: UnixStream) -> Result<(Self, UnixStream), String> {
         let reader = stream
@@ -41,20 +50,15 @@ impl ChromeClient {
         ))
     }
 
-    pub fn connect_or_spawn(
-        chrome_bin: &Path,
-        profile_dir: &Path,
-        scale: f64,
-        no_autoplay: bool,
-    ) -> Result<(Self, UnixStream), String> {
-        profile::ensure_secure_dir(profile_dir)?;
-        let sock_path = profile::socket_path(profile_dir);
+    pub fn connect_or_spawn(cfg: &ChromeHostConfig<'_>) -> Result<(Self, UnixStream), String> {
+        profile::ensure_secure_dir(cfg.profile_dir)?;
+        let sock_path = profile::socket_path(cfg.profile_dir);
 
         if let Ok(stream) = UnixStream::connect(&sock_path) {
             return Self::from_stream(stream);
         }
 
-        let _start_lock = profile::acquire_start_lock(profile_dir)?;
+        let _start_lock = profile::acquire_start_lock(cfg.profile_dir)?;
         if let Ok(stream) = UnixStream::connect(&sock_path) {
             return Self::from_stream(stream);
         }
@@ -64,13 +68,19 @@ impl ChromeClient {
         let mut cmd = Command::new(exe);
         cmd.arg("--internal-chrome-host")
             .arg("--profile")
-            .arg(profile_dir)
+            .arg(cfg.profile_dir)
             .arg("--chrome")
-            .arg(chrome_bin)
+            .arg(cfg.chrome_bin)
             .arg("--scale")
-            .arg(scale.to_string());
-        if no_autoplay {
+            .arg(cfg.scale.to_string());
+        if cfg.no_autoplay {
             cmd.arg("--no-autoplay");
+        }
+        for arg in cfg.chrome_args {
+            cmd.arg(format!("--chrome-arg={arg}"));
+        }
+        if !cfg.clear_history_on_exit {
+            cmd.arg("--keep-history");
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())

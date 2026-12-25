@@ -72,7 +72,10 @@ fn render_header(state: &ReaderState, frame: &mut Frame, area: Rect) {
 }
 
 fn render_body(state: &mut ReaderState, frame: &mut Frame, area: Rect) -> (usize, usize) {
-    let max_col_w = area.width.saturating_sub(4).clamp(20, 88);
+    let max_col_w = area
+        .width
+        .saturating_sub(4)
+        .clamp(20, state.max_width.max(20));
     let pad_x = area.width.saturating_sub(max_col_w) / 2;
     let body_area = Rect::new(area.x + pad_x, area.y, max_col_w, area.height);
     state.ensure_wrapped(max_col_w);

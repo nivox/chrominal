@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::cdp::{self, FrameDecoder};
 use super::chrome::ChromeProcess;
-pub use super::client::ChromeClient;
+pub use super::client::{ChromeClient, ChromeHostConfig};
 use super::mux::{ClientId, HostMux, MuxAction};
 use crate::profile;
 use crate::term::tty;
@@ -48,6 +48,10 @@ struct HostArgs {
     scale: f64,
     #[arg(long)]
     no_autoplay: bool,
+    #[arg(long = "chrome-arg", allow_hyphen_values = true)]
+    chrome_args: Vec<String>,
+    #[arg(long)]
+    keep_history: bool,
 }
 
 fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
@@ -79,6 +83,7 @@ pub fn run_host_cli(args: &[String]) -> Result<(), String> {
         &cfg.profile_dir,
         cfg.scale,
         cfg.no_autoplay,
+        &cfg.chrome_args,
     )?;
 
     let (tx, rx) = mpsc::channel::<HostEvent>();
@@ -130,14 +135,18 @@ pub fn run_host_cli(args: &[String]) -> Result<(), String> {
                 continue;
             }
             chrome.shutdown();
-            profile::cleanup_chrome_history(&cfg.profile_dir);
+            if !cfg.keep_history {
+                profile::cleanup_chrome_history(&cfg.profile_dir);
+            }
             let _ = fs::remove_file(&sock_path);
             return Ok(());
         }
     }
 
     chrome.shutdown();
-    profile::cleanup_chrome_history(&cfg.profile_dir);
+    if !cfg.keep_history {
+        profile::cleanup_chrome_history(&cfg.profile_dir);
+    }
     let _ = fs::remove_file(&sock_path);
     Ok(())
 }

@@ -460,7 +460,15 @@ impl Keymap {
     }
 }
 
+#[cfg(test)]
+pub const DEFAULT_SEARCH_ENGINE: &str = "https://duckduckgo.com/?q={}";
+
+#[cfg(test)]
 pub fn normalize_url(raw: &str) -> String {
+    normalize_url_with(raw, DEFAULT_SEARCH_ENGINE)
+}
+
+pub fn normalize_url_with(raw: &str, search_engine: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "about:blank".to_string();
@@ -483,7 +491,8 @@ pub fn normalize_url(raw: &str) -> String {
             return format!("https://{trimmed}");
         }
     }
-    format!("https://duckduckgo.com/?q={}", percent_encode(trimmed))
+    let encoded = percent_encode(trimmed);
+    search_engine.replace("{}", &encoded)
 }
 
 fn percent_encode(s: &str) -> String {

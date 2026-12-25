@@ -123,6 +123,8 @@ fn all_reader_js_builders_parse_cleanly() {
                 &art,
                 None,
                 &crate::term::graphics::TermColors::default(),
+                72,
+                18,
             ),
         );
         assert_valid_js(
@@ -131,6 +133,8 @@ fn all_reader_js_builders_parse_cleanly() {
                 &art,
                 Some(&pos),
                 &crate::term::graphics::TermColors::default(),
+                72,
+                18,
             ),
         );
     }

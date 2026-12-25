@@ -14,7 +14,7 @@ use super::ui::{
 };
 use super::viewport::{
     activate_current_tab_screencast, apply_zoom, effective_scale, reset_viewport_graphics,
-    resize_viewport_zoomed, send_stuck_probe, step_zoom, switch_to_tab,
+    resize_viewport_zoomed, send_stuck_probe, step_zoom_in, switch_to_tab,
 };
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
@@ -161,7 +161,7 @@ pub(super) fn execute_command(
                 open_bookmark_picker(state, false);
             } else {
                 send_stuck_probe(state, chrome);
-                let url = keymap::normalize_url(arg);
+                let url = keymap::normalize_url_with(arg, &state.config.browser.search_engine);
                 navigate_url(chrome, sid.as_deref(), &url, false);
                 if let Some(t) = state.tabs.active_mut() {
                     t.url = url;
@@ -174,9 +174,9 @@ pub(super) fn execute_command(
                 open_bookmark_picker(state, true);
             } else {
                 let url = if arg.is_empty() {
-                    state.start_page_url.clone()
+                    state.new_tab_url.clone()
                 } else {
-                    keymap::normalize_url(arg)
+                    keymap::normalize_url_with(arg, &state.config.browser.search_engine)
                 };
                 navigate_url(chrome, sid.as_deref(), &url, true);
             }
@@ -266,7 +266,7 @@ pub(super) fn execute_command(
             }
         }
         CommandId::Scroll => {
-            let step = 80 * count.max(1) as i32;
+            let step = state.config.navigation.scroll_step * count.max(1) as i32;
             match arg {
                 "down" => state.pending_scroll.1 = state.pending_scroll.1.saturating_add(step),
                 "up" => state.pending_scroll.1 = state.pending_scroll.1.saturating_sub(step),
@@ -580,7 +580,7 @@ pub(super) fn execute_command(
         CommandId::ZoomIn => {
             apply_zoom(
                 state,
-                step_zoom(state.zoom_pct, 1),
+                step_zoom_in(state.zoom_pct, 1, &state.config.display.zoom_levels),
                 chrome,
                 term_size,
                 scale,
@@ -592,7 +592,7 @@ pub(super) fn execute_command(
         CommandId::ZoomOut => {
             apply_zoom(
                 state,
-                step_zoom(state.zoom_pct, -1),
+                step_zoom_in(state.zoom_pct, -1, &state.config.display.zoom_levels),
                 chrome,
                 term_size,
                 scale,
@@ -602,7 +602,16 @@ pub(super) fn execute_command(
             );
         }
         CommandId::ZoomReset => {
-            apply_zoom(state, 100, chrome, term_size, scale, wt, layers, extra_out);
+            apply_zoom(
+                state,
+                state.config.display.default_zoom,
+                chrome,
+                term_size,
+                scale,
+                wt,
+                layers,
+                extra_out,
+            );
         }
         CommandId::Help => {
             state.overlay = Overlay::Help;

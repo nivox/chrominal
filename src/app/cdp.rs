@@ -304,7 +304,10 @@ fn handle_eval_result(ctx: &mut CdpCtx<'_>, id: u64, kind: EvalKind, msg: &Value
         }
         EvalKind::Hints { new_tab, yank } => {
             let grid = ctx.grid_metrics();
-            if let Some(sess) = HintSession::from_json(val_str, new_tab, yank, grid) {
+            let alphabet = ctx.state.config.hints_alphabet_chars();
+            if let Some(sess) =
+                HintSession::from_json_with_alphabet(val_str, new_tab, yank, grid, &alphabet)
+            {
                 ctx.state.hints = Some(sess);
                 ctx.state.mode = Mode::Hints;
                 ctx.state.ui_dirty = true;
@@ -323,7 +326,9 @@ fn handle_eval_result(ctx: &mut CdpCtx<'_>, id: u64, kind: EvalKind, msg: &Value
         EvalKind::ReaderSwitchToText => {
             let pos = reader::ReaderScrollPos::from_json(val_str);
             if let Some(art) = ctx.state.last_reader_article.clone() {
-                ctx.state.overlay = Overlay::Reader(ReaderState::new_at(art, pos));
+                let max_w = ctx.state.config.reader.max_width;
+                ctx.state.overlay =
+                    Overlay::Reader(ReaderState::new_at(art, pos).with_max_width(max_w));
                 ctx.state.ui_dirty = true;
             }
         }
@@ -357,7 +362,9 @@ fn handle_eval_result(ctx: &mut CdpCtx<'_>, id: u64, kind: EvalKind, msg: &Value
 
 fn handle_focus_input_eval(ctx: &mut CdpCtx<'_>, val_str: &str) {
     let grid = ctx.grid_metrics();
-    let Some(sess) = HintSession::from_json(val_str, false, false, grid) else {
+    let alphabet = ctx.state.config.hints_alphabet_chars();
+    let Some(sess) = HintSession::from_json_with_alphabet(val_str, false, false, grid, &alphabet)
+    else {
         ctx.state.set_notice("No visible inputs");
         return;
     };
@@ -539,10 +546,18 @@ fn handle_reader_eval(ctx: &mut CdpCtx<'_>, text_mode: bool, val_str: &str) {
             }
             ctx.state.reader_overlay_active = false;
         }
-        ctx.state.overlay = Overlay::Reader(ReaderState::new_at(article, pos));
+        ctx.state.overlay = Overlay::Reader(
+            ReaderState::new_at(article, pos).with_max_width(ctx.state.config.reader.max_width),
+        );
         ctx.state.ui_dirty = true;
     } else if let Some(sid) = ctx.state.tabs.active_session_id() {
-        let expr = reader::reader_overlay_mount_js(&article, Some(&pos), &ctx.state.term_colors);
+        let expr = reader::reader_overlay_mount_js(
+            &article,
+            Some(&pos),
+            &ctx.state.term_colors,
+            ctx.state.config.reader.html_max_width_ch,
+            ctx.state.config.reader.html_font_size_px,
+        );
         let _ = ctx
             .chrome
             .send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));

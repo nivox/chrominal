@@ -92,6 +92,8 @@ chrominal rust ratatui
 
 | Flag | Env Var | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `--config <path>` | `CHROMINAL_CONFIG` | XDG default | Path to TOML configuration file |
+| `--no-config` | — | Off | Ignore config files and `CHROMINAL_CONFIG` |
 | `--chrome <path>` | `CHROMINAL_CHROME` | Auto-detect | Path or binary name of Chrome/Chromium |
 | `--scale <f64>` | `CHROMINAL_SCALE` | Auto (cell px) | CSS layout scale factor (`2` on HiDPI, `1` otherwise) |
 | `--render-scale <auto\|f64>` | `CHROMINAL_RENDER_SCALE` | `auto` | Chrome render DPR (adapts under load; floor `1.0`) |
@@ -100,9 +102,20 @@ chrominal rust ratatui
 | `--quality <1-100>` | `CHROMINAL_QUALITY` | `85` | JPEG screencast quality |
 | `--max-fps <1-60>` | `CHROMINAL_MAX_FPS` | `30` | Maximum screencast frame rate |
 | `--after-click <normal\|stay>` | `CHROMINAL_AFTER_CLICK` | `normal` | Mode after clicking in Pointer/Caret mode |
-| `--no-autoplay` | — | Off | Require user gesture before media autoplay |
-| `--no-top-bar` | — | Off | Start with the 1-row top bar hidden |
-| `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable layers) |
+| `--autoplay` / `--no-autoplay` | — | On | Allow or require user gesture before media autoplay |
+| `--top-bar` / `--no-top-bar` | — | On | Start with the 1-row top bar visible or hidden |
+| `--whole-frame` / `--no-whole-frame` | `CHROMINAL_TRANSFER=png` | Off | Force whole-frame PNG rendering or incremental layers |
+
+### Configuration
+
+`chrominal` supports an optional **TOML** configuration file loaded from:
+
+* `$XDG_CONFIG_HOME/chrominal/config.toml` (fallback: `~/.config/chrominal/config.toml`)
+* Or an explicit path via `--config <path>` / `CHROMINAL_CONFIG` (pass `--no-config` to ignore config files).
+
+Precedence is **CLI flags > environment variables > config file > built-in defaults**. Unknown keys or invalid values fail fast at startup.
+
+See [`docs/default_config.toml`](docs/default_config.toml) for the full, commented reference covering all options, defaults, and valid ranges (including extra Chrome args, search engine, homepage, profile directory, hint alphabet, zoom levels, scroll/cursor steps, reader layout, and history cleanup on exit).
 
 ---
 
@@ -119,7 +132,7 @@ chrominal rust ratatui
 ### Current Security Concerns & Limitations
 * **Same-UID local trust boundary:** Any process running as your own user account can connect to `chrominal.sock` (gaining full CDP control over the shared Chrome host and open sessions) and access the `0700` profile directory.
 * **Single shared profile:** Named profiles and ephemeral/incognito sessions (`--profile`, `--incognito`) are not implemented yet. All `chrominal` windows share one persistent cookie jar and session store.
-* **Keyring workarounds on headless SSH:** On headless systems where macOS Keychain or Linux keyring prompts hang Chrome startup, users may need `--use-mock-keychain` (macOS) or `--password-store=basic` (Linux) — which causes Chrome to store cookies unencrypted inside the `0700` profile directory.
+* **Keyring workarounds on headless SSH:** On headless systems where macOS Keychain or Linux keyring prompts hang Chrome startup, users may need `--use-mock-keychain` (macOS) or `--password-store=basic` (Linux) via `browser.chrome_args` in `config.toml` — which causes Chrome to store cookies unencrypted inside the `0700` profile directory.
 * **Expanded parser surface:** Visiting untrusted sites still executes arbitrary JavaScript inside Chrome's renderer sandbox, and `chrominal` injects bootstrap scripts / evaluates DOM queries over CDP (for hints, selection hooks, context menus, and reader extraction). Rendering frames in the terminal also relies on your terminal emulator's Kitty graphics / APC / OSC 52 parsers.
 * **No extensions or built-in ad/tracker blocker:** `--disable-extensions` is always set, so you cannot install browser extensions (e.g., uBlock Origin) inside `chrominal`.
 * **OSC 52 clipboard exposure:** Page-triggered copies (`copy`/`cut`, `navigator.clipboard.writeText`) are bridged to your terminal via OSC 52. Depending on your terminal emulator's OSC 52 settings, a malicious page could write to your clipboard without a confirmation prompt.

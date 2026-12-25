@@ -45,7 +45,7 @@ use viewport::{
 use crate::app::viewport::activate_current_tab_screencast;
 use crate::cli::{self, CliArgs};
 use crate::engine::chrome;
-use crate::engine::host::ChromeClient;
+use crate::engine::host::{ChromeClient, ChromeHostConfig};
 use crate::engine::window::WindowTracker;
 use crate::input::keymap;
 use crate::input::mode::{Mode, Overlay};
@@ -60,8 +60,14 @@ use crate::ui::reader;
 
 pub fn run(args: CliArgs) -> Result<(), String> {
     tty::install_signal_handlers();
-    let chrome_bin = chrome::discover_chrome(args.chrome.as_deref())?;
-    let profile_dir = profile::default_profile_dir()?;
+    let chrome_bin = chrome::discover_chrome(args.config.browser.chrome.as_deref())?;
+    let profile_dir = match args.config.browser.profile_dir.as_deref() {
+        Some(raw) => {
+            let home = std::env::var("HOME").ok();
+            crate::config::expand_tilde(raw, home.as_deref())
+        }
+        None => profile::default_profile_dir()?,
+    };
     profile::ensure_secure_dir(&profile_dir)?;
     let start_page_url = profile::ensure_start_page(&profile_dir)?;
 
@@ -70,7 +76,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     let mut term_size = TermSize::query()?;
     let mut cached_cell_px = term_size.cell_px();
     let mut layout_scale = args
+        .config
+        .display
         .scale
+        .as_option()
         .unwrap_or_else(|| cli::resolve_default_scale(cached_cell_px.0, cached_cell_px.1));
     if crate::trace::is_enabled() {
         crate::trace::log(
@@ -90,8 +99,14 @@ pub fn run(args: CliArgs) -> Result<(), String> {
         .enter_alt_screen(caps.pixel_mouse)
         .map_err(|e| format!("failed to enter alt screen: {e}"))?;
 
-    let (mut chrome, cdp_reader) =
-        ChromeClient::connect_or_spawn(&chrome_bin, &profile_dir, layout_scale, args.no_autoplay)?;
+    let (mut chrome, cdp_reader) = ChromeClient::connect_or_spawn(&ChromeHostConfig {
+        chrome_bin: &chrome_bin,
+        profile_dir: &profile_dir,
+        scale: layout_scale,
+        no_autoplay: !args.config.browser.autoplay,
+        chrome_args: &args.config.browser.chrome_args,
+        clear_history_on_exit: args.config.browser.clear_history_on_exit,
+    })?;
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
     let input_paused = Arc::new(AtomicBool::new(false));
@@ -117,7 +132,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
     );
     let mut terminal = Terminal::new(backend).map_err(|e| format!("ratatui init: {e}"))?;
 
-    let force_whole = args.whole_frame || caps.force_whole_frame;
+    let force_whole = args.config.display.whole_frame || caps.force_whole_frame;
     let mut layers = Layers::new();
     let mut window_tracker = WindowTracker::new(cfg!(target_os = "macos"));
     let mut state = AppState::new(&args, profile_dir.clone(), start_page_url);
@@ -173,7 +188,10 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                     TermEvent::ClipboardRead(text) => {
                         last_activity = Instant::now();
                         if let Some((new_tab, _)) = state.pending_clip_open.take() {
-                            let url = keymap::normalize_url(&text);
+                            let url = keymap::normalize_url_with(
+                                &text,
+                                &state.config.browser.search_engine,
+                            );
                             navigate_url(
                                 &mut chrome,
                                 state.tabs.active_session_id(),
@@ -416,7 +434,8 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             if Instant::now() >= deadline {
                 state.pending_clip_open = None;
                 if let Some(yanked) = state.last_yank.clone() {
-                    let url = keymap::normalize_url(&yanked);
+                    let url =
+                        keymap::normalize_url_with(&yanked, &state.config.browser.search_engine);
                     navigate_url(&mut chrome, state.tabs.active_session_id(), &url, new_tab);
                     if !new_tab {
                         if let Some(t) = state.tabs.active_mut() {
@@ -635,24 +654,28 @@ pub fn run(args: CliArgs) -> Result<(), String> {
             let res: Result<Option<(String, String)>, String> = match edit_kind {
                 PendingEditor::Reader => {
                     if let Overlay::Reader(ref r) = state.overlay {
-                        r.open_in_editor().map(|()| None)
+                        r.open_in_editor(state.config.browser.editor.as_deref())
+                            .map(|()| None)
                     } else {
                         Ok(None)
                     }
                 }
-                PendingEditor::Input { kind, value } => {
-                    reader::edit_in_external_editor(&value, "txt").map(|new_val| {
-                        let cleaned = if kind == "input" {
-                            new_val
-                                .trim_end_matches("\r\n")
-                                .trim_end_matches('\n')
-                                .to_string()
-                        } else {
-                            new_val
-                        };
-                        Some((kind, cleaned))
-                    })
-                }
+                PendingEditor::Input { kind, value } => reader::edit_in_external_editor(
+                    &value,
+                    "txt",
+                    state.config.browser.editor.as_deref(),
+                )
+                .map(|new_val| {
+                    let cleaned = if kind == "input" {
+                        new_val
+                            .trim_end_matches("\r\n")
+                            .trim_end_matches('\n')
+                            .to_string()
+                    } else {
+                        new_val
+                    };
+                    Some((kind, cleaned))
+                }),
             };
             let _ = raw_tty.resume_from_child(caps.pixel_mouse);
             input_paused.store(false, Ordering::Release);
@@ -769,7 +792,7 @@ pub fn run(args: CliArgs) -> Result<(), String> {
                 if new_size != term_size {
                     term_size = new_size;
                     cached_cell_px = term_size.cell_px();
-                    if args.scale.is_none() {
+                    if args.config.display.scale.as_option().is_none() {
                         layout_scale =
                             cli::resolve_default_scale(cached_cell_px.0, cached_cell_px.1);
                     }

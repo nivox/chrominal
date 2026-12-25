@@ -10,7 +10,7 @@ High-level technical architecture and navigation hub for **chrominal** — a key
 * **External browser engine only:** Drive the system-installed Chrome or Chromium binary with a dedicated profile. Security patches come from the OS/package manager rather than an embedded Electron/Chromium runtime.
 * **Pixel-accurate terminal rendering:** Render web pages using the Kitty graphics protocol with differential scroll/patch updates so interaction feels responsive both locally and over SSH.
 * **Cross-platform Unix:** Support macOS (Apple Silicon and Intel) and Linux, including headless machines accessed over SSH (no X11/Wayland required).
-* **Lean Rust binary:** Prefer well-established, actively maintained dependencies (`base64`, `clap`, `flate2` with `zlib-rs`, `libc`, `memchr`, `nucleo-matcher`, `png`, `pulldown-cmark`, `serde`/`serde_json`, `textwrap`, `zune-jpeg`, plus `ratatui` core with `default-features = false` and no `crossterm`). Avoid unnecessary runtime/framework overhead (no async runtime, no WebSocket library, and no terminal abstraction layer that fights custom Kitty/VT protocol control).
+* **Lean Rust binary:** Prefer well-established, actively maintained dependencies (`base64`, `clap`, `flate2` with `zlib-rs`, `libc`, `memchr`, `nucleo-matcher`, `png`, `pulldown-cmark`, `serde`/`serde_json`, `textwrap`, `toml`, `zune-jpeg`, plus `ratatui` core with `default-features = false` and no `crossterm`). Avoid unnecessary runtime/framework overhead (no async runtime, no WebSocket library, and no terminal abstraction layer that fights custom Kitty/VT protocol control).
 * **First-class tabs:** Multi-tab browsing with popup support (`window.opener`) and single-tab UI focus.
 
 ### Non-Goals (v1)
@@ -86,7 +86,8 @@ Detailed architectural walkthroughs, algorithms, and invariants live in dedicate
 ```text
 src/
 ├── main.rs            # Entry point, signal handling, startup/teardown
-├── cli.rs             # CLI flags (clap) & environment variables
+├── cli.rs             # CLI flags (clap), env vars, config loading & precedence
+├── config.rs          # TOML configuration schema, validation, XDG path & tilde expansion
 ├── tabs.rs            # TabManager, MRU, opener links, cached thumbnails
 ├── profile.rs         # 0700 profile dir, ownership check, locks, socket path, Preferences
 ├── trace.rs           # JSONL observability trace

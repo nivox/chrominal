@@ -203,7 +203,13 @@ pub(super) fn handle_reader_key(
                 }
             };
             if let (Some((art, pos)), Some(sid)) = (switch, state.tabs.active_session_id()) {
-                let expr = reader::reader_overlay_mount_js(&art, Some(&pos), &state.term_colors);
+                let expr = reader::reader_overlay_mount_js(
+                    &art,
+                    Some(&pos),
+                    &state.term_colors,
+                    state.config.reader.html_max_width_ch,
+                    state.config.reader.html_font_size_px,
+                );
                 let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
                 state.reader_overlay_active = true;
                 state.set_notice("Reader overlay (Esc/gR: exit, Tab/gr: text reader)");
@@ -449,7 +455,7 @@ pub(super) fn submit_prompt(
     match kind {
         PromptKind::OpenCurrent => {
             send_stuck_probe(state, chrome);
-            let url = keymap::normalize_url(text);
+            let url = keymap::normalize_url_with(text, &state.config.browser.search_engine);
             navigate_url(chrome, sid.as_deref(), &url, false);
             if let Some(t) = state.tabs.active_mut() {
                 t.url = url;
@@ -457,7 +463,7 @@ pub(super) fn submit_prompt(
             }
         }
         PromptKind::OpenNewTab => {
-            let url = keymap::normalize_url(text);
+            let url = keymap::normalize_url_with(text, &state.config.browser.search_engine);
             navigate_url(chrome, sid.as_deref(), &url, true);
         }
         PromptKind::FindForward | PromptKind::FindBackward => {

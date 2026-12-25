@@ -8,10 +8,11 @@ use super::mouse::ClickTracker;
 use super::perf::PerfStats;
 use super::screencast::ScreencastController;
 use crate::cli::{CliArgs, ClickBehavior};
+use crate::config::Config;
 use crate::hints::{self, HintSession};
 use crate::input::caret::CaretKeymap;
 use crate::input::commands::{AppContext, OverlayKind};
-use crate::input::keymap::Keymap;
+use crate::input::keymap::{self, Keymap};
 use crate::input::mode::{Mode, Overlay, SelectionMode};
 use crate::tabs::TabManager;
 use crate::term::cursor::PointerCursor;
@@ -133,7 +134,9 @@ pub(super) struct AppState {
     pub(super) pending_resize: Option<Instant>,
     pub(super) stuck_probe: Option<StuckProbe>,
     pub(super) initial_url: String,
+    pub(super) new_tab_url: String,
     pub(super) start_page_url: String,
+    pub(super) config: Config,
     pub(super) initial_navigated: bool,
     pub(super) user_agent: Option<String>,
     pub(super) frame_gen: u64,
@@ -172,7 +175,14 @@ impl AppState {
         profile_dir: std::path::PathBuf,
         start_page_url: String,
     ) -> Self {
-        let initial_url = args.url.clone().unwrap_or_else(|| start_page_url.clone());
+        let config = args.config.clone();
+        let new_tab_url = config
+            .browser
+            .homepage
+            .as_deref()
+            .map(|h| keymap::normalize_url_with(h, &config.browser.search_engine))
+            .unwrap_or_else(|| start_page_url.clone());
+        let initial_url = args.url.clone().unwrap_or_else(|| new_tab_url.clone());
         Self {
             mode: Mode::Normal,
             overlay: Overlay::None,
@@ -182,12 +192,12 @@ impl AppState {
             hint_overlay: hints::HintOverlay::new(),
             jump: None,
             cursor: PointerCursor::new(),
-            show_top_bar: !args.no_top_bar,
-            show_perf_bar: false,
-            force_whole: args.whole_frame,
+            show_top_bar: config.display.top_bar,
+            show_perf_bar: config.display.perf_bar,
+            force_whole: config.display.whole_frame,
             perf: PerfStats::new(),
             spinner_tick: 0,
-            zoom_pct: 100,
+            zoom_pct: config.display.default_zoom,
             scroll_pct: 0,
             status_notice: None,
             last_search: String::new(),
@@ -200,6 +210,7 @@ impl AppState {
             pending_resize: None,
             stuck_probe: None,
             initial_url,
+            new_tab_url,
             start_page_url,
             initial_navigated: false,
             user_agent: None,
@@ -213,15 +224,16 @@ impl AppState {
             caret_selection: SelectionMode::None,
             caret_height: 18,
             caret_keymap: CaretKeymap::default(),
-            after_click: args.after_click,
-            hint_scale: args.hint_scale,
+            after_click: config.navigation.after_click,
+            hint_scale: config.hints.scale,
             term_colors: TermColors::default(),
             screencast: ScreencastController::new(
-                args.format,
-                args.quality,
-                args.render_scale,
-                args.max_fps,
+                config.display.format,
+                config.display.quality,
+                config.display.render_scale,
+                config.display.max_fps,
             ),
+            config,
             profile_dir,
             open_picker_new_tab: None,
             command_picker_ctx: None,

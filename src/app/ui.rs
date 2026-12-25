@@ -84,7 +84,7 @@ pub(super) fn open_url_from_picker(
     new_tab: bool,
 ) {
     let sid = state.tabs.active_session_id().map(str::to_string);
-    let url = keymap::normalize_url(raw);
+    let url = keymap::normalize_url_with(raw, &state.config.browser.search_engine);
     if !new_tab {
         send_stuck_probe(state, chrome);
         navigate_url(chrome, sid.as_deref(), &url, false);

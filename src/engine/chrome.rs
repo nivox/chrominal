@@ -155,6 +155,7 @@ impl ChromeProcess {
         profile_dir: &Path,
         scale: f64,
         no_autoplay: bool,
+        chrome_args: &[String],
     ) -> Result<(Self, File), String> {
         let pipes =
             CdpPipePair::create().map_err(|e| format!("failed to create CDP pipes: {e}"))?;
@@ -187,6 +188,9 @@ impl ChromeProcess {
             .arg("--disable-features=PasswordManagerOnboarding,AutofillServerCommunication,LocalNetworkAccessChecks");
         if no_autoplay {
             cmd.arg("--autoplay-policy=user-gesture-required");
+        }
+        for arg in chrome_args {
+            cmd.arg(arg);
         }
         cmd.arg(crate::profile::start_page_url(profile_dir));
         cmd.stdin(Stdio::null())
