@@ -59,6 +59,7 @@ pub enum PickerPayload {
         line_idx: usize,
     },
     Command(CommandId),
+    HelpAction,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -69,5 +70,4 @@ pub enum Overlay {
     Dialog(DialogState),
     ContextMenu(ContextMenuState),
     Reader(ReaderState),
-    Help,
 }

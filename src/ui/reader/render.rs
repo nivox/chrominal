@@ -7,6 +7,7 @@ use ratatui::Frame;
 use super::jump::ReaderJumpDest;
 use super::markdown::{InlineKind, LineKind, WrappedLine};
 use super::{ReaderMode, ReaderState};
+use crate::input::keymap::Keymap;
 use crate::input::mode::SelectionMode;
 use crate::ui::sanitize;
 
@@ -23,7 +24,7 @@ const HINT_BG: Color = Color::Yellow;
 const JUMP_PREFIX_FG: Color = Color::Rgb(255, 230, 120);
 const JUMP_PREFIX_BG: Color = Color::Rgb(70, 58, 22);
 
-pub fn render_reader(state: &mut ReaderState, frame: &mut Frame, area: Rect) {
+pub fn render_reader(state: &mut ReaderState, frame: &mut Frame, area: Rect, keymap: &Keymap) {
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(Style::default().bg(BG)), area);
 
@@ -38,7 +39,7 @@ pub fn render_reader(state: &mut ReaderState, frame: &mut Frame, area: Rect) {
 
     render_header(state, frame, chunks[0]);
     let (vis_h, max_scroll) = render_body(state, frame, chunks[1]);
-    render_footer(state, frame, chunks[2], vis_h, max_scroll);
+    render_footer(state, frame, chunks[2], vis_h, max_scroll, keymap);
 }
 
 fn render_header(state: &ReaderState, frame: &mut Frame, area: Rect) {
@@ -347,6 +348,7 @@ fn render_footer(
     area: Rect,
     vis_h: usize,
     max_scroll: usize,
+    keymap: &Keymap,
 ) {
     let pct = if state.wrapped_lines.len() <= vis_h {
         100
@@ -374,7 +376,7 @@ fn render_footer(
             format!(" {kind}: {}_ | Esc cancel   {pct}%", sanitize(&j.query))
         }
         ReaderMode::Caret(c) => {
-            let count = c.keymap.pending_display();
+            let count = keymap.pending_display();
             let count_str = if count.is_empty() {
                 String::new()
             } else {

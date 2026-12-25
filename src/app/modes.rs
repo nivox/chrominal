@@ -6,7 +6,8 @@ use super::viewport::{effective_scale, zoomed_css_dims};
 use crate::cli::ClickBehavior;
 use crate::engine::host::ChromeClient;
 use crate::hints;
-use crate::input::caret::{CaretCommand, CaretDir, CaretUnit};
+use crate::input::caret::{parse_caret_motion, CaretDir, CaretUnit};
+use crate::input::commands::CommandId;
 use crate::input::mode::{Mode, SelectionMode};
 use crate::term::input::{KeyCode, KeyEvent};
 use crate::term::size::TermSize;
@@ -286,7 +287,7 @@ pub(super) fn complete_text_jump(
         } => {
             state.mode = Mode::Caret;
             state.cursor.clear_selection();
-            state.caret_keymap.clear();
+            state.keymap.clear();
             state.caret_selection = selection;
             if extend_selection {
                 extend_caret_to(state, chrome, x, y, selection == SelectionMode::Line);
@@ -463,9 +464,13 @@ pub(super) fn handle_pointer_key(
     let step_y = ((ch as f64) / eff_scale).round().max(4.0) as i32;
     let sid = state.tabs.active_session_id().map(str::to_string);
 
+    let ctx = state.context();
+    let Some(cmd) = state.keymap.handle_key(key, &ctx) else {
+        return;
+    };
     let mut moved = false;
-    match (&key.code, key.mods.ctrl) {
-        (KeyCode::Esc, _) => {
+    match cmd.command {
+        CommandId::ExitMode => {
             if state.cursor.is_selecting() {
                 state.cursor.clear_selection();
                 if let Some(ref s) = sid {
@@ -473,113 +478,98 @@ pub(super) fn handle_pointer_key(
                 }
                 return;
             }
+            state.keymap.clear();
             state.cursor.encode_hide(extra_out);
             state.mode = Mode::Normal;
             return;
         }
-        (KeyCode::Char('f'), false) => {
+        CommandId::ModeJump => {
+            state.keymap.clear();
             state.jump = Some(JumpSession::new(JumpDest::Pointer, Mode::Pointer));
             state.mode = Mode::Jump;
             return;
         }
-        (KeyCode::Char('h'), false) => {
-            state.cursor.move_by(-step_x, 0, max_x, max_y);
+        CommandId::PointerMove => {
+            let n = cmd.count.max(1) as i32;
+            match cmd.args.as_str() {
+                "left" => state.cursor.move_by(-step_x * n, 0, max_x, max_y),
+                "right" => state.cursor.move_by(step_x * n, 0, max_x, max_y),
+                "up" => state.cursor.move_by(0, -step_y * n, max_x, max_y),
+                "down" => state.cursor.move_by(0, step_y * n, max_x, max_y),
+                _ => return,
+            }
             moved = true;
         }
-        (KeyCode::Char('l'), false) => {
-            state.cursor.move_by(step_x, 0, max_x, max_y);
+        CommandId::PointerMoveCoarse => {
+            let coarse = state.config.navigation.pointer_coarse_cells * cmd.count.max(1) as i32;
+            match cmd.args.as_str() {
+                "left" => state.cursor.move_by(-step_x * coarse, 0, max_x, max_y),
+                "right" => state.cursor.move_by(step_x * coarse, 0, max_x, max_y),
+                "up" => state.cursor.move_by(0, -step_y * coarse, max_x, max_y),
+                "down" => state.cursor.move_by(0, step_y * coarse, max_x, max_y),
+                _ => return,
+            }
             moved = true;
         }
-        (KeyCode::Char('k'), false) => {
-            state.cursor.move_by(0, -step_y, max_x, max_y);
+        CommandId::PointerMoveFine => {
+            let fine = state.config.navigation.pointer_fine_px * cmd.count.max(1) as i32;
+            match cmd.args.as_str() {
+                "left" => state.cursor.move_by(-fine, 0, max_x, max_y),
+                "right" => state.cursor.move_by(fine, 0, max_x, max_y),
+                "up" => state.cursor.move_by(0, -fine, max_x, max_y),
+                "down" => state.cursor.move_by(0, fine, max_x, max_y),
+                _ => return,
+            }
             moved = true;
         }
-        (KeyCode::Char('j'), false) => {
-            state.cursor.move_by(0, step_y, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Char('H'), false) => {
-            let coarse = state.config.navigation.visual_coarse_cells;
-            state.cursor.move_by(-step_x * coarse, 0, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Char('L'), false) => {
-            let coarse = state.config.navigation.visual_coarse_cells;
-            state.cursor.move_by(step_x * coarse, 0, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Char('K'), false) => {
-            let coarse = state.config.navigation.visual_coarse_cells;
-            state.cursor.move_by(0, -step_y * coarse, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Char('J'), false) => {
-            let coarse = state.config.navigation.visual_coarse_cells;
-            state.cursor.move_by(0, step_y * coarse, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Char('h'), true) => {
-            let fine = state.config.navigation.visual_fine_px;
-            state.cursor.move_by(-fine, 0, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Char('l'), true) => {
-            let fine = state.config.navigation.visual_fine_px;
-            state.cursor.move_by(fine, 0, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Char('k'), true) => {
-            let fine = state.config.navigation.visual_fine_px;
-            state.cursor.move_by(0, -fine, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Char('j'), true) => {
-            let fine = state.config.navigation.visual_fine_px;
-            state.cursor.move_by(0, fine, max_x, max_y);
-            moved = true;
-        }
-        (KeyCode::Enter, _) => {
-            let new_tab = key.mods.shift || key.mods.ctrl || key.mods.alt;
+        CommandId::PointerClick => {
             state.cursor.clear_selection();
-            if let Some(ref s) = sid {
-                if new_tab {
-                    open_link_new_tab_at(state, chrome, s, state.cursor.x, state.cursor.y, false);
-                } else {
-                    click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
+            match cmd.args.as_str() {
+                "new-tab" | "middle" => {
+                    if let Some(ref s) = sid {
+                        open_link_new_tab_at(
+                            state,
+                            chrome,
+                            s,
+                            state.cursor.x,
+                            state.cursor.y,
+                            false,
+                        );
+                    }
+                    if state.after_click == ClickBehavior::Normal {
+                        state.keymap.clear();
+                        state.cursor.encode_hide(extra_out);
+                        state.mode = Mode::Normal;
+                        return;
+                    }
+                }
+                "right" => {
+                    if let Some(ref s) = sid {
+                        click_at(chrome, s, state.cursor.x, state.cursor.y, "right");
+                    }
+                }
+                _ => {
+                    if let Some(ref s) = sid {
+                        click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
+                    }
+                    if state.after_click == ClickBehavior::Normal {
+                        state.keymap.clear();
+                        state.cursor.encode_hide(extra_out);
+                        state.mode = Mode::Normal;
+                        return;
+                    }
                 }
             }
-            if state.after_click == ClickBehavior::Normal {
-                state.cursor.encode_hide(extra_out);
-                state.mode = Mode::Normal;
-                return;
-            }
         }
-        (KeyCode::Char(' '), false) => {
-            state.cursor.clear_selection();
-            if let Some(ref s) = sid {
-                click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
-            }
-            if state.after_click == ClickBehavior::Normal {
-                state.cursor.encode_hide(extra_out);
-                state.mode = Mode::Normal;
-                return;
-            }
-        }
-        (KeyCode::Char('c'), false) => {
+        CommandId::SwitchToCaret => {
             state.cursor.clear_selection();
             state.mode = Mode::Caret;
             state.caret_selection = SelectionMode::None;
-            state.caret_keymap.clear();
+            state.keymap.clear();
             snap_caret_at(state, chrome, state.cursor.x, state.cursor.y, false);
             return;
         }
-        (KeyCode::Char('R'), false) => {
-            state.cursor.clear_selection();
-            if let Some(ref s) = sid {
-                click_at(chrome, s, state.cursor.x, state.cursor.y, "right");
-            }
-        }
-        (KeyCode::Char('i'), false) => {
+        CommandId::InsertClick => {
             state.cursor.clear_selection();
             if let Some(ref s) = sid {
                 click_at(chrome, s, state.cursor.x, state.cursor.y, "left");
@@ -593,13 +583,13 @@ pub(super) fn handle_pointer_key(
             }
             return;
         }
-        (KeyCode::Char('v'), false) => {
+        CommandId::ToggleVisual => {
             toggle_pointer_selection(state, chrome, sid.as_deref(), SelectionMode::Char);
         }
-        (KeyCode::Char('V'), false) => {
+        CommandId::ToggleVisualLine => {
             toggle_pointer_selection(state, chrome, sid.as_deref(), SelectionMode::Line);
         }
-        (KeyCode::Char('y'), false) => {
+        CommandId::Yank => {
             let was_selecting = state.cursor.is_selecting();
             state.cursor.clear_selection();
             if let Some(ref s) = sid {
@@ -621,7 +611,7 @@ pub(super) fn handle_pointer_key(
                 }
             }
         }
-        (KeyCode::Char('e'), false) | (KeyCode::Tab, false) => {
+        CommandId::PointerSnap => {
             if let Some(ref s) = sid {
                 let expr = format!(
                     "(() => {{ const els = document.querySelectorAll('a[href],button,input,select,textarea,[role=button]'); let best = null, bd = 1e9; for (const e of els) {{ const r = e.getBoundingClientRect(); if (r.width < 2 || r.height < 2) continue; const cx = r.left + r.width/2, cy = r.top + r.height/2; const d = Math.hypot(cx - {}, cy - {}); if (d > 4 && d < bd) {{ bd = d; best = {{ x: Math.round(cx), y: Math.round(cy) }}; }} }} return best ? JSON.stringify(best) : ''; }})()",
@@ -763,20 +753,24 @@ pub(super) fn handle_caret_key(
     extra_out: &mut Vec<u8>,
 ) {
     state.ui_dirty = true;
-    let cmd = state.caret_keymap.handle_key(key);
+    let ctx = state.context();
+    let Some(cmd) = state.keymap.handle_key(key, &ctx) else {
+        return;
+    };
 
-    match cmd {
-        CaretCommand::None => {}
-        CaretCommand::Exit => {
+    match cmd.command {
+        CommandId::ExitMode => {
             if state.caret_selection.is_active() {
                 state.caret_selection = SelectionMode::None;
                 collapse_caret_selection(state, chrome);
                 return;
             }
+            state.keymap.clear();
             state.cursor.encode_hide(extra_out);
             state.mode = Mode::Normal;
         }
-        CaretCommand::StartJump => {
+        CommandId::ModeJump => {
+            state.keymap.clear();
             state.jump = Some(JumpSession::new(
                 JumpDest::Caret {
                     selection: state.caret_selection,
@@ -786,7 +780,8 @@ pub(super) fn handle_caret_key(
             ));
             state.mode = Mode::Jump;
         }
-        CaretCommand::SwitchToPointer => {
+        CommandId::SwitchToPointer => {
+            state.keymap.clear();
             state.caret_selection = SelectionMode::None;
             state.cursor.clear_selection();
             state.mode = Mode::Pointer;
@@ -799,7 +794,7 @@ pub(super) fn handle_caret_key(
                 extra_out,
             );
         }
-        CaretCommand::ToggleVisual => {
+        CommandId::ToggleVisual => {
             if state.caret_selection == SelectionMode::Char {
                 state.caret_selection = SelectionMode::None;
                 collapse_caret_selection(state, chrome);
@@ -807,7 +802,7 @@ pub(super) fn handle_caret_key(
                 state.caret_selection = SelectionMode::Char;
             }
         }
-        CaretCommand::ToggleVisualLine => {
+        CommandId::ToggleVisualLine => {
             if state.caret_selection == SelectionMode::Line {
                 state.caret_selection = SelectionMode::None;
                 collapse_caret_selection(state, chrome);
@@ -816,7 +811,8 @@ pub(super) fn handle_caret_key(
                 enter_caret_vline(state, chrome);
             }
         }
-        CaretCommand::Activate { new_tab } => {
+        CommandId::CaretActivate => {
+            let new_tab = cmd.args == "new-tab";
             state.caret_selection = SelectionMode::None;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
             if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
@@ -827,18 +823,19 @@ pub(super) fn handle_caret_key(
                 }
             }
             if state.after_click == ClickBehavior::Normal {
+                state.keymap.clear();
                 state.cursor.encode_hide(extra_out);
                 state.mode = Mode::Normal;
             }
         }
-        CaretCommand::RightClick => {
+        CommandId::CaretRightClick => {
             state.caret_selection = SelectionMode::None;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
             if let Some(sid) = state.tabs.active_session_id() {
                 click_at(chrome, sid, cx, cy, "right");
             }
         }
-        CaretCommand::InsertClick => {
+        CommandId::InsertClick => {
             state.caret_selection = SelectionMode::None;
             let (cx, cy) = (state.cursor.x + 2, state.cursor.y + state.caret_height / 2);
             if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
@@ -852,7 +849,7 @@ pub(super) fn handle_caret_key(
                 }
             }
         }
-        CaretCommand::Yank => {
+        CommandId::Yank => {
             let was_selecting = state.caret_selection.is_active();
             state.caret_selection = SelectionMode::None;
             if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
@@ -891,7 +888,11 @@ pub(super) fn handle_caret_key(
                 }
             }
         }
-        CaretCommand::Move { dir, unit, count } => {
+        CommandId::CaretMove => {
+            let Some((dir, unit, uses_count)) = parse_caret_motion(&cmd.args) else {
+                return;
+            };
+            let count = if uses_count { cmd.count.max(1) } else { 1 };
             let dir_str = match dir {
                 CaretDir::Forward => "forward",
                 CaretDir::Backward => "backward",
@@ -913,6 +914,7 @@ pub(super) fn handle_caret_key(
                 }
             }
         }
+        _ => {}
     }
 }
 

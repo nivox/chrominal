@@ -130,10 +130,10 @@ src/
 │   └── layers/        # Scroll-shift detection, diff rects, z-stacked patches, budget
 ├── input/
 │   ├── mod.rs
-│   ├── caret.rs       # Shared Vim-style caret keymap
-│   ├── commands.rs    # CommandId, CommandSpec, ArgSpec, AppContext registry
+│   ├── caret.rs       # Caret motion types & parser (CaretDir, CaretUnit, parse_caret_motion)
+│   ├── commands.rs    # BindingScope, CommandId, CommandSpec, ArgSpec, AppContext, scope validation
 │   ├── mode.rs        # Mode & transient overlay state machine
-│   └── keymap.rs      # Data-driven Keymap, counts, multi-key sequences, reverse shortcut lookup
+│   └── keymap.rs      # Unified 9-scope Keymap, [keys.<scope>] overrides, counts, sequences, reverse lookup
 └── ui/
     ├── mod.rs
     ├── backend.rs     # Custom ratatui Backend -> &mut Vec<u8>
@@ -156,5 +156,5 @@ src/
 * Cross-origin iframe (OOPIF) hint scanning via per-frame CDP targets.
 * `CSS.highlights` in-page find with match counts (v1 uses `window.find`).
 * Interactive `:upload` file-chooser prompt.
-* History view (reusing `ui/picker.rs`) and user-configurable keymap files.
+* History view (reusing `ui/picker.rs`).
 * External CLI / MCP control socket.

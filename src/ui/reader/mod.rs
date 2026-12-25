@@ -359,8 +359,8 @@ impl ReaderState {
         out
     }
 
-    pub fn render(&mut self, frame: &mut Frame, area: Rect) {
-        render::render_reader(self, frame, area);
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, keymap: &crate::input::keymap::Keymap) {
+        render::render_reader(self, frame, area, keymap);
     }
 
     pub fn open_in_editor(&self, editor_override: Option<&str>) -> Result<(), String> {
@@ -848,10 +848,11 @@ mod tests {
 
         let backend = TestBackend::new(60, 10);
         let mut terminal = Terminal::new(backend).unwrap();
+        let km = crate::input::keymap::Keymap::default();
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                r.render(frame, area);
+                r.render(frame, area, &km);
             })
             .unwrap();
         let buf = terminal.backend().buffer();

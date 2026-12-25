@@ -62,6 +62,22 @@ impl KeyEvent {
         }
     }
 
+    pub fn canonical(&self) -> Self {
+        let mut mods = self.mods;
+        let mut code = self.code.clone();
+        if matches!(code, KeyCode::Char(_)) && !mods.ctrl && !mods.alt && !mods.super_key {
+            mods.shift = false;
+        }
+        if mods.ctrl && !mods.shift {
+            if let KeyCode::Char(c) = code {
+                if c.is_ascii_uppercase() {
+                    code = KeyCode::Char(c.to_ascii_lowercase());
+                }
+            }
+        }
+        Self { code, mods }
+    }
+
     pub fn display_notation(&self) -> String {
         let key = match self.code {
             KeyCode::Char(' ') => "Space".to_string(),
@@ -113,6 +129,91 @@ pub fn format_key_sequence(keys: &[KeyEvent]) -> String {
         prev_plain_char = is_plain_char;
     }
     out
+}
+
+pub fn parse_key_sequence(raw: &str) -> Result<Vec<KeyEvent>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("key sequence must not be empty".to_string());
+    }
+    let mut keys = Vec::new();
+    for token in trimmed.split_ascii_whitespace() {
+        parse_key_token(token, &mut keys)?;
+    }
+    Ok(keys)
+}
+
+fn parse_modifiers(token: &str) -> Result<(Modifiers, &str, bool), String> {
+    let mut mods = Modifiers::default();
+    let mut rest = token;
+    let mut saw_mod = false;
+    while let Some((prefix, next)) = rest.split_once('-') {
+        match prefix.to_ascii_lowercase().as_str() {
+            "ctrl" if !mods.ctrl => mods.ctrl = true,
+            "alt" if !mods.alt => mods.alt = true,
+            "super" if !mods.super_key => mods.super_key = true,
+            "shift" if !mods.shift => mods.shift = true,
+            "ctrl" | "alt" | "super" | "shift" => {
+                return Err(format!("duplicate {prefix}- modifier in key {token:?}"));
+            }
+            _ => break,
+        }
+        saw_mod = true;
+        rest = next;
+    }
+    Ok((mods, rest, saw_mod))
+}
+
+fn parse_key_token(token: &str, out: &mut Vec<KeyEvent>) -> Result<(), String> {
+    let (mods, rest, saw_mod) = parse_modifiers(token)?;
+    if rest.is_empty() {
+        return Err(format!("missing key after modifier in {token:?}"));
+    }
+    if let Some(code) = parse_named_key(rest) {
+        out.push(KeyEvent { code, mods }.canonical());
+        return Ok(());
+    }
+    if saw_mod {
+        let mut chars = rest.chars();
+        let ch = chars
+            .next()
+            .ok_or_else(|| format!("missing key after modifier in {token:?}"))?;
+        if chars.next().is_some() {
+            return Err(format!("invalid key token {token:?}"));
+        }
+        out.push(
+            KeyEvent {
+                code: KeyCode::Char(ch),
+                mods,
+            }
+            .canonical(),
+        );
+        return Ok(());
+    }
+    for ch in rest.chars() {
+        out.push(KeyEvent::char(ch).canonical());
+    }
+    Ok(())
+}
+
+fn parse_named_key(s: &str) -> Option<KeyCode> {
+    match s.to_ascii_lowercase().as_str() {
+        "space" => Some(KeyCode::Char(' ')),
+        "enter" | "return" => Some(KeyCode::Enter),
+        "tab" => Some(KeyCode::Tab),
+        "bs" | "backspace" => Some(KeyCode::Backspace),
+        "del" | "delete" => Some(KeyCode::Delete),
+        "esc" | "escape" => Some(KeyCode::Esc),
+        "up" => Some(KeyCode::Up),
+        "down" => Some(KeyCode::Down),
+        "left" => Some(KeyCode::Left),
+        "right" => Some(KeyCode::Right),
+        "home" => Some(KeyCode::Home),
+        "end" => Some(KeyCode::End),
+        "pgup" | "pageup" => Some(KeyCode::PageUp),
+        "pgdn" | "pagedown" => Some(KeyCode::PageDown),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -667,5 +768,45 @@ mod tests {
         ));
 
         assert!(p.feed(b"\x1b[<128;10;20M\x1b[<66;10;20M").is_empty());
+    }
+
+    #[test]
+    fn parses_key_sequences_and_canonicalizes_shift_and_ctrl() {
+        assert_eq!(parse_key_sequence("j").unwrap(), vec![KeyEvent::char('j')]);
+        assert_eq!(
+            parse_key_sequence("gg").unwrap(),
+            vec![KeyEvent::char('g'), KeyEvent::char('g')]
+        );
+        assert_eq!(
+            parse_key_sequence("Ctrl-d").unwrap(),
+            vec![KeyEvent::ctrl('d')]
+        );
+        assert_eq!(
+            parse_key_sequence("Ctrl-G").unwrap(),
+            vec![KeyEvent::ctrl('g')]
+        );
+        assert_eq!(
+            parse_key_sequence("Shift-Enter").unwrap(),
+            vec![KeyEvent {
+                code: KeyCode::Enter,
+                mods: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            }]
+        );
+        assert_eq!(
+            KeyEvent {
+                code: KeyCode::Char('G'),
+                mods: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            }
+            .canonical(),
+            KeyEvent::char('G')
+        );
+        assert!(parse_key_sequence("").is_err());
+        assert!(parse_key_sequence("Ctrl-").is_err());
     }
 }

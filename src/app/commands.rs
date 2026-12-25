@@ -19,7 +19,7 @@ use super::viewport::{
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::hints;
-use crate::input::commands::{available_commands, CommandId, CommandSpec};
+use crate::input::commands::{available_commands, ArgSpec, CommandId, CommandSpec, ALL_COMMANDS};
 use crate::input::keymap::{self, ShortcutInfo};
 use crate::input::mode::{Mode, Overlay, PickerPayload, SelectionMode};
 use crate::profile;
@@ -59,38 +59,41 @@ pub(super) fn format_command_preview(spec: &CommandSpec, shortcuts: &[ShortcutIn
     }
 
     md.push_str(&format!("\n{}\n", spec.description));
+    append_args_markdown(&mut md, spec.args);
+    md
+}
 
-    if !spec.args.is_empty() {
-        md.push_str("\n## Arguments\n\n");
-        for arg in spec.args {
-            let req = if arg.required { "required" } else { "optional" };
-            md.push_str(&format!(
-                "- `{}` *({req})* — {}\n",
-                arg.name, arg.description
-            ));
-            for choice in arg.choices {
-                if choice.aliases.is_empty() {
-                    md.push_str(&format!(
-                        "  - `{}` — {}\n",
-                        choice.value, choice.description
-                    ));
-                } else {
-                    let als = choice
-                        .aliases
-                        .iter()
-                        .map(|a| format!("`{a}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    md.push_str(&format!(
-                        "  - `{}` (alias {als}) — {}\n",
-                        choice.value, choice.description
-                    ));
-                }
+fn append_args_markdown(md: &mut String, args: &[ArgSpec]) {
+    if args.is_empty() {
+        return;
+    }
+    md.push_str("\n## Arguments\n\n");
+    for arg in args {
+        let req = if arg.required { "required" } else { "optional" };
+        md.push_str(&format!(
+            "- `{}` *({req})* — {}\n",
+            arg.name, arg.description
+        ));
+        for choice in arg.choices {
+            if choice.aliases.is_empty() {
+                md.push_str(&format!(
+                    "  - `{}` — {}\n",
+                    choice.value, choice.description
+                ));
+            } else {
+                let als = choice
+                    .aliases
+                    .iter()
+                    .map(|a| format!("`{a}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                md.push_str(&format!(
+                    "  - `{}` (alias {als}) — {}\n",
+                    choice.value, choice.description
+                ));
             }
         }
     }
-
-    md
 }
 
 pub(super) fn open_command_picker(state: &mut AppState) {
@@ -386,7 +389,7 @@ pub(super) fn execute_command(
             state.mode = Mode::Caret;
             state.cursor.clear_selection();
             state.caret_selection = SelectionMode::None;
-            state.caret_keymap.clear();
+            state.keymap.clear();
             if state.has_selection {
                 snap_caret_to_active_selection(state, chrome);
             } else {
@@ -614,10 +617,91 @@ pub(super) fn execute_command(
             );
         }
         CommandId::Help => {
-            state.overlay = Overlay::Help;
-            state.ui_dirty = true;
+            open_help_picker(state);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn format_help_action_preview(
+    spec: &CommandSpec,
+    by_scope: &[(keymap::BindingScope, Vec<ShortcutInfo>)],
+) -> String {
+    let mut md = format!("# {}", spec.name);
+    if !spec.aliases.is_empty() {
+        let aliases = spec.aliases.join(", ");
+        md.push_str(&format!(" ({aliases})"));
+    }
+    md.push('\n');
+
+    let contexts = spec
+        .scopes
+        .iter()
+        .map(|s| format!("`{}`", s.config_name()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    md.push_str(&format!("\n**Contexts:** {contexts}\n"));
+
+    if !by_scope.is_empty() {
+        md.push_str("\n**Shortcuts:**\n");
+        for (scope, list) in by_scope {
+            let formatted = list
+                .iter()
+                .map(|s| {
+                    if s.label.is_empty() {
+                        format!("`{}`", s.keys)
+                    } else {
+                        format!("`{}` ({})", s.keys, s.label)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            md.push_str(&format!("- `{}`: {formatted}\n", scope.config_name()));
         }
     }
+
+    md.push_str(&format!("\n{}\n", spec.description));
+    append_args_markdown(&mut md, spec.args);
+    md
+}
+
+pub(super) fn open_help_picker(state: &mut AppState) {
+    let items: Vec<PickerItem<PickerPayload>> = ALL_COMMANDS
+        .iter()
+        .map(|spec| {
+            let by_scope = state.keymap.all_bindings_by_scope(spec.id);
+            let mut aliases: Vec<String> = spec.aliases.iter().map(|s| (*s).to_string()).collect();
+            for s in spec.scopes {
+                aliases.push(s.config_name().to_string());
+            }
+            let right_badge = Some(
+                spec.scopes
+                    .iter()
+                    .map(|s| s.config_name())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            PickerItem {
+                id: PickerPayload::HelpAction,
+                title: spec.name.to_string(),
+                subtitle: spec.summary.to_string(),
+                aliases,
+                right_badge,
+                active_marker: false,
+                thumbnail: None,
+                preview_text: Some(format_help_action_preview(spec, &by_scope)),
+            }
+        })
+        .collect();
+    state.open_picker_new_tab = None;
+    state.live_search_active = false;
+    state.command_picker_ctx = None;
+    state.overlay = Overlay::Picker(
+        PickerState::new("Help & Actions (all modes)", items)
+            .with_compact_list()
+            .with_markdown_preview(),
+    );
+    state.ui_dirty = true;
 }
 
 #[allow(clippy::too_many_arguments)]

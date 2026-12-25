@@ -192,7 +192,10 @@ pub(super) fn handle_picker_key(
                         state.overlay = Overlay::Reader(r);
                     }
                 }
-                Some(PickerPayload::Cookie { .. }) | Some(PickerPayload::Command(_)) | None => {
+                Some(PickerPayload::Cookie { .. })
+                | Some(PickerPayload::Command(_))
+                | Some(PickerPayload::HelpAction)
+                | None => {
                     let was_live_search = state.live_search_active;
                     state.live_search_active = false;
                     if let Some(mut r) = state.suspended_reader.take() {

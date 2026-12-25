@@ -20,6 +20,8 @@ Running `chrominal` multiple times shares the same profile as independent browse
 
 | Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `--config <path>` | `CHROMINAL_CONFIG` | XDG default | Path to TOML configuration file |
+| `--no-config` | — | Off | Ignore config files and `CHROMINAL_CONFIG` |
 | `--chrome <path>` | `CHROMINAL_CHROME` | Auto-detect | Path or binary name of system Chrome/Chromium |
 | `--scale <f64>` | `CHROMINAL_SCALE` | Auto (from cell px) | CSS layout scale factor (`2.0` on HiDPI terminals, `1.0` otherwise) |
 | `--render-scale <auto\|f64>` | `CHROMINAL_RENDER_SCALE` | `auto` | Chrome render DPR (`auto` adapts under load with a `1.0` floor; e.g., `1.0` to save CPU on HiDPI) |
@@ -28,9 +30,9 @@ Running `chrominal` multiple times shares the same profile as independent browse
 | `--quality <1-100>` | `CHROMINAL_QUALITY` | `85` | JPEG screencast quality |
 | `--max-fps <1-60>` | `CHROMINAL_MAX_FPS` | `30` | Maximum screencast frame rate |
 | `--after-click <normal\|stay>` | `CHROMINAL_AFTER_CLICK` | `normal` | Mode after clicking in Pointer/Caret mode (`normal` exits to Normal, `stay` remains in mode) |
-| `--no-autoplay` | — | Off | Require user gesture before media autoplay |
-| `--no-top-bar` | — | Off | Start with the 1-row top bar hidden (toggle anytime with `:topbar`) |
-| `--whole-frame` | `CHROMINAL_TRANSFER=png` | Auto | Force whole-frame PNG rendering (disable differential `Layers`) |
+| `--autoplay` / `--no-autoplay` | — | On | Allow or require user gesture before media autoplay |
+| `--top-bar` / `--no-top-bar` | — | On | Start with the 1-row top bar visible or hidden (toggle anytime with `:topbar`) |
+| `--whole-frame` / `--no-whole-frame` | `CHROMINAL_TRANSFER=png` | Off | Force whole-frame PNG rendering or differential `Layers` |
 | `--trace <path>` | `CHROMINAL_TRACE` | Off | Write JSONL observability trace to `<path>` (see [`PERFORMANCE.md`](PERFORMANCE.md)) |
 | — | `CHROMINAL_CHROME_STDERR` | `/dev/null` | Redirect headless Chrome/Chromium `stderr` to `<path>` |
 | — | `VISUAL` / `EDITOR` | `vi` | External editor used by `Ctrl-G` in Text Reader and Insert mode |
@@ -39,7 +41,32 @@ Running `chrominal` multiple times shares the same profile as independent browse
 
 ---
 
-## 2. Screen Layout
+## 2. Configuration & Custom Shortcuts (`config.toml`)
+
+`chrominal` reads an optional TOML configuration file from `$XDG_CONFIG_HOME/chrominal/config.toml` (fallback: `~/.config/chrominal/config.toml`). Precedence is **CLI flags > environment variables > config file > built-in defaults**. See [`default_config.toml`](default_config.toml) for every option and default binding.
+
+Customize shortcuts per mode or reader under `[keys.<scope>]` (`normal`, `normal_selection`, `reader_html`, `reader_text`, `pointer`, `caret`, `reader_caret`, `insert`, `browser`):
+
+```toml
+[keys]
+inherit_defaults = true
+
+[keys.normal]
+"J" = "scroll-half down"
+"u" = false                # unbind default (false or "")
+
+[keys.pointer]
+"z" = "snap"
+
+[keys.reader_text]
+"q" = "exit"
+```
+
+Run `:help` (alias `:actions`) inside `chrominal` to browse all actions across every mode and reader along with their valid contexts, arguments, and currently bound keys.
+
+---
+
+## 3. Screen Layout
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -103,9 +130,9 @@ Running `chrominal` multiple times shares the same profile as independent browse
 
 | Keys | Action |
 | :--- | :--- |
-| `h` / `j` / `k` / `l` | Move pointer by 1 terminal cell |
-| `H` / `J` / `K` / `L` | Coarse jump (5 cells) |
-| `Ctrl-h` / `j` / `k` / `l` | Fine step (4 CSS px) for small targets |
+| `h` / `j` / `k` / `l` | Move pointer by 1 terminal cell (supports counts, e.g. `5j`) |
+| `H` / `J` / `K` / `L` | Coarse jump (configurable via `navigation.pointer_coarse_cells`, default 5 cells) |
+| `Ctrl-h` / `j` / `k` / `l` | Fine step (configurable via `navigation.pointer_fine_px`, default 4 CSS px) |
 | `Enter` / `Space` | Left-click at pointer (returns to Normal unless `--after-click stay`) |
 | `Shift-Enter` | Open link at pointer in a new tab (falls back to middle-click) |
 | `R` | Right-click at pointer |

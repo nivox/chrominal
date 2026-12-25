@@ -320,18 +320,20 @@ pub(super) fn draw_ui(
     layout_scale: f64,
 ) {
     if let Overlay::Reader(ref mut r) = state.overlay {
+        let km = &state.keymap;
         let _ = terminal.draw(|frame| {
             let area = frame.area();
-            r.render(frame, area);
+            r.render(frame, area, km);
         });
         return;
     }
     if let (Some(ref mut r), Overlay::Picker(ref mut picker)) =
         (&mut state.suspended_reader, &mut state.overlay)
     {
+        let km = &state.keymap;
         let _ = terminal.draw(|frame| {
             let area = frame.area();
-            r.render(frame, area);
+            r.render(frame, area, km);
             picker.render(frame, area);
         });
         return;
@@ -376,8 +378,6 @@ pub(super) fn draw_ui(
         } else {
             String::new()
         }
-    } else if state.mode == Mode::Caret {
-        state.caret_keymap.pending_display()
     } else {
         state.keymap.pending_display()
     };
@@ -459,8 +459,6 @@ pub(super) fn draw_ui(
             dialog::render_dialog(frame, area, dlg);
         } else if let Overlay::ContextMenu(ref menu) = state.overlay {
             menu.render(frame, area);
-        } else if matches!(state.overlay, Overlay::Help) {
-            dialog::render_help(frame, area);
         }
     });
 }

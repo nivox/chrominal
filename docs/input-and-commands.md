@@ -48,7 +48,7 @@ Instead of relying on `crossterm` (which conflicts with custom Kitty graphics pr
 `chrominal` separates **page interaction mode** (`Mode`) from **transient UI overlays** (`Overlay`):
 
 * **`Mode` (7 states):** `Normal`, `Insert`, `Browser`, `Pointer`, `Caret`, `Hints`, `Jump`.
-* **`Overlay` (7 states):** `None`, `Prompt`, `Picker(PickerState<PickerPayload>)`, `Dialog`, `ContextMenu`, `Reader`, `Help`.
+* **`Overlay` (6 states):** `None`, `Prompt`, `Picker(PickerState<PickerPayload>)`, `Dialog`, `ContextMenu`, `Reader`. (`:help` / `:actions` opens a searchable Telescope `Picker` listing all actions across all modes.)
 
 Whenever `Overlay` is not `Overlay::None`, the overlay intercepts keyboard input first (and `Esc` dismisses the overlay back to the underlying `Mode`), while `Mode` governs how keys interact with the web page once `Overlay::None` is active.
 
@@ -59,13 +59,23 @@ Whenever `Overlay` is not `Overlay::None`, the overlay intercepts keyboard input
 
 ---
 
-## 4. Specificity-Aware Vim `Keymap` (`src/input/keymap.rs`)
+## 4. Specificity-Aware Unified `Keymap` (`src/input/keymap.rs`)
 
-Normal-mode bindings are declared as data (`Vec<KeyBinding>`) rather than nested `match` arms. Each binding specifies:
-* `scope`: `Normal` (specificity `0`), `NormalWithSelection` (specificity `1`), or `NormalReaderOverlay` (specificity `1`).
-* `keys`: 1- or multi-key sequence (e.g. `gg`, `gt`, `yf`, `[h`).
-* `command`: `CommandId` plus optional `preset_args` and `preset_label`.
-* `accepts_count`: whether a preceding Vim repeat count (up to `999`, with leading `0` reserved for `ZoomReset`) applies.
+All mode and reader bindings are declared as data (`Vec<KeyBinding>`) across 9 scopes:
+* `normal` (specificity `0`), `normal_selection` (specificity `1`), `reader_html` (specificity `1`)
+* `reader_text` (specificity `0`)
+* `pointer` (specificity `0`)
+* `caret` (specificity `0`, shared by web Caret and Text Reader Caret), `reader_caret` (specificity `1`)
+* `insert` (specificity `0`, counts and multi-key sequences disabled)
+* `browser` (specificity `0`, counts and multi-key sequences disabled)
+
+Each binding specifies:
+* `scope`: one of the 9 `BindingScope` values above.
+* `keys`: 1- or multi-key sequence parsed by `parse_key_sequence` and canonicalized by `KeyEvent::canonical` (normalizing Kitty `Shift` on plain `Char` and `Ctrl-<UPPER>` → lowercase).
+* `command`: `Option<CommandId>` (`None` represents an explicit unbind tombstone in overlay scopes) plus `args` and `label`.
+* `accepts_count`: whether a preceding Vim repeat count applies (capped at `999`, or `200` in Caret/ReaderCaret; disabled in `insert` and `browser`).
+
+Users can customize any scope via `[keys.<scope>]` in `config.toml` (with `inherit_defaults = true` by default and `false` or `""` to unbind). See [`default_config.toml`](default_config.toml).
 
 ### Resolving Prefix Conflicts via Scope Specificity
 
@@ -108,15 +118,18 @@ pub struct CommandSpec {
     pub name: &'static str,           // e.g. "reader", "cookies", "reload"
     pub aliases: &'static [&'static str],
     pub summary: &'static str,        // 1-line picker subtitle
-    pub description: &'static str,    // Markdown preview in Command Palette
+    pub description: &'static str,    // Markdown preview in Command Palette / :help
     pub args: &'static [ArgSpec],     // Named args + ArgChoice values/aliases
+    pub scopes: &'static [BindingScope], // Valid [keys.<scope>] contexts
+    pub accepts_count: bool,
     pub available: fn(&AppContext) -> bool,
     pub show_in_picker: bool,
 }
 ```
 
 * **Context-aware filtering:** Each command carries a pure predicate `available(&AppContext) -> bool` (e.g., `has_multiple_tabs`, `has_selection`, `has_last_search`, `in_reader_overlay`). Opening `:` builds an `AppContext` snapshot and only surfaces commands that make sense right now.
-* **Unified execution (`execute_command` in `src/app/commands.rs`):** Both Normal-mode keybindings (`Keymap::handle_key` → `ResolvedCommand`) and typed `:` commands dispatch through the **exact same `execute_command` function**, ensuring consistent argument parsing, URL normalization (`normalize_url`), and error/status notices.
+* **Unified validation (`parse_command_for_scope`):** Both config loading (`Keymap::from_config`) and command execution validate command names, scope compatibility, and argument choices against `ALL_COMMANDS`.
+* **Context-aware `:` vs. full `:help` / `:actions`:** Opening `:` only surfaces commands triggerable in the current `AppContext` (`show_in_picker && available(ctx)`). Running `:help` (alias `:actions`) opens a searchable picker listing **all** actions across every mode and reader with their contexts, arguments, and live active shortcuts.
 
 ---
 
@@ -129,4 +142,4 @@ pub struct CommandSpec {
 
 ### Trade-offs & Alternatives Considered
 * **Custom `InputParser` vs. `crossterm`:** `crossterm` owns stdin/stdout abstractions that interfere with raw Kitty capability probing (`a=q` + `DA1`) and synchronized `CSI ? 2026 h/l` frames. A ~300-line custom `InputParser` gives full control over Kitty keyboard level 1, pixel mouse `1016`, and OSC 52 reads with zero external terminal-driver dependencies.
-* **Data-driven `Keymap` + `CommandSpec` vs. hardcoded `match`:** Slightly more upfront boilerplate, but unlocks reverse shortcut lookup, context-filtered Command Palette, argument completion (`Tab`), and future user-configurable keymap files without duplicating command logic.
+* **Data-driven `Keymap` + `CommandSpec` vs. hardcoded `match`:** Slightly more upfront boilerplate, but unlocks reverse shortcut lookup, context-filtered Command Palette, `:help` / `:actions` discovery, argument completion (`Tab`), and `[keys.<scope>]` user configuration without duplicating command logic.

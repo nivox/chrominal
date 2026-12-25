@@ -460,13 +460,13 @@ fn fake_m6_dialog_zoom_wezterm() {
     sess.send_str("0");
     assert!(sess.wait_for(|vt| !vt.to_text().contains("110%"), Duration::from_secs(5)));
 
-    // Open :help modal and dismiss with Esc.
+    // Open :help picker and dismiss with Esc.
     sess.send_str(":help\r");
-    assert!(sess.wait_for_text("Chrominal Help", Duration::from_secs(5)));
+    assert!(sess.wait_for_text("Help & Actions", Duration::from_secs(5)));
     sess.dump_if_configured("m6_fake_help");
     sess.send_bytes(&[0x1b]);
     assert!(sess.wait_for(
-        |vt| !vt.to_text().contains("Chrominal Help"),
+        |vt| !vt.to_text().contains("Help & Actions"),
         Duration::from_secs(5)
     ));
 

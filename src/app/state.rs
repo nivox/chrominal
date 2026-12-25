@@ -10,8 +10,7 @@ use super::screencast::ScreencastController;
 use crate::cli::{CliArgs, ClickBehavior};
 use crate::config::Config;
 use crate::hints::{self, HintSession};
-use crate::input::caret::CaretKeymap;
-use crate::input::commands::{AppContext, OverlayKind};
+use crate::input::commands::{AppContext, OverlayKind, ReaderSubMode};
 use crate::input::keymap::{self, Keymap};
 use crate::input::mode::{Mode, Overlay, SelectionMode};
 use crate::tabs::TabManager;
@@ -148,7 +147,6 @@ pub(super) struct AppState {
     pub(super) has_selection: bool,
     pub(super) caret_selection: SelectionMode,
     pub(super) caret_height: i32,
-    pub(super) caret_keymap: CaretKeymap,
     pub(super) after_click: ClickBehavior,
     pub(super) hint_scale: f64,
     pub(super) term_colors: TermColors,
@@ -186,7 +184,7 @@ impl AppState {
         Self {
             mode: Mode::Normal,
             overlay: Overlay::None,
-            keymap: Keymap::defaults(),
+            keymap: Keymap::from_config(&config.keys).unwrap_or_else(|_| Keymap::defaults()),
             tabs: TabManager::new(),
             hints: None,
             hint_overlay: hints::HintOverlay::new(),
@@ -223,7 +221,6 @@ impl AppState {
             has_selection: false,
             caret_selection: SelectionMode::None,
             caret_height: 18,
-            caret_keymap: CaretKeymap::default(),
             after_click: config.navigation.after_click,
             hint_scale: config.hints.scale,
             term_colors: TermColors::default(),
@@ -252,18 +249,25 @@ impl AppState {
     }
 
     pub(super) fn context(&self) -> AppContext {
-        let overlay = match self.overlay {
-            Overlay::None => OverlayKind::None,
-            Overlay::Prompt(_) => OverlayKind::Prompt,
-            Overlay::Picker(_) => OverlayKind::Picker,
-            Overlay::Dialog(_) => OverlayKind::Dialog,
-            Overlay::ContextMenu(_) => OverlayKind::ContextMenu,
-            Overlay::Reader(_) => OverlayKind::Reader,
-            Overlay::Help => OverlayKind::Help,
+        let (overlay, reader_mode) = match &self.overlay {
+            Overlay::None => (OverlayKind::None, None),
+            Overlay::Prompt(_) => (OverlayKind::Prompt, None),
+            Overlay::Picker(_) => (OverlayKind::Picker, None),
+            Overlay::Dialog(_) => (OverlayKind::Dialog, None),
+            Overlay::ContextMenu(_) => (OverlayKind::ContextMenu, None),
+            Overlay::Reader(r) => {
+                let rm = match r.mode {
+                    crate::ui::reader::ReaderMode::Normal => ReaderSubMode::Normal,
+                    crate::ui::reader::ReaderMode::Caret(_) => ReaderSubMode::Caret,
+                    crate::ui::reader::ReaderMode::Jump(_) => ReaderSubMode::Jump,
+                };
+                (OverlayKind::Reader, Some(rm))
+            }
         };
         AppContext {
             mode: self.mode,
             overlay,
+            reader_mode,
             has_active_tab: self.tabs.active().is_some(),
             multiple_tabs: self.tabs.len() > 1,
             has_selection: self.has_selection,

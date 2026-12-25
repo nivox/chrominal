@@ -18,8 +18,9 @@ use super::ui::{refresh_live_search_picker, READ_ACTIVE_INPUT_JS};
 use crate::engine::cdp::{self, FrameDecoder};
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
+use crate::input::commands::CommandId;
 use crate::input::mode::{Mode, Overlay};
-use crate::term::input::{InputParser, KeyCode, KeyEvent};
+use crate::term::input::{InputParser, KeyEvent};
 use crate::term::layers::Layers;
 use crate::term::size::TermSize;
 
@@ -125,53 +126,57 @@ pub(super) fn handle_key(
             handle_reader_key(state, key, chrome, term_size, extra_out);
             return;
         }
-        Overlay::Help => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                state.overlay = Overlay::None;
-                state.ui_dirty = true;
-            }
-            return;
-        }
         Overlay::None => {}
     }
 
     match state.mode {
         Mode::Browser => {
-            if key.code == KeyCode::Esc || (key.code == KeyCode::Char(']') && key.mods.ctrl) {
-                state.mode = Mode::Normal;
-                state.ui_dirty = true;
-                return;
+            let ctx = state.context();
+            if let Some(cmd) = state.keymap.handle_key(key, &ctx) {
+                if cmd.command == CommandId::ExitMode {
+                    state.keymap.clear();
+                    state.mode = Mode::Normal;
+                    state.ui_dirty = true;
+                    return;
+                }
             }
             if let Some(sid) = state.tabs.active_session_id() {
                 let _ = chrome.dispatch_key_event(sid, key);
             }
         }
         Mode::Insert => {
-            if key.code == KeyCode::Esc && !key.mods.shift && !key.mods.ctrl {
-                state.mode = Mode::Normal;
-                state.ui_dirty = true;
-                if let Some(sid) = state.tabs.active_session_id() {
-                    let _ = chrome.send(
-                        "Runtime.evaluate",
-                        json!({ "expression": "document.activeElement && document.activeElement.blur()" }),
-                        Some(sid),
-                    );
-                }
-                return;
-            }
-            if key.code == KeyCode::Char('g') && key.mods.ctrl && !key.mods.alt {
-                if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
-                    if let Ok(eid) = chrome.send(
-                        "Runtime.evaluate",
-                        json!({ "expression": READ_ACTIVE_INPUT_JS, "returnByValue": true }),
-                        Some(&sid),
-                    ) {
-                        state
-                            .pending_evals
-                            .insert(eid, EvalKind::ReadInputForEditor);
+            let ctx = state.context();
+            if let Some(cmd) = state.keymap.handle_key(key, &ctx) {
+                match cmd.command {
+                    CommandId::ExitMode => {
+                        state.keymap.clear();
+                        state.mode = Mode::Normal;
+                        state.ui_dirty = true;
+                        if let Some(sid) = state.tabs.active_session_id() {
+                            let _ = chrome.send(
+                                "Runtime.evaluate",
+                                json!({ "expression": "document.activeElement && document.activeElement.blur()" }),
+                                Some(sid),
+                            );
+                        }
+                        return;
                     }
+                    CommandId::OpenExternalEditor => {
+                        if let Some(sid) = state.tabs.active_session_id().map(str::to_string) {
+                            if let Ok(eid) = chrome.send(
+                                "Runtime.evaluate",
+                                json!({ "expression": READ_ACTIVE_INPUT_JS, "returnByValue": true }),
+                                Some(&sid),
+                            ) {
+                                state
+                                    .pending_evals
+                                    .insert(eid, EvalKind::ReadInputForEditor);
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
                 }
-                return;
             }
             if let Some(sid) = state.tabs.active_session_id() {
                 let _ = chrome.dispatch_key_event(sid, key);

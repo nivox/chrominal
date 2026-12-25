@@ -7,7 +7,8 @@ use super::ui::{emit_osc52, navigate_url, open_tab_picker, open_url_from_picker,
 use super::viewport::{effective_scale, send_stuck_probe};
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
-use crate::input::caret::CaretCommand;
+use crate::input::caret::parse_caret_motion;
+use crate::input::commands::{BindingScope, CommandId};
 use crate::input::keymap;
 use crate::input::mode::{Overlay, SelectionMode};
 use crate::term::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
@@ -50,8 +51,13 @@ pub(super) fn handle_reader_key(
         return;
     }
 
-    match (&key.code, key.mods.ctrl) {
-        (KeyCode::Esc, _) | (KeyCode::Char('q'), false) => {
+    let ctx = state.context();
+    let Some(cmd) = state.keymap.handle_key(key, &ctx) else {
+        return;
+    };
+    match cmd.command {
+        CommandId::ExitMode => {
+            state.keymap.clear();
             let pos = match std::mem::replace(&mut state.overlay, Overlay::None) {
                 Overlay::Reader(r) => Some(r.capture_position(page_h)),
                 other => {
@@ -64,47 +70,42 @@ pub(super) fn handle_reader_key(
                 let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
             }
         }
-        (KeyCode::Char('j'), false) | (KeyCode::Down, _) => {
+        CommandId::Scroll => {
+            let n = cmd.count.max(1) as isize;
+            let delta = match cmd.args.as_str() {
+                "down" => n,
+                "up" => -n,
+                _ => return,
+            };
             if let Overlay::Reader(ref mut r) = state.overlay {
-                r.scroll_by(1, page_h);
+                r.scroll_by(delta, page_h);
             }
         }
-        (KeyCode::Char('k'), false) | (KeyCode::Up, _) => {
+        CommandId::ScrollHalfPage => {
+            let delta = if cmd.args == "up" { -half } else { half };
             if let Overlay::Reader(ref mut r) = state.overlay {
-                r.scroll_by(-1, page_h);
+                r.scroll_by(delta, page_h);
             }
         }
-        (KeyCode::Char('d'), _) | (KeyCode::PageDown, _) => {
-            if let Overlay::Reader(ref mut r) = state.overlay {
-                r.scroll_by(half, page_h);
-            }
-        }
-        (KeyCode::Char('u'), _) | (KeyCode::PageUp, _) => {
-            if let Overlay::Reader(ref mut r) = state.overlay {
-                r.scroll_by(-half, page_h);
-            }
-        }
-        (KeyCode::Char('g'), false) | (KeyCode::Home, _) => {
+        CommandId::ScrollTop => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.scroll_top();
             }
         }
-        (KeyCode::Char('G'), false) | (KeyCode::End, _) => {
+        CommandId::ScrollBottom => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.scroll_bottom(page_h);
             }
         }
-        (KeyCode::Char('f'), false) => {
+        CommandId::LinkJump => {
+            state.keymap.clear();
+            let new_tab = cmd.args == "new-tab";
             if let Overlay::Reader(ref mut r) = state.overlay {
-                r.start_jump(ReaderJumpDest::Link { new_tab: false }, page_h, false);
+                r.start_jump(ReaderJumpDest::Link { new_tab }, page_h, false);
             }
         }
-        (KeyCode::Char('F'), false) => {
-            if let Overlay::Reader(ref mut r) = state.overlay {
-                r.start_jump(ReaderJumpDest::Link { new_tab: true }, page_h, false);
-            }
-        }
-        (KeyCode::Char('c'), false) => {
+        CommandId::JumpToCaret => {
+            state.keymap.clear();
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.start_jump(
                     ReaderJumpDest::Caret {
@@ -116,12 +117,14 @@ pub(super) fn handle_reader_key(
                 );
             }
         }
-        (KeyCode::Char('C'), false) => {
+        CommandId::EnterCaret => {
+            state.keymap.clear();
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.enter_caret_at_viewport(page_h);
             }
         }
-        (KeyCode::Char('v'), false) => {
+        CommandId::JumpToVisual => {
+            state.keymap.clear();
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.start_jump(
                     ReaderJumpDest::Caret {
@@ -133,7 +136,8 @@ pub(super) fn handle_reader_key(
                 );
             }
         }
-        (KeyCode::Char('V'), false) => {
+        CommandId::JumpToVisualLine => {
+            state.keymap.clear();
             if let Overlay::Reader(ref mut r) = state.overlay {
                 r.start_jump(
                     ReaderJumpDest::Caret {
@@ -145,13 +149,15 @@ pub(super) fn handle_reader_key(
                 );
             }
         }
-        (KeyCode::Char('T'), false) => {
+        CommandId::TabPicker => {
+            state.keymap.clear();
             if let Overlay::Reader(r) = std::mem::replace(&mut state.overlay, Overlay::None) {
                 state.suspended_reader = Some(r);
                 open_tab_picker(state);
             }
         }
-        (KeyCode::Char('/'), false) => {
+        CommandId::Find => {
+            state.keymap.clear();
             if let Overlay::Reader(r) = std::mem::replace(&mut state.overlay, Overlay::None) {
                 state.suspended_reader = Some(r);
                 state.live_search_active = true;
@@ -164,21 +170,15 @@ pub(super) fn handle_reader_key(
                 );
             }
         }
-        (KeyCode::Char('n'), false) => {
+        CommandId::FindNext | CommandId::FindPrev => {
+            let backward = cmd.command == CommandId::FindPrev;
             if let Overlay::Reader(ref mut r) = state.overlay {
-                if !r.jump_search(false, page_h) {
+                if !r.jump_search(backward, page_h) {
                     state.set_notice("Pattern not found");
                 }
             }
         }
-        (KeyCode::Char('N'), false) => {
-            if let Overlay::Reader(ref mut r) = state.overlay {
-                if !r.jump_search(true, page_h) {
-                    state.set_notice("Pattern not found");
-                }
-            }
-        }
-        (KeyCode::Char('y'), false) => {
+        CommandId::Yank => {
             let md = if let Overlay::Reader(ref r) = state.overlay {
                 Some(r.article.markdown.clone())
             } else {
@@ -190,8 +190,8 @@ pub(super) fn handle_reader_key(
                 state.set_notice("Copied article markdown");
             }
         }
-        (KeyCode::Tab, false) => {
-            // Switch from ratatui text reader to in-page Readability overlay.
+        CommandId::Reader => {
+            state.keymap.clear();
             let switch = match std::mem::replace(&mut state.overlay, Overlay::None) {
                 Overlay::Reader(r) => {
                     let pos = r.capture_position(page_h);
@@ -212,10 +212,20 @@ pub(super) fn handle_reader_key(
                 );
                 let _ = chrome.send("Runtime.evaluate", json!({ "expression": expr }), Some(sid));
                 state.reader_overlay_active = true;
-                state.set_notice("Reader overlay (Esc/gR: exit, Tab/gr: text reader)");
+                let exit_k = state
+                    .keymap
+                    .primary_key(BindingScope::ReaderHtml, CommandId::ExitReaderOverlay, "")
+                    .unwrap_or_else(|| "Esc".into());
+                let text_k = state
+                    .keymap
+                    .primary_key(BindingScope::ReaderHtml, CommandId::Reader, "text")
+                    .unwrap_or_else(|| "Tab".into());
+                state.set_notice(format!(
+                    "Reader overlay ({exit_k}: exit, {text_k}: text reader)"
+                ));
             }
         }
-        (KeyCode::Char('g'), true) => {
+        CommandId::OpenExternalEditor => {
             state.pending_editor = Some(PendingEditor::Reader);
         }
         _ => {}
@@ -277,8 +287,8 @@ fn handle_reader_jump_key(state: &mut AppState, key: &KeyEvent, chrome: &mut Chr
                 caret.line = line;
                 caret.col = col;
                 caret.desired_col = col;
-                caret.keymap.clear();
                 r.mode = ReaderMode::Caret(caret);
+                state.keymap.clear();
             }
         }
     }
@@ -291,20 +301,13 @@ fn handle_reader_caret_key(
     page_h: usize,
     extra_out: &mut Vec<u8>,
 ) {
-    let cmd = match state.overlay {
-        Overlay::Reader(ref mut r) => match r.mode {
-            ReaderMode::Caret(ref mut c) => c.keymap.handle_key(key),
-            _ => return,
-        },
-        _ => return,
+    let ctx = state.context();
+    let Some(cmd) = state.keymap.handle_key(key, &ctx) else {
+        return;
     };
 
-    match cmd {
-        CaretCommand::None
-        | CaretCommand::SwitchToPointer
-        | CaretCommand::RightClick
-        | CaretCommand::InsertClick => {}
-        CaretCommand::Exit => {
+    match cmd.command {
+        CommandId::ExitMode => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 let clear_only = match r.mode {
                     ReaderMode::Caret(ref mut c) if c.is_selecting() => {
@@ -314,25 +317,27 @@ fn handle_reader_caret_key(
                     _ => false,
                 };
                 if !clear_only {
+                    state.keymap.clear();
                     r.mode = ReaderMode::Normal;
                 }
             }
         }
-        CaretCommand::ToggleVisual => {
+        CommandId::ToggleVisual => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 if let ReaderMode::Caret(ref mut c) = r.mode {
                     c.toggle_visual(SelectionMode::Char);
                 }
             }
         }
-        CaretCommand::ToggleVisualLine => {
+        CommandId::ToggleVisualLine => {
             if let Overlay::Reader(ref mut r) = state.overlay {
                 if let ReaderMode::Caret(ref mut c) = r.mode {
                     c.toggle_visual(SelectionMode::Line);
                 }
             }
         }
-        CaretCommand::StartJump => {
+        CommandId::ModeJump => {
+            state.keymap.clear();
             if let Overlay::Reader(ref mut r) = state.overlay {
                 let (selection, selecting) = match r.mode {
                     ReaderMode::Caret(ref c) => (c.selection_mode, c.is_selecting()),
@@ -348,7 +353,8 @@ fn handle_reader_caret_key(
                 );
             }
         }
-        CaretCommand::Activate { new_tab } => {
+        CommandId::CaretActivate => {
+            let new_tab = cmd.args == "new-tab";
             let url = match state.overlay {
                 Overlay::Reader(ref r) => match r.mode {
                     ReaderMode::Caret(ref c) => c
@@ -359,11 +365,12 @@ fn handle_reader_caret_key(
                 _ => None,
             };
             if let Some(url) = url {
+                state.keymap.clear();
                 state.overlay = Overlay::None;
                 open_url_from_picker(state, chrome, &url, new_tab);
             }
         }
-        CaretCommand::Yank => {
+        CommandId::Yank => {
             let result = match state.overlay {
                 Overlay::Reader(ref mut r) => match r.mode {
                     ReaderMode::Caret(ref mut c) => {
@@ -385,7 +392,11 @@ fn handle_reader_caret_key(
                 state.set_notice(notice);
             }
         }
-        CaretCommand::Move { dir, unit, count } => {
+        CommandId::CaretMove => {
+            let Some((dir, unit, uses_count)) = parse_caret_motion(&cmd.args) else {
+                return;
+            };
+            let count = if uses_count { cmd.count.max(1) } else { 1 };
             if let Overlay::Reader(ref mut r) = state.overlay {
                 let scroll = &mut r.scroll;
                 if let ReaderMode::Caret(ref mut c) = r.mode {
@@ -394,6 +405,7 @@ fn handle_reader_caret_key(
                 }
             }
         }
+        _ => {}
     }
 }
 

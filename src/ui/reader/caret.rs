@@ -1,5 +1,5 @@
 use super::markdown::{ReaderLink, WrappedLine};
-use crate::input::caret::{CaretDir, CaretKeymap, CaretUnit};
+use crate::input::caret::{CaretDir, CaretUnit};
 use crate::input::mode::SelectionMode;
 
 #[derive(Debug, Clone)]
@@ -9,7 +9,6 @@ pub struct ReaderCaret {
     pub desired_col: usize,
     pub anchor: Option<(usize, usize)>,
     pub selection_mode: SelectionMode,
-    pub keymap: CaretKeymap,
 }
 
 impl ReaderCaret {
@@ -20,7 +19,6 @@ impl ReaderCaret {
             desired_col: col,
             anchor: None,
             selection_mode: SelectionMode::None,
-            keymap: CaretKeymap::default(),
         }
     }
 

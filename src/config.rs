@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +92,7 @@ pub struct Config {
     pub navigation: NavigationConfig,
     pub hints: HintsConfig,
     pub reader: ReaderConfig,
+    pub keys: KeysConfig,
     pub debug: DebugConfig,
 }
 
@@ -164,8 +165,8 @@ impl Default for DisplayConfig {
 pub struct NavigationConfig {
     pub scroll_step: i32,
     pub after_click: ClickBehavior,
-    pub visual_coarse_cells: i32,
-    pub visual_fine_px: i32,
+    pub pointer_coarse_cells: i32,
+    pub pointer_fine_px: i32,
 }
 
 impl Default for NavigationConfig {
@@ -173,8 +174,8 @@ impl Default for NavigationConfig {
         Self {
             scroll_step: 80,
             after_click: ClickBehavior::Normal,
-            visual_coarse_cells: 5,
-            visual_fine_px: 4,
+            pointer_coarse_cells: 5,
+            pointer_fine_px: 4,
         }
     }
 }
@@ -213,6 +214,77 @@ impl Default for ReaderConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyBindingValue {
+    Command(String),
+    Unbind,
+}
+
+impl<'de> Deserialize<'de> for KeyBindingValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BindingVisitor;
+
+        impl<'de> Visitor<'de> for BindingVisitor {
+            type Value = KeyBindingValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a command string or false to unbind")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    Ok(KeyBindingValue::Unbind)
+                } else {
+                    Ok(KeyBindingValue::Command(trimmed.to_string()))
+                }
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                if !v {
+                    Ok(KeyBindingValue::Unbind)
+                } else {
+                    Err(E::custom("expected command string or false to unbind"))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(BindingVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeysConfig {
+    pub inherit_defaults: bool,
+    pub normal: BTreeMap<String, KeyBindingValue>,
+    pub normal_selection: BTreeMap<String, KeyBindingValue>,
+    pub reader_html: BTreeMap<String, KeyBindingValue>,
+    pub reader_text: BTreeMap<String, KeyBindingValue>,
+    pub pointer: BTreeMap<String, KeyBindingValue>,
+    pub caret: BTreeMap<String, KeyBindingValue>,
+    pub reader_caret: BTreeMap<String, KeyBindingValue>,
+    pub insert: BTreeMap<String, KeyBindingValue>,
+    pub browser: BTreeMap<String, KeyBindingValue>,
+}
+
+impl Default for KeysConfig {
+    fn default() -> Self {
+        Self {
+            inherit_defaults: true,
+            normal: BTreeMap::new(),
+            normal_selection: BTreeMap::new(),
+            reader_html: BTreeMap::new(),
+            reader_text: BTreeMap::new(),
+            pointer: BTreeMap::new(),
+            caret: BTreeMap::new(),
+            reader_caret: BTreeMap::new(),
+            insert: BTreeMap::new(),
+            browser: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DebugConfig {
@@ -233,7 +305,7 @@ impl Config {
         self.validate_navigation()?;
         self.validate_hints()?;
         self.validate_reader()?;
-        Ok(())
+        crate::input::keymap::Keymap::from_config(&self.keys).map(|_| ())
     }
 
     fn validate_browser(&self) -> Result<(), String> {
@@ -274,14 +346,14 @@ impl Config {
             2000,
         )?;
         check_range(
-            "navigation.visual_coarse_cells",
-            self.navigation.visual_coarse_cells,
+            "navigation.pointer_coarse_cells",
+            self.navigation.pointer_coarse_cells,
             1,
             100,
         )?;
         check_range(
-            "navigation.visual_fine_px",
-            self.navigation.visual_fine_px,
+            "navigation.pointer_fine_px",
+            self.navigation.pointer_fine_px,
             1,
             200,
         )
@@ -446,6 +518,39 @@ after_click = "stay"
         assert!(Config::from_toml("[reader]\nmax_width = 10\n").is_err());
         assert!(Config::from_toml("[reader]\nhtml_max_width_ch = 5\n").is_err());
         assert!(Config::from_toml("[reader]\nhtml_font_size_px = 60\n").is_err());
+        assert!(Config::from_toml("[keys.unknown]\n\"j\" = \"scroll down\"\n").is_err());
+        assert!(Config::from_toml("[keys.insert]\n\"gg\" = \"exit\"\n").is_err());
+        assert!(Config::from_toml("[keys.browser]\n\"Ctrl-a\" = \"scroll down\"\n").is_err());
+        assert!(Config::from_toml("[keys.normal]\n\"Ctrl-\" = \"quit\"\n").is_err());
+        assert!(Config::from_toml("[keys.normal]\n\"j\" = \"scroll sideways\"\n").is_err());
+    }
+
+    #[test]
+    fn parses_keys_overrides_and_unbinds() {
+        let raw = r#"
+[keys]
+inherit_defaults = true
+
+[keys.normal]
+"u" = false
+"J" = "scroll-half down"
+
+[keys.pointer]
+"z" = "snap"
+
+[keys.reader_text]
+"q" = ""
+"#;
+        let cfg = Config::from_toml(raw).unwrap();
+        assert_eq!(cfg.keys.normal.get("u"), Some(&KeyBindingValue::Unbind));
+        assert_eq!(
+            cfg.keys.pointer.get("z"),
+            Some(&KeyBindingValue::Command("snap".into()))
+        );
+        assert_eq!(
+            cfg.keys.reader_text.get("q"),
+            Some(&KeyBindingValue::Unbind)
+        );
     }
 
     #[test]
