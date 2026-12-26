@@ -62,7 +62,7 @@ inherit_defaults = true
 "q" = "exit"
 ```
 
-Run `:help` (alias `:actions`) inside `chrominal` to browse all actions across every mode and reader along with their valid contexts, arguments, and currently bound keys.
+Run `:help` for a scrollable quick-start guide (with your active keybindings) or `:shortcuts` to browse all actions across every mode and reader along with their valid contexts, arguments, and currently bound keys.
 
 ---
 
@@ -124,7 +124,7 @@ Run `:help` (alias `:actions`) inside `chrominal` to browse all actions across e
 | `yy` | Yank current URL to clipboard (OSC 52) |
 | `p` / `P` | Open clipboard URL in current / new tab |
 | `+` / `-` / `0` | Zoom in / out / reset |
-| `:` | Open context-aware **Command Palette** (`Tab` completes command name; e.g. `:reader [text\|html]`, `:cookies [clear [domain\|.]]`, `:q`, `:open`, `:tabnew`, `:reload [hard]`, `:bm`, `:chrome`, `:topbar`, `:help`) |
+| `:` | Open context-aware **Command Palette** (available in all modes except Insert and Browser; `Tab` completes command name; e.g. `:reader [text\|html]`, `:cookies [clear [domain\|.]]`, `:q`, `:open`, `:tabnew`, `:reload [hard]`, `:bm`, `:chrome`, `:topbar`, `:help`, `:shortcuts`) |
 
 ### Pointer Mode
 

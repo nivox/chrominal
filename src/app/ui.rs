@@ -338,6 +338,17 @@ pub(super) fn draw_ui(
         });
         return;
     }
+    if let (Some(ref mut r), Overlay::Help(ref mut help)) =
+        (&mut state.suspended_reader, &mut state.overlay)
+    {
+        let km = &state.keymap;
+        let _ = terminal.draw(|frame| {
+            let area = frame.area();
+            r.render(frame, area, km);
+            help.render(frame, area);
+        });
+        return;
+    }
 
     let prompt_opt = match &state.overlay {
         Overlay::Prompt(p) => Some(p.clone()),
@@ -459,6 +470,8 @@ pub(super) fn draw_ui(
             dialog::render_dialog(frame, area, dlg);
         } else if let Overlay::ContextMenu(ref menu) = state.overlay {
             menu.render(frame, area);
+        } else if let Overlay::Help(ref mut help) = state.overlay {
+            help.render(frame, area);
         }
     });
 }

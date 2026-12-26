@@ -126,6 +126,10 @@ pub(super) fn handle_key(
             handle_reader_key(state, key, chrome, term_size, extra_out);
             return;
         }
+        Overlay::Help(_) => {
+            super::overlays::handle_help_key(state, key);
+            return;
+        }
         Overlay::None => {}
     }
 

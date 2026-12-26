@@ -7,7 +7,7 @@ use super::viewport::{activate_current_tab_screencast, switch_to_tab};
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::hints;
-use crate::input::commands::{command_spec, find_command_exact};
+use crate::input::commands::{command_spec, find_command_exact, CommandId};
 use crate::input::mode::{Overlay, PickerPayload};
 use crate::profile;
 use crate::term::input::{KeyCode, KeyEvent};
@@ -115,11 +115,36 @@ pub(super) fn handle_picker_key(
                     }
                 };
                 if let Some(id) = cmd_id {
+                    if state.suspended_reader.is_some()
+                        && !matches!(
+                            id,
+                            CommandId::Help
+                                | CommandId::Shortcuts
+                                | CommandId::TabPicker
+                                | CommandId::Find
+                                | CommandId::YankUrl
+                                | CommandId::Bookmark
+                                | CommandId::ToggleTopBar
+                                | CommandId::TogglePerfBar
+                        )
+                    {
+                        state.suspended_reader = None;
+                    }
                     execute_command(
                         state, id, arg_part, 1, chrome, term_size, scale, wt, layers, extra_out,
                     );
-                } else if !cmd_token.is_empty() {
-                    state.set_notice(format!("Unknown command: :{cmd_token}"));
+                    if matches!(state.overlay, Overlay::None) {
+                        if let Some(r) = state.suspended_reader.take() {
+                            state.overlay = Overlay::Reader(r);
+                        }
+                    }
+                } else {
+                    if !cmd_token.is_empty() {
+                        state.set_notice(format!("Unknown command: :{cmd_token}"));
+                    }
+                    if let Some(r) = state.suspended_reader.take() {
+                        state.overlay = Overlay::Reader(r);
+                    }
                 }
                 return;
             }
@@ -194,7 +219,7 @@ pub(super) fn handle_picker_key(
                 }
                 Some(PickerPayload::Cookie { .. })
                 | Some(PickerPayload::Command(_))
-                | Some(PickerPayload::HelpAction)
+                | Some(PickerPayload::ShortcutAction)
                 | None => {
                     let was_live_search = state.live_search_active;
                     state.live_search_active = false;

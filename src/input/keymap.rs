@@ -363,6 +363,14 @@ impl Keymap {
                 "",
                 false,
             ),
+            bind(
+                ReaderText,
+                vec![c(':')],
+                CommandId::OpenCommandPicker,
+                "",
+                "",
+                false,
+            ),
             bind(ReaderText, vec![c('q')], CommandId::ExitMode, "", "", false),
             bind(
                 ReaderText,
@@ -543,6 +551,14 @@ impl Keymap {
                 Pointer,
                 vec![plain(KeyCode::Esc)],
                 CommandId::ExitMode,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Pointer,
+                vec![c(':')],
+                CommandId::OpenCommandPicker,
                 "",
                 "",
                 false,
@@ -732,6 +748,14 @@ impl Keymap {
                 Caret,
                 vec![plain(KeyCode::Esc)],
                 CommandId::ExitMode,
+                "",
+                "",
+                false,
+            ),
+            bind(
+                Caret,
+                vec![c(':')],
+                CommandId::OpenCommandPicker,
                 "",
                 "",
                 false,
@@ -1394,5 +1418,54 @@ mod tests {
                 count: 1,
             })
         );
+    }
+
+    #[test]
+    fn command_palette_bound_outside_insert_and_browser() {
+        let mut km = Keymap::defaults();
+        let expected = Some(ResolvedCommand {
+            command: CommandId::OpenCommandPicker,
+            args: String::new(),
+            count: 1,
+        });
+
+        let contexts = [
+            AppContext::default(),
+            AppContext {
+                reader_overlay_active: true,
+                ..AppContext::default()
+            },
+            AppContext {
+                overlay: OverlayKind::Reader,
+                reader_mode: Some(ReaderSubMode::Normal),
+                ..AppContext::default()
+            },
+            AppContext {
+                mode: Mode::Pointer,
+                ..AppContext::default()
+            },
+            AppContext {
+                mode: Mode::Caret,
+                ..AppContext::default()
+            },
+            AppContext {
+                overlay: OverlayKind::Reader,
+                reader_mode: Some(ReaderSubMode::Caret),
+                ..AppContext::default()
+            },
+        ];
+        for ctx in contexts {
+            assert_eq!(km.handle_key(&ch(':'), &ctx), expected);
+            km.clear();
+        }
+
+        for mode in [Mode::Insert, Mode::Browser] {
+            let ctx = AppContext {
+                mode,
+                ..AppContext::default()
+            };
+            assert_eq!(km.handle_key(&ch(':'), &ctx), None);
+            km.clear();
+        }
     }
 }

@@ -483,6 +483,11 @@ pub(super) fn handle_pointer_key(
             state.mode = Mode::Normal;
             return;
         }
+        CommandId::OpenCommandPicker => {
+            state.keymap.clear();
+            super::commands::open_command_picker(state);
+            return;
+        }
         CommandId::ModeJump => {
             state.keymap.clear();
             state.jump = Some(JumpSession::new(JumpDest::Pointer, Mode::Pointer));
@@ -768,6 +773,10 @@ pub(super) fn handle_caret_key(
             state.keymap.clear();
             state.cursor.encode_hide(extra_out);
             state.mode = Mode::Normal;
+        }
+        CommandId::OpenCommandPicker => {
+            state.keymap.clear();
+            super::commands::open_command_picker(state);
         }
         CommandId::ModeJump => {
             state.keymap.clear();

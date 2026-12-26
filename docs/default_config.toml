@@ -187,6 +187,7 @@ inherit_defaults = true
 # "Tab" = "reader text"
 
 # [keys.reader_text]
+# ":" = "commands"
 # "Esc" = "exit"
 # "q" = "exit"
 # "j" = "scroll down"
@@ -210,6 +211,7 @@ inherit_defaults = true
 # "Ctrl-g" = "editor"
 
 # [keys.pointer]
+# ":" = "commands"
 # "Esc" = "exit"
 # "f" = "jump"
 # "h" = "move left"
@@ -239,6 +241,7 @@ inherit_defaults = true
 # "Tab" = "snap"
 
 # [keys.caret]
+# ":" = "commands"
 # "Esc" = "exit"
 # "f" = "jump"
 # "m" = "to-pointer"

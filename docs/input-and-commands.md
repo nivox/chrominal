@@ -48,7 +48,7 @@ Instead of relying on `crossterm` (which conflicts with custom Kitty graphics pr
 `chrominal` separates **page interaction mode** (`Mode`) from **transient UI overlays** (`Overlay`):
 
 * **`Mode` (7 states):** `Normal`, `Insert`, `Browser`, `Pointer`, `Caret`, `Hints`, `Jump`.
-* **`Overlay` (6 states):** `None`, `Prompt`, `Picker(PickerState<PickerPayload>)`, `Dialog`, `ContextMenu`, `Reader`. (`:help` / `:actions` opens a searchable Telescope `Picker` listing all actions across all modes.)
+* **`Overlay` (7 states):** `None`, `Prompt`, `Picker(PickerState<PickerPayload>)`, `Dialog`, `ContextMenu`, `Reader`, `Help`. (`:help` opens a scrollable quick-start guide; `:shortcuts` opens a searchable Telescope `Picker` listing all actions across all modes.)
 
 Whenever `Overlay` is not `Overlay::None`, the overlay intercepts keyboard input first (and `Esc` dismisses the overlay back to the underlying `Mode`), while `Mode` governs how keys interact with the web page once `Overlay::None` is active.
 
@@ -104,7 +104,7 @@ if has_longer_prefix {
 The exact same mechanism lets `Esc` and `Tab` bind cleanly inside `NormalReaderOverlay` without interfering with base Normal mode.
 
 ### Reverse Shortcut Lookup (`bindings_for`)
-Because bindings are structured data pointing to `CommandId`, `keymap.bindings_for(cmd, ctx)` dynamically looks up every shortcut currently bound to a command in the active context. The `:` Command Palette, `:help`, and the start page's `<kbd>` hints all query this table—guaranteeing documentation can never go stale.
+Because bindings are structured data pointing to `CommandId`, `keymap.bindings_for(cmd, ctx)` dynamically looks up every shortcut currently bound to a command in the active context. The `:` Command Palette, `:help`, `:shortcuts`, and the start page's `<kbd>` hints all query this table—guaranteeing documentation can never go stale.
 
 ---
 
@@ -118,7 +118,7 @@ pub struct CommandSpec {
     pub name: &'static str,           // e.g. "reader", "cookies", "reload"
     pub aliases: &'static [&'static str],
     pub summary: &'static str,        // 1-line picker subtitle
-    pub description: &'static str,    // Markdown preview in Command Palette / :help
+    pub description: &'static str,    // Markdown preview in Command Palette / :shortcuts
     pub args: &'static [ArgSpec],     // Named args + ArgChoice values/aliases
     pub scopes: &'static [BindingScope], // Valid [keys.<scope>] contexts
     pub accepts_count: bool,
@@ -129,7 +129,7 @@ pub struct CommandSpec {
 
 * **Context-aware filtering:** Each command carries a pure predicate `available(&AppContext) -> bool` (e.g., `has_multiple_tabs`, `has_selection`, `has_last_search`, `in_reader_overlay`). Opening `:` builds an `AppContext` snapshot and only surfaces commands that make sense right now.
 * **Unified validation (`parse_command_for_scope`):** Both config loading (`Keymap::from_config`) and command execution validate command names, scope compatibility, and argument choices against `ALL_COMMANDS`.
-* **Context-aware `:` vs. full `:help` / `:actions`:** Opening `:` only surfaces commands triggerable in the current `AppContext` (`show_in_picker && available(ctx)`). Running `:help` (alias `:actions`) opens a searchable picker listing **all** actions across every mode and reader with their contexts, arguments, and live active shortcuts.
+* **Context-aware `:` vs. `:help` and `:shortcuts`:** Opening `:` (available in every mode except `Insert` and `Browser`) only surfaces commands triggerable in the current `AppContext` (`show_in_picker && available(ctx)`). Running `:help` opens a scrollable quick-start guide with your active shortcuts, while `:shortcuts` opens a searchable picker listing **all** actions across every mode and reader with their contexts, arguments, and live active shortcuts.
 
 ---
 
@@ -142,4 +142,4 @@ pub struct CommandSpec {
 
 ### Trade-offs & Alternatives Considered
 * **Custom `InputParser` vs. `crossterm`:** `crossterm` owns stdin/stdout abstractions that interfere with raw Kitty capability probing (`a=q` + `DA1`) and synchronized `CSI ? 2026 h/l` frames. A ~300-line custom `InputParser` gives full control over Kitty keyboard level 1, pixel mouse `1016`, and OSC 52 reads with zero external terminal-driver dependencies.
-* **Data-driven `Keymap` + `CommandSpec` vs. hardcoded `match`:** Slightly more upfront boilerplate, but unlocks reverse shortcut lookup, context-filtered Command Palette, `:help` / `:actions` discovery, argument completion (`Tab`), and `[keys.<scope>]` user configuration without duplicating command logic.
+* **Data-driven `Keymap` + `CommandSpec` vs. hardcoded `match`:** Slightly more upfront boilerplate, but unlocks reverse shortcut lookup, context-filtered Command Palette, `:help` / `:shortcuts` discovery, argument completion (`Tab`), and `[keys.<scope>]` user configuration without duplicating command logic.

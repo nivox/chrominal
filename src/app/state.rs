@@ -263,6 +263,7 @@ impl AppState {
                 };
                 (OverlayKind::Reader, Some(rm))
             }
+            Overlay::Help(_) => (OverlayKind::Help, None),
         };
         AppContext {
             mode: self.mode,

@@ -1,6 +1,7 @@
 use crate::input::commands::CommandId;
 use crate::ui::context_menu::ContextMenuState;
 use crate::ui::dialog::DialogState;
+use crate::ui::help::HelpState;
 use crate::ui::picker::PickerState;
 use crate::ui::prompt::PromptState;
 use crate::ui::reader::ReaderState;
@@ -59,7 +60,7 @@ pub enum PickerPayload {
         line_idx: usize,
     },
     Command(CommandId),
-    HelpAction,
+    ShortcutAction,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -70,4 +71,5 @@ pub enum Overlay {
     Dialog(DialogState),
     ContextMenu(ContextMenuState),
     Reader(ReaderState),
+    Help(HelpState),
 }

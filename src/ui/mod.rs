@@ -6,6 +6,7 @@ pub mod bars;
 pub mod context_menu;
 pub mod dialog;
 pub mod fuzzy;
+pub mod help;
 pub mod picker;
 pub mod prompt;
 pub mod reader;

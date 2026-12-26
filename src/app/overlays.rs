@@ -1,6 +1,7 @@
 use ratatui::layout::Rect;
 use serde_json::{json, Value};
 
+use super::commands::open_command_picker_with_ctx;
 use super::mouse::mouse_to_cell;
 use super::state::{AppState, PendingEditor};
 use super::ui::{emit_osc52, navigate_url, open_tab_picker, open_url_from_picker, run_window_find};
@@ -147,6 +148,13 @@ pub(super) fn handle_reader_key(
                     page_h,
                     false,
                 );
+            }
+        }
+        CommandId::OpenCommandPicker => {
+            state.keymap.clear();
+            if let Overlay::Reader(r) = std::mem::replace(&mut state.overlay, Overlay::None) {
+                state.suspended_reader = Some(r);
+                open_command_picker_with_ctx(state, ctx);
             }
         }
         CommandId::TabPicker => {
@@ -320,6 +328,13 @@ fn handle_reader_caret_key(
                     state.keymap.clear();
                     r.mode = ReaderMode::Normal;
                 }
+            }
+        }
+        CommandId::OpenCommandPicker => {
+            state.keymap.clear();
+            if let Overlay::Reader(r) = std::mem::replace(&mut state.overlay, Overlay::None) {
+                state.suspended_reader = Some(r);
+                open_command_picker_with_ctx(state, ctx);
             }
         }
         CommandId::ToggleVisual => {
@@ -695,6 +710,50 @@ pub(super) fn handle_dialog_key(state: &mut AppState, key: &KeyEvent, chrome: &m
                 if d.is_prompt() {
                     d.prompt_text.push(ch);
                 }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_help_key(state: &mut AppState, key: &KeyEvent) {
+    state.ui_dirty = true;
+    let Overlay::Help(ref mut h) = state.overlay else {
+        return;
+    };
+    let is_plain_g = matches!(key.code, KeyCode::Char('g'))
+        && !key.mods.ctrl
+        && !key.mods.alt
+        && !key.mods.super_key;
+    if !is_plain_g {
+        h.pending_g = false;
+    }
+    match (&key.code, key.mods.ctrl) {
+        (KeyCode::Esc, _) | (KeyCode::Char('q'), false) => {
+            if let Some(r) = state.suspended_reader.take() {
+                state.overlay = Overlay::Reader(r);
+            } else {
+                state.overlay = Overlay::None;
+            }
+        }
+        (KeyCode::Char('j'), false) | (KeyCode::Down, _) => h.scroll_by(1),
+        (KeyCode::Char('k'), false) | (KeyCode::Up, _) => h.scroll_by(-1),
+        (KeyCode::Char('d'), true) | (KeyCode::PageDown, _) | (KeyCode::Char(' '), false) => {
+            let half = h.half_page();
+            h.scroll_by(half);
+        }
+        (KeyCode::Char('u'), true) | (KeyCode::PageUp, _) => {
+            let half = h.half_page();
+            h.scroll_by(-half);
+        }
+        (KeyCode::Home, _) => h.scroll_top(),
+        (KeyCode::Char('G'), false) | (KeyCode::End, _) => h.scroll_bottom(),
+        (KeyCode::Char('g'), false) => {
+            if h.pending_g {
+                h.scroll_top();
+                h.pending_g = false;
+            } else {
+                h.pending_g = true;
             }
         }
         _ => {}

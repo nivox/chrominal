@@ -9,6 +9,7 @@ pub enum OverlayKind {
     Dialog,
     ContextMenu,
     Reader,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +216,7 @@ pub enum CommandId {
     ZoomOut,
     ZoomReset,
     Help,
+    Shortcuts,
     // Mode & reader actions
     ExitMode,
     OpenExternalEditor,
@@ -282,6 +284,12 @@ fn in_reader_overlay(ctx: &AppContext) -> bool {
 }
 
 const SCOPE_NORMAL: &[BindingScope] = &[BindingScope::Normal];
+const SCOPE_COMMAND_PALETTE: &[BindingScope] = &[
+    BindingScope::Normal,
+    BindingScope::ReaderText,
+    BindingScope::Pointer,
+    BindingScope::Caret,
+];
 const SCOPE_NORMAL_SEL: &[BindingScope] = &[BindingScope::NormalWithSelection];
 const SCOPE_READER_HTML: &[BindingScope] = &[BindingScope::ReaderHtml];
 const SCOPE_NORMAL_AND_READER_TEXT: &[BindingScope] =
@@ -571,7 +579,7 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
         summary: "Open the command picker",
         description: "Open the fuzzy command picker showing commands available in the current context.",
         args: &[],
-        scopes: SCOPE_NORMAL,
+        scopes: SCOPE_COMMAND_PALETTE,
         accepts_count: false,
         available: always,
         show_in_picker: false,
@@ -1143,7 +1151,19 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: CommandId::Help,
         name: "help",
-        aliases: &["actions"],
+        aliases: &[],
+        summary: "Show quick usage guide",
+        description: "Open a scrollable quick-start guide covering modes, navigation, selection, reader mode, and commands using your active shortcuts.",
+        args: &[],
+        scopes: SCOPE_NORMAL,
+        accepts_count: false,
+        available: always,
+        show_in_picker: true,
+    },
+    CommandSpec {
+        id: CommandId::Shortcuts,
+        name: "shortcuts",
+        aliases: &[],
         summary: "Show all actions and shortcuts",
         description: "Open a searchable list of all actions across every mode and reader, showing their contexts, arguments, and active shortcuts.",
         args: &[],
@@ -1502,9 +1522,14 @@ mod tests {
         let ctx = AppContext::default();
         assert_eq!(find_command_exact("q", &ctx).unwrap().id, CommandId::Quit);
         assert_eq!(
-            find_command_exact("actions", &ctx).unwrap().id,
+            find_command_exact("shortcuts", &ctx).unwrap().id,
+            CommandId::Shortcuts
+        );
+        assert_eq!(
+            find_command_exact("help", &ctx).unwrap().id,
             CommandId::Help
         );
+        assert!(find_command_exact("actions", &ctx).is_none());
     }
 
     #[test]

@@ -19,13 +19,16 @@ use super::viewport::{
 use crate::engine::host::ChromeClient;
 use crate::engine::window::WindowTracker;
 use crate::hints;
-use crate::input::commands::{available_commands, ArgSpec, CommandId, CommandSpec, ALL_COMMANDS};
+use crate::input::commands::{
+    available_commands, AppContext, ArgSpec, CommandId, CommandSpec, ALL_COMMANDS,
+};
 use crate::input::keymap::{self, ShortcutInfo};
 use crate::input::mode::{Mode, Overlay, PickerPayload, SelectionMode};
 use crate::profile;
 use crate::term::layers::Layers;
 use crate::term::size::TermSize;
 use crate::ui::dialog::DialogState;
+use crate::ui::help::HelpState;
 use crate::ui::picker::{PickerItem, PickerState};
 use crate::ui::prompt::{PromptKind, PromptState};
 use crate::ui::reader;
@@ -98,6 +101,10 @@ fn append_args_markdown(md: &mut String, args: &[ArgSpec]) {
 
 pub(super) fn open_command_picker(state: &mut AppState) {
     let ctx = state.context();
+    open_command_picker_with_ctx(state, ctx);
+}
+
+pub(super) fn open_command_picker_with_ctx(state: &mut AppState, ctx: AppContext) {
     let items: Vec<PickerItem<PickerPayload>> = available_commands(&ctx)
         .into_iter()
         .map(|spec| {
@@ -310,8 +317,13 @@ pub(super) fn execute_command(
             state.live_search_active = true;
             state.live_search_gen = state.live_search_gen.wrapping_add(1);
             state.open_picker_new_tab = None;
+            let heading = if state.suspended_reader.is_some() {
+                "Find in Reader"
+            } else {
+                "Find in Page"
+            };
             state.overlay = Overlay::Picker(
-                PickerState::new("Find in Page", Vec::new())
+                PickerState::new(heading, Vec::new())
                     .with_compact_list()
                     .with_preview_highlight(),
             );
@@ -617,13 +629,24 @@ pub(super) fn execute_command(
             );
         }
         CommandId::Help => {
-            open_help_picker(state);
+            open_help_overlay(state);
+        }
+        CommandId::Shortcuts => {
+            open_shortcuts_picker(state);
         }
         _ => {}
     }
 }
 
-pub(super) fn format_help_action_preview(
+pub(super) fn open_help_overlay(state: &mut AppState) {
+    state.open_picker_new_tab = None;
+    state.live_search_active = false;
+    state.command_picker_ctx = None;
+    state.overlay = Overlay::Help(HelpState::new(&state.keymap));
+    state.ui_dirty = true;
+}
+
+pub(super) fn format_shortcut_action_preview(
     spec: &CommandSpec,
     by_scope: &[(keymap::BindingScope, Vec<ShortcutInfo>)],
 ) -> String {
@@ -665,7 +688,7 @@ pub(super) fn format_help_action_preview(
     md
 }
 
-pub(super) fn open_help_picker(state: &mut AppState) {
+pub(super) fn open_shortcuts_picker(state: &mut AppState) {
     let items: Vec<PickerItem<PickerPayload>> = ALL_COMMANDS
         .iter()
         .map(|spec| {
@@ -682,14 +705,14 @@ pub(super) fn open_help_picker(state: &mut AppState) {
                     .join(", "),
             );
             PickerItem {
-                id: PickerPayload::HelpAction,
+                id: PickerPayload::ShortcutAction,
                 title: spec.name.to_string(),
                 subtitle: spec.summary.to_string(),
                 aliases,
                 right_badge,
                 active_marker: false,
                 thumbnail: None,
-                preview_text: Some(format_help_action_preview(spec, &by_scope)),
+                preview_text: Some(format_shortcut_action_preview(spec, &by_scope)),
             }
         })
         .collect();
@@ -697,7 +720,7 @@ pub(super) fn open_help_picker(state: &mut AppState) {
     state.live_search_active = false;
     state.command_picker_ctx = None;
     state.overlay = Overlay::Picker(
-        PickerState::new("Help & Actions (all modes)", items)
+        PickerState::new("Shortcuts & Actions (all modes)", items)
             .with_compact_list()
             .with_markdown_preview(),
     );
