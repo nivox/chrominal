@@ -16,6 +16,7 @@ fn hex_rgb((r, g, b): (u8, u8, u8)) -> String {
 
 const JS_CAPTURE_POS_FN: &str = include_str!("../../js/reader_capture_pos.js");
 const JS_SCROLL_TO_POS_FN: &str = include_str!("../../js/reader_scroll_to_pos.js");
+const JS_DOM_TO_MD_FN: &str = include_str!("../../js/reader_dom_to_md.js");
 
 pub fn reader_extract_js() -> String {
     format!(
@@ -23,19 +24,50 @@ pub fn reader_extract_js() -> String {
 (() => {{
   /* __chrominal_reader_extract */
   {JS_CAPTURE_POS_FN}
+  {JS_DOM_TO_MD_FN}
   const activeReader = document.getElementById('__chrominal_reader');
   const scrollPos = capturePos(activeReader);
   const clone = document.body ? document.body.cloneNode(true) : null;
   if (!clone) return JSON.stringify({{ title: document.title || '', url: location.href, byline: '', markdown: '', html: '', scrollPos }});
 
-  const stripSel = 'script,style,noscript,template,svg,iframe,nav,aside,footer,header,form,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[aria-hidden="true"],#__chrominal_reader';
+  // Prune elements hidden on the live DOM before stripSel alters child indices.
+  const pruneHidden = (live, copy) => {{
+    const liveKids = live.children;
+    const copyKids = copy.children;
+    const len = Math.min(liveKids.length, copyKids.length);
+    for (let i = len - 1; i >= 0; i--) {{
+      const lc = liveKids[i];
+      const cc = copyKids[i];
+      let hidden = lc.hidden || lc.getAttribute('aria-hidden') === 'true';
+      if (!hidden) {{
+        try {{
+          const st = window.getComputedStyle(lc);
+          if (st && st.display === 'none') hidden = true;
+        }} catch (_) {{}}
+      }}
+      if (hidden) cc.remove();
+      else pruneHidden(lc, cc);
+    }}
+  }};
+  pruneHidden(document.body, clone);
+
+  const stripSel = 'script,style,noscript,template,svg,iframe,nav,aside,footer,header,form,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[role="menu"],[role="menubar"],[role="listbox"],[role="dialog"],[role="alertdialog"],[role="tooltip"],[aria-hidden="true"],[hidden],dialog:not([open]),#__chrominal_reader';
   for (const el of clone.querySelectorAll(stripSel)) el.remove();
 
-  // Pick the best article root by semantic tag or paragraph text density.
-  let root = clone.querySelector('article') || clone.querySelector('main') || clone.querySelector('[role="main"]');
-  if (!root || (root.innerText || '').trim().length < 200) {{
+  // Pick the best root: prefer <main>, only use <article> when there is a single one.
+  let root = clone.querySelector('main') || clone.querySelector('[role="main"]');
+  if (!root || (root.textContent || '').trim().length < 200) {{
+    const arts = clone.querySelectorAll('article');
+    if (arts.length === 1) root = arts[0];
+  }}
+  if (!root || (root.textContent || '').trim().length < 200) {{
+    let totalProse = 0;
+    for (const p of clone.querySelectorAll('p,li,pre,blockquote')) {{
+      totalProse += (p.textContent || '').trim().length;
+    }}
     let best = clone;
     let bestScore = 0;
+    let bestTextLen = totalProse;
     for (const cand of clone.querySelectorAll('article,main,section,div')) {{
       let textLen = 0;
       let linkLen = 0;
@@ -51,13 +83,42 @@ pub fn reader_extract_js() -> String {
       if (score > bestScore) {{
         bestScore = score;
         best = cand;
+        bestTextLen = textLen;
       }}
     }}
-    root = best;
+    if (best !== clone && bestTextLen < totalProse * 0.25) {{
+      root = clone;
+    }} else {{
+      root = best;
+    }}
   }}
 
+  // Normalize empty stretched-link anchors (e.g. aria-labelledby cards).
+  for (const a of root.querySelectorAll('a[href]')) {{
+    if ((a.textContent || '').trim() || a.querySelector('img')) continue;
+    const lblBy = (a.getAttribute('aria-labelledby') || '').trim();
+    if (lblBy) {{
+      const ids = lblBy.split(/\s+/);
+      if (ids.length === 1) {{
+        const target = root.querySelector('#' + CSS.escape(ids[0]));
+        if (target && !target.contains(a) && !a.contains(target) && !target.querySelector('a')) {{
+          a.appendChild(target);
+          continue;
+        }}
+      }}
+    }}
+    const ariaLbl = (a.getAttribute('aria-label') || '').trim();
+    if (ariaLbl) a.textContent = ariaLbl;
+  }}
+
+  const ogTitleEl = document.querySelector('meta[property="og:title"], meta[name="twitter:title"]');
+  const ogTitle = ogTitleEl ? (ogTitleEl.getAttribute('content') || '') : '';
+  const rootH1 = root.querySelector('h1');
+  const docH1 = document.querySelector('h1');
   const title = (
-    (document.querySelector('h1') && document.querySelector('h1').innerText)
+    (rootH1 && rootH1.textContent)
+    || ogTitle
+    || (docH1 && docH1.innerText)
     || document.title
     || location.href
   ).replace(/\s+/g, ' ').trim();
@@ -66,151 +127,13 @@ pub fn reader_extract_js() -> String {
     ? (bylineEl.getAttribute('content') || bylineEl.innerText || '').replace(/\s+/g, ' ').trim()
     : '';
 
-  const md = [];
-  md.push('# ' + title);
-  md.push('');
-  md.push('> Source: ' + location.href);
-  if (byline) md.push('> Author: ' + byline);
-  md.push('');
-
-  const inlineText = (node) => {{
-    if (node.nodeType === 3) return (node.nodeValue || '').replace(/\s+/g, ' ');
-    if (node.nodeType !== 1) return '';
-    const tag = node.tagName.toUpperCase();
-    if (tag === 'BR') return '\n';
-    if (tag === 'CODE') return '`' + (node.textContent || '').trim() + '`';
-    if (tag === 'A') {{
-      const txt = Array.from(node.childNodes).map(inlineText).join('').trim();
-      const href = (node.getAttribute('href') || '').trim();
-      if (!txt) return '';
-      if (href) {{
-        let resolved = href;
-        try {{ resolved = new URL(href, location.href).href; }} catch (_) {{}}
-        if (/^https?:\/\//i.test(resolved)) return `[${{txt}}](${{resolved}})`;
-      }}
-      return txt;
-    }}
-    if (tag === 'IMG') {{
-      const alt = (node.getAttribute('alt') || '').trim();
-      return alt ? `[Image: ${{alt}}]` : '';
-    }}
-    return Array.from(node.childNodes).map(inlineText).join('');
-  }};
-
-  const preBlockTags = new Set(['DIV', 'P', 'LI', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
-  const isPreBlock = (el) =>
-    preBlockTags.has(el.tagName.toUpperCase()) ||
-    (el.classList && (
-      el.classList.contains('line') ||
-      el.classList.contains('ec-line') ||
-      el.classList.contains('cm-line') ||
-      el.classList.contains('view-line')
-    ));
-  const preText = (node) => {{
-    if (node.nodeType === 3) return node.nodeValue || '';
-    if (node.nodeType !== 1) return '';
-    if (node.tagName.toUpperCase() === 'BR') return '\n';
-    let out = '';
-    for (const child of node.childNodes) {{
-      if (child.nodeType === 1 && isPreBlock(child)) {{
-        const inner = preText(child);
-        if (out.length > 0 && !out.endsWith('\n')) out += '\n';
-        out += inner;
-        if (!inner.endsWith('\n')) out += '\n';
-      }} else {{
-        out += preText(child);
-      }}
-    }}
-    return out;
-  }};
-
-  const walk = (node) => {{
-    if (!node || node.nodeType !== 1) return;
-    const tag = node.tagName.toUpperCase();
-    if (tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'H4') {{
-      const lvl = Math.min(4, Math.max(2, parseInt(tag[1], 10)));
-      const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t && t !== title) {{
-        md.push('#'.repeat(lvl) + ' ' + t);
-        md.push('');
-      }}
-      return;
-    }}
-    if (tag === 'PRE') {{
-      const code = preText(node).replace(/\r\n/g, '\n').trimEnd();
-      if (code) {{
-        const fence = code.includes('```') ? '~~~~' : '```';
-        md.push(fence);
-        md.push(code);
-        md.push(fence);
-        md.push('');
-      }}
-      return;
-    }}
-    if (tag === 'BLOCKQUOTE') {{
-      const t = inlineText(node).replace(/\s+/g, ' ').trim();
-      if (t) {{
-        md.push('> ' + t);
-        md.push('');
-      }}
-      return;
-    }}
-    if (tag === 'UL' || tag === 'OL') {{
-      let n = 1;
-      for (const li of node.children) {{
-        if (li.tagName && li.tagName.toUpperCase() === 'LI') {{
-          const marker = tag === 'OL' ? `${{n}}. ` : '- ';
-          if (li.querySelector && li.querySelector('pre, p, h1, h2, h3, h4, h5, h6, blockquote, ul, ol')) {{
-            let emitted = false;
-            for (const child of li.children) {{
-              const ctag = child.tagName ? child.tagName.toUpperCase() : '';
-              if (!emitted && (ctag === 'P' || ctag === 'H1' || ctag === 'H2' || ctag === 'H3' || ctag === 'H4' || ctag === 'H5' || ctag === 'H6')) {{
-                const t = inlineText(child).replace(/\s+/g, ' ').trim();
-                if (t) {{
-                  md.push(marker + t);
-                  md.push('');
-                  emitted = true;
-                  continue;
-                }}
-              }}
-              walk(child);
-            }}
-            if (!emitted) {{
-              const t = inlineText(li).replace(/\s+/g, ' ').trim();
-              if (t) md.push(marker + t);
-            }}
-          }} else {{
-            const t = inlineText(li).replace(/\s+/g, ' ').trim();
-            if (t) md.push(marker + t);
-          }}
-          n++;
-        }}
-      }}
-      md.push('');
-      return;
-    }}
-    if (tag === 'P') {{
-      const t = inlineText(node).replace(/\s+/g, ' ').trim();
-      if (t) {{
-        md.push(t);
-        md.push('');
-      }}
-      return;
-    }}
-    for (const child of node.children) walk(child);
-  }};
-
-  walk(root);
-  if (md.length <= 5) {{
-    const fallback = (root.innerText || document.body.innerText || '').trim();
-    if (fallback) md.push(fallback);
-  }}
+  const markdown = domToMarkdown(root, title, byline, location.href, root.innerText || document.body.innerText || '');
 
   return JSON.stringify({{
     title,
     url: location.href,
     byline,
-    markdown: md.join('\n').replace(/\n{{3,}}/g, '\n\n').trim() + '\n',
+    markdown,
     html: root.innerHTML || '',
     scrollPos
   }});
