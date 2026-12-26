@@ -211,6 +211,7 @@ pub enum CommandId {
     Cookies,
     ToggleTopBar,
     TogglePerfBar,
+    DarkMode,
     OpenChrome,
     ZoomIn,
     ZoomOut,
@@ -439,6 +440,29 @@ const READER_ARGS: &[ArgSpec] = &[ArgSpec {
             value: "html",
             aliases: &["overlay"],
             description: "In-page Readability HTML overlay.",
+        },
+    ],
+}];
+
+const DARK_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "mode",
+    required: false,
+    description: "Dark mode for the active tab (omit to cycle off -> prefer -> force).",
+    choices: &[
+        ArgChoice {
+            value: "off",
+            aliases: &[],
+            description: "Disable dark mode overrides for this tab.",
+        },
+        ArgChoice {
+            value: "prefer",
+            aliases: &[],
+            description: "Emulate prefers-color-scheme: dark for native dark themes.",
+        },
+        ArgChoice {
+            value: "force",
+            aliases: &[],
+            description: "Force Chromium Auto Dark Theme on light pages.",
         },
     ],
 }];
@@ -1095,6 +1119,18 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
         summary: "Toggle the performance info bar",
         description: "Show or hide a 1-row performance bar above the status bar and resize the viewport.",
         args: &[],
+        scopes: SCOPE_NORMAL,
+        accepts_count: false,
+        available: always,
+        show_in_picker: true,
+    },
+    CommandSpec {
+        id: CommandId::DarkMode,
+        name: "dark",
+        aliases: &["dark-mode"],
+        summary: "Set or cycle dark mode for the current tab",
+        description: "Control dark mode for the active tab (`off`, `prefer`, or `force`). Omit the argument to cycle through modes.",
+        args: DARK_ARGS,
         scopes: SCOPE_NORMAL,
         accepts_count: false,
         available: always,

@@ -246,6 +246,15 @@ fn handle_attach_response(ctx: &mut CdpCtx<'_>, tid: &str, msg: &Value) -> Resul
     if let Some(ref ua) = ctx.state.user_agent {
         let _ = ctx.chrome.apply_user_agent_override(sid, ua);
     }
+    let dark_mode = ctx
+        .state
+        .tabs
+        .find_by_target(tid)
+        .and_then(|idx| ctx.state.tabs.tabs[idx].dark_mode)
+        .unwrap_or(ctx.state.config.display.dark_mode);
+    if dark_mode != crate::cli::DarkMode::Off {
+        let _ = ctx.chrome.apply_dark_mode(sid, dark_mode);
+    }
     let is_active = ctx.state.tabs.active().is_some_and(|t| t.target_id == tid);
     if is_active {
         if ctx.wt.window_id.is_none() && ctx.state.pending_window_req.is_none() {

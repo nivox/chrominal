@@ -585,6 +585,32 @@ pub(super) fn execute_command(
             );
             state.ui_dirty = true;
         }
+        CommandId::DarkMode => {
+            let cur = state
+                .tabs
+                .active()
+                .and_then(|t| t.dark_mode)
+                .unwrap_or(state.config.display.dark_mode);
+            let next = if arg.is_empty() {
+                cur.next()
+            } else {
+                match crate::cli::parse_dark_mode(arg) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        state.set_notice("Usage: :dark [off|prefer|force]");
+                        return;
+                    }
+                }
+            };
+            if let Some(ref s) = sid {
+                if let Some(t) = state.tabs.active_mut() {
+                    t.dark_mode = Some(next);
+                }
+                let _ = chrome.apply_dark_mode(s, next);
+                state.set_notice(format!("Dark mode: {}", next.as_str()));
+                state.ui_dirty = true;
+            }
+        }
         CommandId::OpenChrome => {
             state.overlay = Overlay::Dialog(DialogState::new(
                 "chrome_launch".to_string(),

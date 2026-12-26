@@ -30,6 +30,7 @@ Running `chrominal` multiple times shares the same profile as independent browse
 | `--quality <1-100>` | `CHROMINAL_QUALITY` | `85` | JPEG screencast quality |
 | `--max-fps <1-60>` | `CHROMINAL_MAX_FPS` | `30` | Maximum screencast frame rate |
 | `--after-click <normal\|stay>` | `CHROMINAL_AFTER_CLICK` | `normal` | Mode after clicking in Pointer/Caret mode (`normal` exits to Normal, `stay` remains in mode) |
+| `--dark-mode <off\|prefer\|force>` | `CHROMINAL_DARK_MODE` | `off` | Dark mode for web pages (`off`, `prefer`, or `force`; change per tab with `:dark`) |
 | `--autoplay` / `--no-autoplay` | — | On | Allow or require user gesture before media autoplay |
 | `--top-bar` / `--no-top-bar` | — | On | Start with the 1-row top bar visible or hidden (toggle anytime with `:topbar`) |
 | `--whole-frame` / `--no-whole-frame` | `CHROMINAL_TRANSFER=png` | Off | Force whole-frame PNG rendering or differential `Layers` |

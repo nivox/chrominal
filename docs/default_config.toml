@@ -85,6 +85,10 @@ default_zoom = 100
 # Strictly ascending zoom steps in percent (each 25..=400).
 zoom_levels = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]
 
+# Dark mode for web pages: "off", "prefer" (prefers-color-scheme: dark), or "force" (Chromium Auto Dark Theme).
+# CLI: --dark-mode <off|prefer|force> | Env: CHROMINAL_DARK_MODE
+dark_mode = "off"
+
 [navigation]
 # CSS pixels scrolled per j/k/h/l step (1..=2000).
 scroll_step = 80

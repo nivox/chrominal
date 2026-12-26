@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use super::cdp;
 use super::chrome;
+use crate::cli::DarkMode;
 use crate::profile;
 
 pub(crate) const BOOTSTRAP_HOOKS_JS: &str = include_str!("../js/bootstrap_hooks.js");
@@ -228,6 +229,27 @@ impl ChromeClient {
     ) -> Result<(), String> {
         let params = build_user_agent_override_params(raw_ua);
         self.send("Emulation.setUserAgentOverride", params, Some(session_id))?;
+        Ok(())
+    }
+
+    pub fn apply_dark_mode(&mut self, session_id: &str, mode: DarkMode) -> Result<(), String> {
+        let features = match mode {
+            DarkMode::Off => json!([]),
+            DarkMode::Prefer | DarkMode::Force => {
+                json!([{ "name": "prefers-color-scheme", "value": "dark" }])
+            }
+        };
+        self.send(
+            "Emulation.setEmulatedMedia",
+            json!({ "features": features }),
+            Some(session_id),
+        )?;
+        let auto_dark = matches!(mode, DarkMode::Force);
+        self.send(
+            "Emulation.setAutoDarkModeOverride",
+            json!({ "enabled": auto_dark }),
+            Some(session_id),
+        )?;
         Ok(())
     }
 

@@ -81,6 +81,39 @@ impl<'de> Deserialize<'de> for ClickBehavior {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DarkMode {
+    #[default]
+    Off,
+    Prefer,
+    Force,
+}
+
+impl DarkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DarkMode::Off => "off",
+            DarkMode::Prefer => "prefer",
+            DarkMode::Force => "force",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DarkMode::Off => DarkMode::Prefer,
+            DarkMode::Prefer => DarkMode::Force,
+            DarkMode::Force => DarkMode::Off,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DarkMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        parse_dark_mode(&s).map_err(de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CliArgs {
     pub config: Config,
@@ -135,6 +168,10 @@ struct RawCli {
     /// Mode after clicking in Pointer/Caret mode (default: normal; env: CHROMINAL_AFTER_CLICK)
     #[arg(long, value_name = "normal|stay", value_parser = parse_after_click)]
     after_click: Option<ClickBehavior>,
+
+    /// Dark mode for web pages (default: off; env: CHROMINAL_DARK_MODE)
+    #[arg(long, value_name = "off|prefer|force", value_parser = parse_dark_mode)]
+    dark_mode: Option<DarkMode>,
 
     /// Require user gesture before media autoplay
     #[arg(long, overrides_with = "autoplay")]
@@ -336,6 +373,13 @@ where
         "CHROMINAL_AFTER_CLICK",
         parse_after_click,
     )?;
+    override_opt(
+        &mut cfg.display.dark_mode,
+        raw.dark_mode,
+        env_lookup,
+        "CHROMINAL_DARK_MODE",
+        parse_dark_mode,
+    )?;
     apply_bool_overrides(cfg, raw, env_lookup);
     if let Some(v) = raw
         .trace
@@ -438,6 +482,17 @@ fn parse_after_click(raw: &str) -> Result<ClickBehavior, String> {
         "stay" => Ok(ClickBehavior::Stay),
         _ => Err(format!(
             "invalid --after-click value (expected normal or stay): {raw}"
+        )),
+    }
+}
+
+pub fn parse_dark_mode(raw: &str) -> Result<DarkMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "off" => Ok(DarkMode::Off),
+        "prefer" => Ok(DarkMode::Prefer),
+        "force" => Ok(DarkMode::Force),
+        _ => Err(format!(
+            "invalid --dark-mode value (expected off, prefer, or force): {raw}"
         )),
     }
 }
@@ -680,6 +735,60 @@ whole_frame = true
         assert_eq!(resolve_default_scale(13, 26), 2.0);
         assert_eq!(resolve_default_scale(9, 19), 1.0);
         assert_eq!(resolve_default_scale(8, 16), 1.0);
+    }
+
+    #[test]
+    fn parses_dark_mode_cli_and_env_overrides() {
+        assert_eq!(
+            parse(&[], &[]).unwrap().config.display.dark_mode,
+            DarkMode::Off
+        );
+        assert_eq!(
+            parse(&["--dark-mode", "off"], &[])
+                .unwrap()
+                .config
+                .display
+                .dark_mode,
+            DarkMode::Off
+        );
+        assert_eq!(
+            parse(&["--dark-mode", "prefer"], &[])
+                .unwrap()
+                .config
+                .display
+                .dark_mode,
+            DarkMode::Prefer
+        );
+        assert_eq!(
+            parse(&["--dark-mode", "force"], &[])
+                .unwrap()
+                .config
+                .display
+                .dark_mode,
+            DarkMode::Force
+        );
+        assert!(parse(&["--dark-mode", "invalid"], &[]).is_err());
+
+        assert_eq!(
+            parse(&[], &[("CHROMINAL_DARK_MODE", "prefer")])
+                .unwrap()
+                .config
+                .display
+                .dark_mode,
+            DarkMode::Prefer
+        );
+        // CLI overrides env.
+        assert_eq!(
+            parse(
+                &["--dark-mode", "force"],
+                &[("CHROMINAL_DARK_MODE", "prefer")],
+            )
+            .unwrap()
+            .config
+            .display
+            .dark_mode,
+            DarkMode::Force
+        );
     }
 
     #[test]

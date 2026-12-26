@@ -1,3 +1,5 @@
+use crate::cli::DarkMode;
+
 #[derive(Debug, Clone)]
 pub struct CachedThumb {
     pub width: u32,
@@ -15,6 +17,7 @@ pub struct Tab {
     pub loading: bool,
     pub mru_seq: u64,
     pub thumbnail: Option<CachedThumb>,
+    pub dark_mode: Option<DarkMode>,
 }
 
 pub struct TabManager {
@@ -86,6 +89,7 @@ impl TabManager {
             loading: true,
             mru_seq: seq,
             thumbnail: None,
+            dark_mode: None,
         });
         let idx = self.tabs.len() - 1;
         if activate || self.tabs.len() == 1 {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::de::{self, Deserializer, Visitor};
 use serde::Deserialize;
 
-use crate::cli::{ClickBehavior, RenderScale, ScreencastFormat, DEFAULT_HINT_SCALE};
+use crate::cli::{ClickBehavior, DarkMode, RenderScale, ScreencastFormat, DEFAULT_HINT_SCALE};
 
 pub const DEFAULT_SEARCH_ENGINE: &str = "https://duckduckgo.com/?q={}";
 pub const DEFAULT_HINT_ALPHABET: &str = "sadfjklewcmpgh";
@@ -141,6 +141,7 @@ pub struct DisplayConfig {
     pub perf_bar: bool,
     pub default_zoom: u16,
     pub zoom_levels: Vec<u16>,
+    pub dark_mode: DarkMode,
 }
 
 impl Default for DisplayConfig {
@@ -156,6 +157,7 @@ impl Default for DisplayConfig {
             perf_bar: false,
             default_zoom: 100,
             zoom_levels: DEFAULT_ZOOM_LEVELS.to_vec(),
+            dark_mode: DarkMode::Off,
         }
     }
 }
@@ -498,6 +500,10 @@ after_click = "stay"
         assert_eq!(cfg.navigation.after_click, ClickBehavior::Stay);
         assert_eq!(cfg.navigation.scroll_step, 80);
         assert_eq!(cfg.browser.search_engine, DEFAULT_SEARCH_ENGINE);
+        let dark_prefer = Config::from_toml("[display]\ndark_mode = \"prefer\"\n").unwrap();
+        assert_eq!(dark_prefer.display.dark_mode, DarkMode::Prefer);
+        let dark_force = Config::from_toml("[display]\ndark_mode = \"force\"\n").unwrap();
+        assert_eq!(dark_force.display.dark_mode, DarkMode::Force);
     }
 
     #[test]
@@ -510,6 +516,7 @@ after_click = "stay"
         assert!(Config::from_toml("[display]\ndefault_zoom = 10\n").is_err());
         assert!(Config::from_toml("[display]\nzoom_levels = []\n").is_err());
         assert!(Config::from_toml("[display]\nzoom_levels = [100, 90]\n").is_err());
+        assert!(Config::from_toml("[display]\ndark_mode = \"invalid\"\n").is_err());
         assert!(Config::from_toml("[navigation]\nscroll_step = 0\n").is_err());
         assert!(Config::from_toml("[hints]\nscale = 0.2\n").is_err());
         assert!(Config::from_toml("[hints]\nalphabet = \"a\"\n").is_err());
